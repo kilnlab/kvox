@@ -5,23 +5,26 @@
 //! verification, and RBAC range checks on the hot path.
 //!
 //! When enabled:
-//! - Users, salted iterated SHA-256 password hashes, roles, and key-range permissions
-//!   (`READ`, `WRITE`, `READWRITE`) are deterministically replicated through Raft and
-//!   persisted in WAL & snapshots (`MVCP`/`MVC2`/`MVD2`).
-//! - `Authenticate` issues cluster-wide HMAC-SHA256 signed Bearer tokens verifiable on
-//!   any node (leader or follower) without per-request Raft writes.
+//! - Users, PBKDF2-HMAC-SHA256 password hashes (100,000 iterations via `ring`), roles, and
+//!   key-range permissions (`READ`, `WRITE`, `READWRITE`) are deterministically replicated
+//!   through Raft and persisted in WAL & snapshots (`MVCP`/`MVC2`/`MVD2`).
+//! - `Authenticate` issues cluster-wide `ring::hmac` HMAC-SHA256 signed Bearer tokens
+//!   verifiable in constant time on any node (leader or follower) without per-request Raft writes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use sha2::{Digest, Sha256};
+use ring::{hmac, pbkdf2};
 
 use crate::error::{MvccError, Result};
 
 /// Trailing section magic appended to `MVCP` / `MVC2` / `MVD2` snapshots when Auth state is present.
 pub const AUTH_SNAP_MAGIC: [u8; 4] = *b"AUTH";
 const AUTH_SNAP_VERSION: u8 = 1;
-const PASSWORD_HASH_ROUNDS: u32 = 8_192;
+const PBKDF2_ITERATIONS: u32 = 100_000;
+const MIN_PBKDF2_ITERATIONS: u32 = 10_000;
+const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
 const DEFAULT_TOKEN_TTL_SECS: u64 = 3_600;
 const ROOT_USER: &str = "root";
 const ROOT_ROLE: &str = "root";
@@ -353,7 +356,7 @@ impl AuthState {
             user.password_gen,
             exp
         );
-        let sig = hmac_sha256(&self.signing_key, payload.as_bytes());
+        let sig = sign_token_hmac(&self.signing_key, payload.as_bytes());
         Ok(format!("{payload}.{}", hex_encode(&sig)))
     }
 
@@ -377,9 +380,8 @@ impl AuthState {
             "{}.{}.{}.{}.{}",
             parts[0], parts[1], parts[2], parts[3], parts[4]
         );
-        let expected_sig = hmac_sha256(&self.signing_key, payload.as_bytes());
         let provided_sig = hex_decode(parts[5]).ok_or(MvccError::InvalidAuthToken)?;
-        if !constant_time_eq(&expected_sig, &provided_sig) {
+        if !verify_token_hmac(&self.signing_key, payload.as_bytes(), &provided_sig) {
             return Err(MvccError::InvalidAuthToken);
         }
         let user_bytes = hex_decode(parts[2]).ok_or(MvccError::InvalidAuthToken)?;
@@ -608,76 +610,76 @@ fn normalize_half_open_interval(
     Some((key.to_vec(), Some(range_end.to_vec())))
 }
 
-/// Salted iterated SHA-256 password hashing (executed before Raft proposal so plaintext
-/// passwords never enter the Raft log, WAL, or snapshots).
+/// Standard PBKDF2-HMAC-SHA256 (100,000 iterations via `ring`) password hashing, executed before
+/// Raft proposal so plaintext passwords never enter the Raft log, WAL, or snapshots.
 pub fn hash_password_with_salt(password: &str, salt: [u8; 16]) -> String {
-    let digest = derive_password_hash(password.as_bytes(), &salt);
-    format!("v1:{}:{}", hex_encode(&salt), hex_encode(&digest))
+    let mut dk = [0u8; 32];
+    if let Some(iters) = NonZeroU32::new(PBKDF2_ITERATIONS) {
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            iters,
+            &salt,
+            password.as_bytes(),
+            &mut dk,
+        );
+    }
+    format!(
+        "pbkdf2-sha256:{PBKDF2_ITERATIONS}:{}:{}",
+        hex_encode(&salt),
+        hex_encode(&dk)
+    )
 }
 
+/// Constant-time PBKDF2-HMAC-SHA256 password verification powered by `ring::pbkdf2::verify`.
 pub fn verify_password(password: &str, stored: &str) -> bool {
     let parts: Vec<&str> = stored.split(':').collect();
-    if parts.len() != 3 || parts[0] != "v1" {
+    if parts.len() != 4 || parts[0] != "pbkdf2-sha256" {
         return false;
     }
-    let Some(salt_vec) = hex_decode(parts[1]) else {
+    let Ok(iters_u32) = parts[1].parse::<u32>() else {
+        return false;
+    };
+    if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&iters_u32) {
+        return false;
+    }
+    let Some(iters) = NonZeroU32::new(iters_u32) else {
+        return false;
+    };
+    let Some(salt_vec) = hex_decode(parts[2]) else {
         return false;
     };
     if salt_vec.len() != 16 {
         return false;
     }
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&salt_vec);
-    let Some(expected) = hex_decode(parts[2]) else {
+    let Some(expected) = hex_decode(parts[3]) else {
         return false;
     };
-    let actual = derive_password_hash(password.as_bytes(), &salt);
-    constant_time_eq(&actual, &expected)
-}
-
-fn derive_password_hash(password: &[u8], salt: &[u8; 16]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(salt);
-    hasher.update(password);
-    let mut cur: [u8; 32] = hasher.finalize().into();
-    for round in 0..PASSWORD_HASH_ROUNDS {
-        let mut h = Sha256::new();
-        h.update(salt);
-        h.update(cur);
-        h.update(round.to_le_bytes());
-        cur = h.finalize().into();
-    }
-    cur
-}
-
-/// Standard RFC 2104 HMAC-SHA256 using `sha2::Sha256`.
-fn hmac_sha256(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..32 {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+    if expected.len() != 32 {
         return false;
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    pbkdf2::verify(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        &salt_vec,
+        password.as_bytes(),
+        &expected,
+    )
+    .is_ok()
+}
+
+/// Standard RFC 2104 HMAC-SHA256 signing powered by `ring::hmac`.
+fn sign_token_hmac(key: &[u8; 32], msg: &[u8]) -> [u8; 32] {
+    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let tag = hmac::sign(&signing_key, msg);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+/// Constant-time RFC 2104 HMAC-SHA256 verification powered by `ring::hmac::verify`.
+fn verify_token_hmac(key: &[u8; 32], msg: &[u8], provided_tag: &[u8]) -> bool {
+    let verification_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::verify(&verification_key, msg, provided_tag).is_ok()
 }
 
 pub fn encode_auth_cmd(cmd: &AuthCommand, buf: &mut BytesMut) {
@@ -952,11 +954,20 @@ mod tests {
         .expect("grant role");
 
         // Authenticate & verify Bearer token.
+        let root_hash = &st.users.get("root").expect("root").hashed_password;
+        assert!(root_hash.starts_with("pbkdf2-sha256:100000:"));
         assert_eq!(
             st.authenticate("alice", "wrong", 1_000),
             Err(MvccError::AuthFailed)
         );
         let tok = st.authenticate("alice", "secret123", 1_000).expect("auth");
+        let mut tampered = tok.clone();
+        tampered.pop();
+        tampered.push(if tok.ends_with('0') { '1' } else { '0' });
+        assert_eq!(
+            st.verify_token(&tampered, 1_500),
+            Err(MvccError::InvalidAuthToken)
+        );
         let id = st
             .verify_token(&format!("Bearer {tok}"), 1_500)
             .expect("verify bearer");

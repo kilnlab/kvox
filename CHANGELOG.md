@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Zero-Overhead Lightweight Auth / RBAC Core Subset**:
   - Single `AtomicBool` hot-path gate (`is_auth_enabled`) guarantees zero performance regression and zero extra heap allocation when Auth is disabled (default).
   - Raft-replicated Auth/RBAC state machine (`AuthEnable`, `AuthDisable`, `AuthStatus`, `Authenticate`, `UserAdd`, `UserGet`, `UserList`, `UserDelete`, `UserChangePassword`, `UserGrantRole`, `UserRevokeRole`, `RoleAdd`, `RoleGet`, `RoleList`, `RoleDelete`, `RoleGrantPermission`, `RoleRevokePermission`) persisted in WAL and backward-compatible `MVCP`/`MVC2`/`MVD2` snapshots.
-  - Salted iterated SHA-256 password hashing (hashed prior to Raft proposal) and cluster-wide HMAC-SHA256 signed Bearer tokens (`token` and `Authorization: Bearer` headers) with merged-interval RBAC prefix/range checking.
+  - Standard `PBKDF2-HMAC-SHA256` password hashing (100,000 iterations via `ring`, hashed prior to Raft proposal) and cluster-wide `ring::hmac` HMAC-SHA256 signed Bearer tokens (`token` and `Authorization: Bearer` headers) with constant-time verification and merged-interval RBAC prefix/range checking.
 - **Open-Source Release & Reproducibility Infrastructure**:
   - Aligned workspace and binary versions (`retcd --version`, `retcdutl --version`) to `0.4.0` with complete `Cargo.toml` metadata.
   - Added standard `LICENSE` (Apache-2.0), `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`.

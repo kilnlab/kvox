@@ -54,7 +54,7 @@ Both 3-node clusters run identical ECDSA P-256 CA/node/client certificates with 
 | **Mixed 80% Linearizable `Range` / 20% `Put`** (c=128) | **4,716 QPS**<br>avg 27.1ms · p50 25.5ms · p99 60.0ms | **35,943 QPS**<br>avg **3.57ms** · p50 **0.158ms** · p99 **24.9ms** | **7.62x QPS**<br>**161x** lower p50 · **2.4x** lower p99 | **-10.0%** *(35.9k vs 40.0k QPS)* |
 | **Idle / Post-Load 3-Node RSS (mTLS)** | 97.4 MB → 198.6 MB | **29.3 MB → 205.3 MB** *(2.8× writes)* | **3.32x lower idle RSS** | +5.2 MB idle *(rustls session state)* |
 
-> **Why `retcd` mTLS outperforms `etcd` mTLS by up to 29× on reads**: Stock `etcd`'s Go `crypto/tls` + `grpc-go` incurs a **-54% to -56%** throughput drop under full mTLS due to per-frame heap allocations and goroutine context switching. `retcd`'s monomorphized `handle_connection<TlsStream<TcpStream>>` feeds coalesced 256 KiB HTTP/2 write buffers directly into `rustls` + `ring`'s ARMv8 AES-GCM hardware acceleration, keeping read overhead to just **13.1%** at >816k QPS and write/mixed overhead to **2%–6%**.
+> **Why `retcd` mTLS outperforms `etcd` mTLS by ~29×–30× on reads**: Stock `etcd`'s Go `crypto/tls` + `grpc-go` incurs a **-54% to -56%** throughput drop under full mTLS due to per-frame heap allocations and goroutine context switching. `retcd`'s monomorphized `handle_connection<TlsStream<TcpStream>>` feeds coalesced 256 KiB HTTP/2 write buffers directly into `rustls` + `ring`'s ARMv8/x86 AES-GCM hardware acceleration, keeping read overhead to **13.4%** at **849k QPS** (macOS) and **18.1%** at **486k QPS** (Linux 4C EPYC).
 
 ---
 

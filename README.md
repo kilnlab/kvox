@@ -10,7 +10,7 @@ Engineered around hardware-physics performance limits under **strict crash-recov
 - **Safe Single-Step Raft Membership & Smooth Failover**: `MemberList`, `MemberAdd` (including non-voting `Learner` catch-up via automatic `InstallSnapshot`), `MemberRemove`, `MemberPromote`, `MemberUpdate`, and `Maintenance.MoveLeader`.
 - **Full-Link Pure-`rustls` TLS / mTLS + Zero-Downtime Hot Reload**: client TLS/mTLS (`h2` + `http/1.1` ALPN), internal Raft peer mTLS, and follower-to-leader mTLS forwarding — zero OpenSSL, with live cert/key/CA rotation via periodic mtime/SHA-256 check and `SIGHUP` without dropping existing connections.
 - **Painless Go `etcd` Migration & Offline Disaster Recovery (`retcdutl`)**: `retcdutl migrate` exports a consistent MVCC snapshot directly from a live Go `etcd` cluster into `retcd`'s `RSDB` v1 format (or imports online), `Maintenance.Snapshot` is wire-compatible with `etcdctl snapshot save`, `retcdutl snapshot status/restore` rebuilds clusters from total catastrophe, and strict CRC32C checks refuse startup on silent disk bit-rot.
-- **Zero-Overhead Lightweight Auth / RBAC**: single `AtomicBool` gate (`0` hot-path overhead when disabled); when enabled, Raft-replicated users, salted iterated SHA-256 password hashes, prefix/range RBAC roles, and cluster-wide HMAC-SHA256 Bearer tokens (`token` and `Authorization: Bearer`).
+- **Zero-Overhead Lightweight Auth / RBAC**: single `AtomicBool` gate (`0` hot-path overhead when disabled); when enabled, Raft-replicated users, standard `PBKDF2-HMAC-SHA256` password hashes (100,000 iterations via `ring`), prefix/range RBAC roles, and cluster-wide `ring::hmac` HMAC-SHA256 Bearer tokens (`token` and `Authorization: Bearer`) with constant-time verification.
 - **Cold/Hot Hybrid MVCC & Bounded Memory**: async-flushed segmented `ColdLog`, `mimalloc`, staggered incremental Full+Delta snapshots, `--quota-backend-bytes` / `NOSPACE` alarms, and crash-atomic `Defragment`.
 - **1,070-Seed Chaos DST & Live Multi-Process Chaos Linearizability**: verified across **1,070 randomized simulation seeds** and real multi-process chaos scripts with 0 linearizability violations, 0 deadlocks, and 0 split-brain.
 
@@ -69,23 +69,35 @@ flowchart TB
 
 ---
 
-## Headline Performance (3-Node Cluster, Apple M1 8C/16GB, Identical `F_FULLFSYNC`)
+## Headline Performance
 
-| Workload | Stock Go `etcd v3.7.4` | **`retcd` v0.4.0** | Improvement |
+### 1. Real Linux 6.6 XFS (3-Node Cluster, 4C AMD EPYC, Strict `fallocate` + `fdatasync`)
+
+Verified via `strace` (`fallocate` contiguous extent allocation, `fdatasync`-only barriers, `posix_fadvise(POSIX_FADV_DONTNEED)`) against stock Go `etcd v3.7.4` on identical hardware and durability settings:
+
+| Workload (3-Node Linux 6.6 XFS, `--wal-sync-mode=full`) | Stock Go `etcd v3.7.4` | **`retcd` v0.4.0** | Improvement |
 |---|---:|---:|---:|
-| Linearizable `Range` (`retcd-bench`, c=128, Plaintext) | 61,600 QPS (p99 6.42ms) | **980,850 QPS** (p99 **0.297ms**) | **15.92x QPS**, **21.6x** lower p99 |
-| **Linearizable `Range` (`retcd-bench`, c=128, Full mTLS)** | 28,062 QPS (p99 11.83ms) | **849,388 QPS** (p99 **0.392ms**) | **30.27x QPS**, **30.2x** lower p99 *(only -13.4% TLS overhead)* |
-| Linearizable `Range` (Official `benchmark`, c=128, Full mTLS) | 18,318 QPS (p99 28.5ms) | **128,485 QPS** (p99 **5.4ms**) | **7.01x QPS**, **5.3x** lower p99 |
-| High-Concurrency `Put` (c=256, `F_FULLFSYNC`, Plaintext) | 7,441 QPS (p99 64.9ms) | **24,459 QPS** (p99 **25.5ms**) | **3.29x QPS**, **2.5x** lower p99 |
-| **High-Concurrency `Put` (c=256, `F_FULLFSYNC`, Full mTLS)** | 7,418 QPS (p99 69.2ms) | **20,643 QPS** (p99 **29.2ms**) | **2.78x QPS**, **2.4x** lower p99 |
-| High-Concurrency `Put` (c=512, `F_FULLFSYNC`, Plaintext) | 13,851 QPS (p99 87.5ms) | **38,296 QPS** (p99 **30.0ms**) | **2.76x QPS**, **2.9x** lower p99 |
-| Mixed 80% Linearizable `Range` / 20% `Put` (Plaintext / mTLS) | 4,643 / 4,716 QPS | **39,950 / 35,943 QPS** | **8.60x / 7.62x QPS**, **160x+** lower p50 |
-| `Txn` CAS (c=128, `F_FULLFSYNC`) | 4,188 QPS (avg 30.8ms) | **12,522 QPS** (avg **10.3ms**) | **2.99x QPS**, **2.6x** lower p999 |
-| Compact + Watch Fan-Out (200 watchers × 150 puts) | 8,084 ev/s (p99 47.4ms) | **25,748 ev/s** (p99 **18.1ms**) | **3.19x throughput**, **2.6x** lower p99 |
-| Real `kube-apiserver v1.37` Quorum GET / CREATE / LIST | 4,469 / 817 / 2,507 QPS | **8,623 / 1,788 / 3,503 QPS** | **1.93x / 2.19x / 1.40x QPS**, **-23% RSS** |
-| WAN 40ms RTT Write (CURP 1-RTT vs Raft 2-RTT) | 102.0 ms p50 (2-RTT) | **61.8 ms p50** (1-RTT, 100% fast) | **1.63x QPS**, **1.65x** lower latency |
+| **Linearizable `Range`** (`retcd-bench`, c=128, Plaintext) | 36,481 QPS (p99 8.66ms) | **592,770 QPS** (p99 **0.41ms**) | **16.25x QPS**, **21.1x** lower p99 |
+| **Linearizable `Range`** (`retcd-bench`, c=128, **Full mTLS**) | 16,668 QPS (p99 14.78ms) | **485,621 QPS** (p99 **0.52ms**) | **29.14x QPS**, **28.4x** lower p99 |
+| **High-Concurrency `Put`** (c=256 / c=512, Plaintext) | 19,506 / 24,703 QPS (p99 25.5 / 35.7ms) | **100,663 / 129,487 QPS** (p99 **4.99 / 9.28ms**) | **5.16x / 5.24x QPS**, **5.1x** lower p99 |
+| **High-Concurrency `Put`** (c=256, **Full mTLS**) | 11,517 QPS (p99 39.74ms) | **88,657 QPS** (p99 **5.27ms**) | **7.70x QPS**, **7.5x** lower p99 |
+| **Official Go `benchmark` `Range` / `Put`** (**Full mTLS**) | 12,867 / 8,959 QPS (p99 20.8 / 57.1ms) | **72,653 / 41,024 QPS** (p99 **5.8 / 12.5ms**) | **5.65x / 4.58x QPS**, **4.6x** lower p99 |
+| Mixed 80% Linearizable `Range` / 20% `Put` (Plaintext / mTLS) | 21,811 / 11,582 QPS | **154,565 / 122,099 QPS** (p99 **5.12 / 6.80ms**) | **7.09x / 10.54x QPS** |
+| `Txn` CAS (c=128) | 12,358 QPS (p99 18.56ms) | **53,960 QPS** (p99 **4.57ms**) | **4.37x QPS**, **4.1x** lower p99 |
+| Compact + Watch Fan-Out (200 watchers × 150 puts) | 49,085 ev/s (p99 20.35ms) | **105,866 ev/s** (p99 **4.50ms**) | **2.16x throughput**, **4.5x** lower p99 |
+| WAN 40ms RTT Write (CURP 1-RTT vs Raft 2-RTT) | 76.4 QPS (p50 105.2ms) | **183.3 QPS** (p50 **43.4ms**, 100% fast) | **2.40x QPS**, **-58.7%** p50 latency |
 
-See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) for complete plaintext, full-link mTLS, RSS, and Kubernetes methodology, and [DECISION_LOG.md](DECISION_LOG.md) for architecture and safety proofs.
+### 2. Apple M1 macOS (8C/16GB, Identical `F_FULLFSYNC`) & Real `kube-apiserver v1.37.0`
+
+| Workload (3-Node macOS arm64, Strict `F_FULLFSYNC`) | Stock Go `etcd v3.7.4` | **`retcd` v0.4.0** | Improvement |
+|---|---:|---:|---:|
+| Linearizable `Range` (`retcd-bench`, c=128, Plaintext / **Full mTLS**) | 61,600 / 28,062 QPS | **980,850 / 849,388 QPS** (p99 **0.30 / 0.39ms**) | **15.92x / 30.27x QPS**, **30x** lower p99 |
+| High-Concurrency `Put` (c=256 / c=512, Plaintext) | 7,441 / 13,851 QPS | **24,459 / 38,296 QPS** (p99 **25.5 / 30.0ms**) | **3.29x / 2.76x QPS**, **2.6x** lower p999 |
+| High-Concurrency `Put` (c=256, **Full mTLS**) | 7,418 QPS (p99 69.2ms) | **20,643 QPS** (p99 **29.2ms**) | **2.78x QPS**, **2.4x** lower p99 |
+| Real **`kube-apiserver v1.37.0`** Quorum GET / CREATE / LIST | 4,469 / 817 / 2,507 QPS | **8,623 / 1,788 / 3,503 QPS** | **1.93x / 2.19x / 1.40x QPS**, **-23% RSS** |
+| 3-Node Idle RSS (Plaintext / Full mTLS) | 90.1 / 97.4 MB | **24.1 / 29.3 MB** | **3.3x–3.7x lower** idle memory |
+
+See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) for complete Linux 6.6 XFS, macOS M1, full-link mTLS, RSS, and Kubernetes methodology, and [DECISION_LOG.md](DECISION_LOG.md) for architecture and safety proofs.
 
 ---
 

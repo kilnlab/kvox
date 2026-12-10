@@ -44,6 +44,7 @@ proptest = "=1.6.0"
 prost = "0.13"
 prost-types = "0.13"
 rand = { version = "0.8", features = ["small_rng"] }
+ring = "0.17"
 rustc-hash = "2.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }

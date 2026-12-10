@@ -1,9 +1,12 @@
+x-retcd-build: &retcd-build
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  image: retcd:0.4.0
+
 services:
   retcd1:
-    build:
-      context: ..
-      dockerfile: Dockerfile
-    image: retcd:0.4.0
+    <<: *retcd-build
     container_name: retcd1
     command:
       - --id=1
@@ -25,7 +28,7 @@ services:
     restart: unless-stopped
 
   retcd2:
-    image: retcd:0.4.0
+    <<: *retcd-build
     container_name: retcd2
     depends_on:
       - retcd1
@@ -49,7 +52,7 @@ services:
     restart: unless-stopped
 
   retcd3:
-    image: retcd:0.4.0
+    <<: *retcd-build
     container_name: retcd3
     depends_on:
       - retcd1

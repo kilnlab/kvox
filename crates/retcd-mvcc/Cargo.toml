@@ -18,8 +18,8 @@ crc32fast.workspace = true
 parking_lot.workspace = true
 retcd-proto = { path = "../retcd-proto" }
 retcd-storage = { path = "../retcd-storage" }
+ring.workspace = true
 rustc-hash.workspace = true
-sha2.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
