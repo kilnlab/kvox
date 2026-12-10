@@ -24,6 +24,7 @@ use retcd_mvcc::{
 };
 use retcd_proto::curppb::curp_server::Curp;
 use retcd_proto::etcdserverpb;
+use retcd_proto::etcdserverpb::auth_server::Auth;
 use retcd_proto::etcdserverpb::cluster_server::Cluster;
 use retcd_proto::etcdserverpb::kv_server::Kv;
 use retcd_proto::etcdserverpb::lease_client::LeaseClient;
@@ -33,8 +34,8 @@ use rustc_hash::FxHashMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch as tokio_watch};
-use tokio_rustls::TlsAcceptor;
 use tokio_stream::StreamExt;
+use tonic::metadata::MetadataValue;
 use tonic::{Request, Status};
 
 use crate::grpc::{map_node_err, GrpcService, ETCD_COMPAT_VERSION};
@@ -43,6 +44,7 @@ use crate::hpack::{
     HTTP_503_JSON_HEADERS, HTTP_JSON_RESP_HEADERS,
 };
 use crate::node::RetcdNode;
+use crate::tls::ReloadableTlsAcceptor;
 use crate::watch::{Watcher, FILTER_NO_DELETE, FILTER_NO_PUT};
 
 const CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -69,11 +71,11 @@ const WATCH_FRAGMENT_BYTES: usize = 1_500_000; // Split large watch responses wh
 const MAX_FORWARD_MSG_BYTES: usize = 64 * 1024 * 1024;
 
 /// Serves gRPC over HTTP/2 (plus HTTP/1.1 `/health`, `/version`, `/metrics`) on `listen_addr`,
-/// optionally wrapped in pure-Rust `rustls` TLS / mTLS with ALPN `["h2", "http/1.1"]`.
+/// optionally wrapped in hot-reloadable pure-Rust `rustls` TLS / mTLS with ALPN `["h2", "http/1.1"]`.
 pub async fn serve_h2_grpc(
     listen_addr: SocketAddr,
     node: Arc<RetcdNode>,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
     mut shutdown: tokio_watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(listen_addr).await?;
@@ -98,7 +100,7 @@ pub async fn serve_h2_grpc(
                 let n = Arc::clone(&node);
                 let s = svc.clone();
                 let sd = shutdown.clone();
-                let acc = tls_acceptor.clone();
+                let acc = tls_acceptor.as_ref().map(|r| r.current());
                 tokio::spawn(async move {
                     if let Some(acceptor) = acc {
                         match acceptor.accept(stream).await {
@@ -147,6 +149,7 @@ enum ConnOut {
 
 struct ActiveStream {
     method: RpcMethod,
+    auth_token: Option<Arc<str>>,
     header_buf: Vec<u8>,
     headers_complete: bool,
     data_buf: BytesMut,
@@ -642,13 +645,16 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             let end_stream = (flags & FLAG_END_STREAM) != 0;
 
                             if end_headers {
-                                let method = hpack.decode_path(frag).map_err(|e| {
-                                    std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                                })?;
+                                let (method, auth_token) = hpack
+                                    .decode_headers(frag, node.is_auth_enabled())
+                                    .map_err(|e| {
+                                        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+                                    })?;
                                 if method.is_streaming() {
                                     let st = start_streaming_rpc(
                                         stream_id,
                                         method,
+                                        auth_token,
                                         &node,
                                         &svc,
                                         out_tx.clone(),
@@ -670,6 +676,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                     dispatch_unary(
                                         stream_id,
                                         method,
+                                        auth_token,
                                         Bytes::new(),
                                         &svc,
                                         &out_tx,
@@ -680,6 +687,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         stream_id,
                                         ActiveStream {
                                             method,
+                                            auth_token,
                                             header_buf: Vec::new(),
                                             headers_complete: true,
                                             data_buf: BytesMut::new(),
@@ -695,6 +703,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                     stream_id,
                                     ActiveStream {
                                         method: RpcMethod::Unknown,
+                                        auth_token: None,
                                         header_buf: hb,
                                         headers_complete: false,
                                         data_buf: BytesMut::new(),
@@ -710,8 +719,9 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             if let Some(st) = streams.get_mut(&stream_id) {
                                 st.header_buf.extend_from_slice(&payload);
                                 if end_headers {
-                                    let method =
-                                        hpack.decode_path(&st.header_buf).map_err(|e| {
+                                    let (method, auth_token) = hpack
+                                        .decode_headers(&st.header_buf, node.is_auth_enabled())
+                                        .map_err(|e| {
                                             std::io::Error::new(
                                                 std::io::ErrorKind::InvalidData,
                                                 e,
@@ -719,11 +729,13 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         })?;
                                     st.header_buf.clear();
                                     st.method = method;
+                                    st.auth_token = auth_token.clone();
                                     st.headers_complete = true;
                                     if method.is_streaming() {
                                         let new_st = start_streaming_rpc(
                                             stream_id,
                                             method,
+                                            auth_token,
                                             &node,
                                             &svc,
                                             out_tx.clone(),
@@ -778,8 +790,9 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                     // HOT PATH: Single-DATA-frame unary RPC (99.99% of Range & Put)!
                                     if st.data_buf.is_empty() {
                                         let proto_slice = extract_grpc_payload_slice(data_slice);
-                                        // ZERO-ALLOC INLINE FAST PATH for KV/Range!!
-                                        if st.method == RpcMethod::KvRange {
+                                        // ZERO-ALLOC INLINE FAST PATH for KV/Range (single AtomicBool gate when Auth disabled)!
+                                        if st.method == RpcMethod::KvRange && !node.is_auth_enabled()
+                                        {
                                             if let Some(body) = proto_slice {
                                                 if try_handle_inline_range(
                                                     stream_id,
@@ -795,7 +808,9 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             }
                                         }
                                         // ZERO-SPAWN DIRECT SUBMISSION for mutating KV/Put and KV/Txn on Leader!
-                                        if (st.method == RpcMethod::KvPut || st.method == RpcMethod::KvTxn)
+                                        if !node.is_auth_enabled()
+                                            && (st.method == RpcMethod::KvPut
+                                                || st.method == RpcMethod::KvTxn)
                                             && node.is_leader()
                                         {
                                             if let Some(body) = proto_slice {
@@ -817,6 +832,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         dispatch_unary(
                                             stream_id,
                                             st.method,
+                                            st.auth_token,
                                             body_bytes,
                                             &svc,
                                             &out_tx,
@@ -828,6 +844,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         dispatch_unary(
                                             stream_id,
                                             st.method,
+                                            st.auth_token,
                                             body_bytes,
                                             &svc,
                                             &out_tx,
@@ -1075,9 +1092,22 @@ fn parse_simple_range_req(buf: &[u8]) -> Option<SimpleRangeReq<'_>> {
     })
 }
 
+#[inline]
+fn make_tonic_req<T>(msg: T, auth_token: Option<&str>) -> Request<T> {
+    let mut req = Request::new(msg);
+    if let Some(tok) = auth_token {
+        if let Ok(val) = MetadataValue::try_from(tok) {
+            req.metadata_mut().insert("token", val);
+        }
+    }
+    req
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dispatch_unary(
     stream_id: u32,
     method: RpcMethod,
+    auth_token: Option<Arc<str>>,
     body: Bytes,
     svc: &GrpcService,
     out_tx: &mpsc::UnboundedSender<ConnOut>,
@@ -1091,22 +1121,27 @@ fn dispatch_unary(
     let svc = svc.clone();
     let tx = out_tx.clone();
     tokio::spawn(async move {
+        let tok = auth_token.as_deref();
         let res: Result<Bytes, Status> = match method {
             RpcMethod::KvRange => {
                 decode_and_call(body, |r| async move {
-                    svc.range(Request::new(r)).await.map(|x| x.into_inner())
+                    svc.range(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
                 })
                 .await
             }
             RpcMethod::KvPut => {
                 decode_and_call(body, |r| async move {
-                    svc.put(Request::new(r)).await.map(|x| x.into_inner())
+                    svc.put(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
                 })
                 .await
             }
             RpcMethod::KvDeleteRange => {
                 decode_and_call(body, |r| async move {
-                    svc.delete_range(Request::new(r))
+                    svc.delete_range(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1114,19 +1149,23 @@ fn dispatch_unary(
             }
             RpcMethod::KvTxn => {
                 decode_and_call(body, |r| async move {
-                    svc.txn(Request::new(r)).await.map(|x| x.into_inner())
+                    svc.txn(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
                 })
                 .await
             }
             RpcMethod::KvCompact => {
                 decode_and_call(body, |r| async move {
-                    svc.compact(Request::new(r)).await.map(|x| x.into_inner())
+                    svc.compact(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
                 })
                 .await
             }
             RpcMethod::LeaseGrant => {
                 decode_and_call(body, |r| async move {
-                    svc.lease_grant(Request::new(r))
+                    svc.lease_grant(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1134,7 +1173,7 @@ fn dispatch_unary(
             }
             RpcMethod::LeaseRevoke => {
                 decode_and_call(body, |r| async move {
-                    svc.lease_revoke(Request::new(r))
+                    svc.lease_revoke(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1142,7 +1181,7 @@ fn dispatch_unary(
             }
             RpcMethod::LeaseTimeToLive => {
                 decode_and_call(body, |r| async move {
-                    svc.lease_time_to_live(Request::new(r))
+                    svc.lease_time_to_live(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1150,7 +1189,7 @@ fn dispatch_unary(
             }
             RpcMethod::LeaseLeases => {
                 decode_and_call(body, |r| async move {
-                    svc.lease_leases(Request::new(r))
+                    svc.lease_leases(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1158,19 +1197,23 @@ fn dispatch_unary(
             }
             RpcMethod::MaintenanceStatus => {
                 decode_and_call(body, |r| async move {
-                    svc.status(Request::new(r)).await.map(|x| x.into_inner())
+                    svc.status(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
                 })
                 .await
             }
             RpcMethod::MaintenanceAlarm => {
                 decode_and_call(body, |r| async move {
-                    svc.alarm(Request::new(r)).await.map(|x| x.into_inner())
+                    svc.alarm(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
                 })
                 .await
             }
             RpcMethod::MaintenanceDefragment => {
                 decode_and_call(body, |r| async move {
-                    svc.defragment(Request::new(r))
+                    svc.defragment(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1178,19 +1221,23 @@ fn dispatch_unary(
             }
             RpcMethod::MaintenanceHash => {
                 decode_and_call(body, |r| async move {
-                    svc.hash(Request::new(r)).await.map(|x| x.into_inner())
+                    svc.hash(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
                 })
                 .await
             }
             RpcMethod::MaintenanceHashKv => {
                 decode_and_call(body, |r| async move {
-                    svc.hash_kv(Request::new(r)).await.map(|x| x.into_inner())
+                    svc.hash_kv(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
                 })
                 .await
             }
             RpcMethod::MaintenanceMoveLeader => {
                 decode_and_call(body, |r| async move {
-                    svc.move_leader(Request::new(r))
+                    svc.move_leader(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1198,7 +1245,7 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberList => {
                 decode_and_call(body, |r| async move {
-                    svc.member_list(Request::new(r))
+                    svc.member_list(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1206,7 +1253,7 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberAdd => {
                 decode_and_call(body, |r| async move {
-                    svc.member_add(Request::new(r))
+                    svc.member_add(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1214,7 +1261,7 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberRemove => {
                 decode_and_call(body, |r| async move {
-                    svc.member_remove(Request::new(r))
+                    svc.member_remove(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1222,7 +1269,7 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberUpdate => {
                 decode_and_call(body, |r| async move {
-                    svc.member_update(Request::new(r))
+                    svc.member_update(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1230,7 +1277,143 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberPromote => {
                 decode_and_call(body, |r| async move {
-                    svc.member_promote(Request::new(r))
+                    svc.member_promote(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthEnable => {
+                decode_and_call(body, |r| async move {
+                    svc.auth_enable(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthDisable => {
+                decode_and_call(body, |r| async move {
+                    svc.auth_disable(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthStatus => {
+                decode_and_call(body, |r| async move {
+                    svc.auth_status(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthAuthenticate => {
+                decode_and_call(body, |r| async move {
+                    svc.authenticate(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthUserAdd => {
+                decode_and_call(body, |r| async move {
+                    svc.user_add(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthUserGet => {
+                decode_and_call(body, |r| async move {
+                    svc.user_get(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthUserList => {
+                decode_and_call(body, |r| async move {
+                    svc.user_list(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthUserDelete => {
+                decode_and_call(body, |r| async move {
+                    svc.user_delete(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthUserChangePassword => {
+                decode_and_call(body, |r| async move {
+                    svc.user_change_password(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthUserGrantRole => {
+                decode_and_call(body, |r| async move {
+                    svc.user_grant_role(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthUserRevokeRole => {
+                decode_and_call(body, |r| async move {
+                    svc.user_revoke_role(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthRoleAdd => {
+                decode_and_call(body, |r| async move {
+                    svc.role_add(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthRoleGet => {
+                decode_and_call(body, |r| async move {
+                    svc.role_get(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthRoleList => {
+                decode_and_call(body, |r| async move {
+                    svc.role_list(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthRoleDelete => {
+                decode_and_call(body, |r| async move {
+                    svc.role_delete(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthRoleGrantPermission => {
+                decode_and_call(body, |r| async move {
+                    svc.role_grant_permission(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::AuthRoleRevokePermission => {
+                decode_and_call(body, |r| async move {
+                    svc.role_revoke_permission(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1238,13 +1421,15 @@ fn dispatch_unary(
             }
             RpcMethod::CurpPropose => {
                 decode_and_call(body, |r| async move {
-                    svc.propose(Request::new(r)).await.map(|x| x.into_inner())
+                    svc.propose(make_tonic_req(r, tok))
+                        .await
+                        .map(|x| x.into_inner())
                 })
                 .await
             }
             RpcMethod::CurpWaitSynced => {
                 decode_and_call(body, |r| async move {
-                    svc.wait_synced(Request::new(r))
+                    svc.wait_synced(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1252,7 +1437,7 @@ fn dispatch_unary(
             }
             RpcMethod::CurpFetchCluster => {
                 decode_and_call(body, |r| async move {
-                    svc.fetch_cluster(Request::new(r))
+                    svc.fetch_cluster(make_tonic_req(r, tok))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1297,6 +1482,7 @@ where
 fn start_streaming_rpc(
     stream_id: u32,
     method: RpcMethod,
+    auth_token: Option<Arc<str>>,
     node: &Arc<RetcdNode>,
     svc: &GrpcService,
     out_tx: mpsc::UnboundedSender<ConnOut>,
@@ -1307,23 +1493,26 @@ fn start_streaming_rpc(
 
     match method {
         RpcMethod::Watch => {
+            let tok = auth_token.clone();
             tokio::spawn(async move {
                 let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
-                run_watch_stream(stream_id, node, &mut in_rx, out_tx).await;
+                run_watch_stream(stream_id, node, tok, &mut in_rx, out_tx).await;
             });
         }
         RpcMethod::LeaseKeepAlive => {
+            let tok = auth_token.clone();
             tokio::spawn(async move {
                 let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
-                run_lease_keepalive_stream(stream_id, node, &mut in_rx, out_tx).await;
+                run_lease_keepalive_stream(stream_id, node, tok, &mut in_rx, out_tx).await;
             });
         }
         RpcMethod::KvRangeStream => {
+            let tok = auth_token.clone();
             tokio::spawn(async move {
                 let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
                 if let Some(body) = in_rx.recv().await {
                     match etcdserverpb::RangeRequest::decode(body) {
-                        Ok(req) => match svc.range(Request::new(req)).await {
+                        Ok(req) => match svc.range(make_tonic_req(req, tok.as_deref())).await {
                             Ok(resp) => {
                                 let sr = etcdserverpb::RangeStreamResponse {
                                     range_response: Some(resp.into_inner()),
@@ -1361,10 +1550,22 @@ fn start_streaming_rpc(
             });
         }
         RpcMethod::MaintenanceSnapshot => {
+            let tok = auth_token.clone();
             tokio::spawn(async move {
                 // Consume initial empty SnapshotRequest frame (if any).
                 let _ = in_rx.recv().await;
                 let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
+                if node.is_auth_enabled() {
+                    if let Err(e) = node.check_root_permission(tok.as_deref()) {
+                        let st = map_node_err(e);
+                        let _ = out_tx.send(ConnOut::StreamEnd {
+                            stream_id,
+                            code: st.code() as u32,
+                            message: st.message().to_string(),
+                        });
+                        return;
+                    }
+                }
                 let node_for_snap = Arc::clone(&node);
                 let snap = match tokio::task::spawn_blocking(move || {
                     crate::snapshot_io::build_offline_snapshot(&node_for_snap)
@@ -1434,6 +1635,7 @@ fn start_streaming_rpc(
 
     ActiveStream {
         method,
+        auth_token,
         header_buf: Vec::new(),
         headers_complete: true,
         data_buf: BytesMut::new(),
@@ -1504,6 +1706,7 @@ fn send_watch_response_maybe_fragmented(
 async fn run_watch_stream(
     stream_id: u32,
     node: Arc<RetcdNode>,
+    auth_token: Option<Arc<str>>,
     in_rx: &mut mpsc::Receiver<Bytes>,
     out_tx: mpsc::UnboundedSender<ConnOut>,
 ) {
@@ -1527,6 +1730,26 @@ async fn run_watch_stream(
         };
         match req.request_union {
             Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(create)) => {
+                if node.is_auth_enabled() {
+                    if let Err(e) = node.check_kv_permission(
+                        auth_token.as_deref(),
+                        &create.key,
+                        &create.range_end,
+                        false,
+                    ) {
+                        let st = map_node_err(e);
+                        for (_, (w, handle)) in active {
+                            node.watch_hub.unregister(&w);
+                            handle.abort();
+                        }
+                        let _ = out_tx.send(ConnOut::StreamEnd {
+                            stream_id,
+                            code: st.code() as u32,
+                            message: st.message().to_string(),
+                        });
+                        return;
+                    }
+                }
                 let range = KeyRange::from_etcd(create.key, create.range_end);
                 let mut filters = 0u8;
                 for f in &create.filters {
@@ -1754,9 +1977,21 @@ async fn run_watch_stream(
 async fn run_lease_keepalive_stream(
     stream_id: u32,
     node: Arc<RetcdNode>,
+    auth_token: Option<Arc<str>>,
     in_rx: &mut mpsc::Receiver<Bytes>,
     out_tx: mpsc::UnboundedSender<ConnOut>,
 ) {
+    if node.is_auth_enabled() {
+        if let Err(e) = node.check_authenticated(auth_token.as_deref()) {
+            let st = map_node_err(e);
+            let _ = out_tx.send(ConnOut::StreamEnd {
+                stream_id,
+                code: st.code() as u32,
+                message: st.message().to_string(),
+            });
+            return;
+        }
+    }
     while let Some(raw) = in_rx.recv().await {
         let Ok(req) = etcdserverpb::LeaseKeepAliveRequest::decode(raw) else {
             break;
@@ -1766,7 +2001,7 @@ async fn run_lease_keepalive_stream(
                 let mut client = LeaseClient::new(ch)
                     .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
                     .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
-                let single = tokio_stream::once(req);
+                let single = make_tonic_req(tokio_stream::once(req), auth_token.as_deref());
                 if let Ok(resp_stream) = client.lease_keep_alive(single).await {
                     let mut inner = resp_stream.into_inner();
                     if let Some(Ok(resp)) = inner.next().await {
@@ -2499,5 +2734,290 @@ mod tests {
         flow.flush_pending(&mut dst);
         assert!(flow.pending.is_empty());
         assert!(!flow.stream_windows.contains_key(&1));
+    }
+
+    #[tokio::test]
+    async fn test_auth_rbac_bearer_token_over_h2_grpc() {
+        use crate::config::{PeerSpec, ServerConfig, TlsConfig, DEFAULT_TLS_RELOAD_INTERVAL_SECS};
+        use retcd_proto::authpb;
+        use retcd_proto::etcdserverpb::auth_client::AuthClient;
+        use retcd_proto::etcdserverpb::kv_client::KvClient;
+        use retcd_storage::SyncMode;
+        use tonic::transport::Endpoint;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind p");
+        let peer_addr = p_sock.local_addr().expect("p addr");
+        drop(p_sock);
+        let c_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+        let client_addr = c_sock.local_addr().expect("c addr");
+        drop(c_sock);
+
+        let cfg = ServerConfig {
+            node_id: 1,
+            name: "auth-node".into(),
+            cluster_id: 1,
+            listen_client_addr: client_addr,
+            listen_peer_addr: peer_addr,
+            metrics_addr: None,
+            data_dir: tmp.path().join("data"),
+            peers: vec![PeerSpec {
+                id: 1,
+                name: "auth-node".into(),
+                peer_addr,
+                client_addr,
+            }],
+            wal_sync_mode: SyncMode::None,
+            wal_segment_size: 4 * 1024 * 1024,
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 30,
+            snapshot_entries: 0,
+            lease_read_enabled: true,
+            peer_latency_ms: 0,
+            quota_backend_bytes: -1,
+            cold_cache_bytes: 1024 * 1024,
+            cold_segment_bytes: 1024 * 1024,
+            snapshot_rate_bytes_per_sec: 0,
+            watch_progress_notify_interval_secs: 10,
+            initial_cluster_state_existing: false,
+            client_tls: TlsConfig::default(),
+            peer_tls: TlsConfig::default(),
+            tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+        };
+
+        let (sd_tx, sd_rx) = tokio_watch::channel(false);
+        let node = RetcdNode::start(cfg, sd_rx.clone()).expect("start node");
+        let srv_node = Arc::clone(&node);
+        let srv_sd = sd_rx.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = serve_h2_grpc(client_addr, srv_node, None, srv_sd).await;
+        });
+
+        for _ in 0..50 {
+            if node.is_leader() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(node.is_leader());
+
+        let ch = Endpoint::from_shared(format!("http://{client_addr}"))
+            .expect("ep")
+            .connect()
+            .await
+            .expect("connect");
+        let mut auth = AuthClient::new(ch.clone());
+        let mut kv = KvClient::new(ch);
+
+        // 1. Auth disabled by default -> unauthenticated Put/Range works!
+        assert!(!node.is_auth_enabled());
+        kv.put(etcdserverpb::PutRequest {
+            key: Bytes::from_static(b"pub/k1"),
+            value: Bytes::from_static(b"v1"),
+            ..Default::default()
+        })
+        .await
+        .expect("unauth put while disabled");
+
+        // 2. Bootstrap root user + root role + enable Auth.
+        auth.user_add(etcdserverpb::AuthUserAddRequest {
+            name: "root".into(),
+            password: "root-secret".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("add root");
+        auth.role_add(etcdserverpb::AuthRoleAddRequest {
+            name: "root".into(),
+        })
+        .await
+        .expect("add root role");
+        auth.user_grant_role(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "root".into(),
+            role: "root".into(),
+        })
+        .await
+        .expect("grant root role");
+        auth.auth_enable(etcdserverpb::AuthEnableRequest {})
+            .await
+            .expect("auth enable");
+        assert!(node.is_auth_enabled());
+
+        // 3. Unauthenticated Range MUST fail with Unauthenticated!
+        let err = kv
+            .range(etcdserverpb::RangeRequest {
+                key: Bytes::from_static(b"pub/k1"),
+                ..Default::default()
+            })
+            .await
+            .expect_err("unauth range must fail");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // 4. Authenticate as root and create limited user `alice` on prefix `app/`.
+        let root_tok = auth
+            .authenticate(etcdserverpb::AuthenticateRequest {
+                name: "root".into(),
+                password: "root-secret".into(),
+            })
+            .await
+            .expect("auth root")
+            .into_inner()
+            .token;
+
+        fn with_bearer<T>(msg: T, tok: &str, use_bearer: bool) -> Request<T> {
+            let mut req = Request::new(msg);
+            if use_bearer {
+                req.metadata_mut().insert(
+                    "authorization",
+                    MetadataValue::try_from(format!("Bearer {tok}")).expect("hdr"),
+                );
+            } else {
+                req.metadata_mut()
+                    .insert("token", MetadataValue::try_from(tok).expect("hdr"));
+            }
+            req
+        }
+
+        auth.user_add(with_bearer(
+            etcdserverpb::AuthUserAddRequest {
+                name: "alice".into(),
+                password: "alice-pw".into(),
+                ..Default::default()
+            },
+            &root_tok,
+            true,
+        ))
+        .await
+        .expect("add alice");
+        auth.role_add(with_bearer(
+            etcdserverpb::AuthRoleAddRequest {
+                name: "app-rw".into(),
+            },
+            &root_tok,
+            true,
+        ))
+        .await
+        .expect("add app-rw");
+        auth.role_grant_permission(with_bearer(
+            etcdserverpb::AuthRoleGrantPermissionRequest {
+                name: "app-rw".into(),
+                perm: Some(authpb::Permission {
+                    perm_type: authpb::permission::Type::Readwrite as i32,
+                    key: Bytes::from_static(b"app/"),
+                    range_end: Bytes::from_static(b"app0"),
+                }),
+            },
+            &root_tok,
+            true,
+        ))
+        .await
+        .expect("grant perm");
+        auth.user_grant_role(with_bearer(
+            etcdserverpb::AuthUserGrantRoleRequest {
+                user: "alice".into(),
+                role: "app-rw".into(),
+            },
+            &root_tok,
+            true,
+        ))
+        .await
+        .expect("grant role");
+
+        let alice_tok = auth
+            .authenticate(etcdserverpb::AuthenticateRequest {
+                name: "alice".into(),
+                password: "alice-pw".into(),
+            })
+            .await
+            .expect("auth alice")
+            .into_inner()
+            .token;
+
+        // 5. Alice can Put & Range under `app/` using BOTH `Authorization: Bearer` AND `token` header!
+        kv.put(with_bearer(
+            etcdserverpb::PutRequest {
+                key: Bytes::from_static(b"app/hello"),
+                value: Bytes::from_static(b"world"),
+                ..Default::default()
+            },
+            &alice_tok,
+            true,
+        ))
+        .await
+        .expect("alice put app/hello");
+
+        let got = kv
+            .range(with_bearer(
+                etcdserverpb::RangeRequest {
+                    key: Bytes::from_static(b"app/hello"),
+                    ..Default::default()
+                },
+                &alice_tok,
+                false,
+            ))
+            .await
+            .expect("alice get app/hello")
+            .into_inner();
+        assert_eq!(got.kvs[0].value.as_ref(), b"world");
+
+        // 6. Alice CANNOT read or write outside `app/` -> PermissionDenied!
+        let denied = kv
+            .range(with_bearer(
+                etcdserverpb::RangeRequest {
+                    key: Bytes::from_static(b"pub/k1"),
+                    ..Default::default()
+                },
+                &alice_tok,
+                true,
+            ))
+            .await
+            .expect_err("alice must be denied pub/k1");
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        // 7. Delete alice -> token immediately invalidated!
+        auth.user_delete(with_bearer(
+            etcdserverpb::AuthUserDeleteRequest {
+                name: "alice".into(),
+            },
+            &root_tok,
+            false,
+        ))
+        .await
+        .expect("delete alice");
+        let revoked = kv
+            .range(with_bearer(
+                etcdserverpb::RangeRequest {
+                    key: Bytes::from_static(b"app/hello"),
+                    ..Default::default()
+                },
+                &alice_tok,
+                true,
+            ))
+            .await
+            .expect_err("deleted user token must be rejected");
+        assert_eq!(revoked.code(), tonic::Code::Unauthenticated);
+
+        // 8. Disable Auth -> fast unauthenticated path immediately resumes!
+        auth.auth_disable(with_bearer(
+            etcdserverpb::AuthDisableRequest {},
+            &root_tok,
+            true,
+        ))
+        .await
+        .expect("auth disable");
+        assert!(!node.is_auth_enabled());
+        let ok_after = kv
+            .range(etcdserverpb::RangeRequest {
+                key: Bytes::from_static(b"app/hello"),
+                ..Default::default()
+            })
+            .await
+            .expect("unauth range after disable")
+            .into_inner();
+        assert_eq!(ok_after.kvs[0].value.as_ref(), b"world");
+
+        let _ = sd_tx.send(true);
+        let _ = srv_task.await;
     }
 }

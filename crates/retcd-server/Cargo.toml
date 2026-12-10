@@ -1,7 +1,12 @@
 [package]
 name = "retcd-server"
+description = "retcd server binary and retcdutl disaster-recovery & Go etcd migration utility"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true

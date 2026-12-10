@@ -7,6 +7,7 @@ use retcd_storage::{
 };
 
 pub const DEFAULT_QUOTA_BACKEND_BYTES: i64 = 2 * 1024 * 1024 * 1024; // 2 GiB (matches etcd default)
+pub const DEFAULT_TLS_RELOAD_INTERVAL_SECS: u64 = 2;
 
 /// Parses a node ID in decimal (`4`) or `0x`-prefixed hex (`0x4`).
 pub fn parse_node_id(s: &str) -> Result<u64, String> {
@@ -124,6 +125,8 @@ pub struct ServerConfig {
     pub client_tls: TlsConfig,
     /// Internal Raft peer transport TLS / mTLS settings (`--peer-cert-file`, `--peer-key-file`, `--peer-trusted-ca-file`, `--peer-client-cert-auth`).
     pub peer_tls: TlsConfig,
+    /// Periodic certificate/CA file check interval in seconds for zero-downtime TLS hot-reload (`0` = SIGHUP only).
+    pub tls_reload_interval_secs: u64,
 }
 
 impl ServerConfig {

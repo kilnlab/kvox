@@ -1,7 +1,12 @@
 [package]
 name = "retcd-consensus"
+description = "Sans-IO deterministic Pipelined Raft, LeaseRead, dynamic membership, and CURP consensus core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true

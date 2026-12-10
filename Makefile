@@ -1,4 +1,7 @@
-.PHONY: check fmt clippy test sim compat chaos k8s bench build-release clean
+.PHONY: bootstrap check fmt clippy test sim compat chaos k8s bench build-release clean
+
+bootstrap:
+	bash scripts/bootstrap-tools.sh
 
 check: fmt clippy test
 

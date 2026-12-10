@@ -1,7 +1,12 @@
 [package]
 name = "retcd-mvcc"
+description = "Hybrid cold/hot MVCC key-value, Lease, Alarm, and Auth/RBAC state machine for retcd"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lints]
 workspace = true
@@ -13,6 +18,7 @@ parking_lot.workspace = true
 retcd-proto = { path = "../retcd-proto" }
 retcd-storage = { path = "../retcd-storage" }
 rustc-hash.workspace = true
+sha2.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

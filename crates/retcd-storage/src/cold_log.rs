@@ -621,6 +621,8 @@ impl ColdBackend for DiskColdLog {
             }
             if let Ok(f) = OpenOptions::new().read(true).write(true).open(&path) {
                 sync_file(&f, mode)?;
+                // Evict freshly synced clean cold-segment pages from Linux page cache.
+                let _ = set_nocache(&f, true);
             }
             if let Some(seg) = self.segments.write().get_mut(&id) {
                 seg.dirty = false;

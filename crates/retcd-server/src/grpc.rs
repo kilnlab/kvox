@@ -3,14 +3,19 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use futures::Stream;
+use rand::RngCore;
 use retcd_consensus::{ConsensusError, MemberInfo, ProposeId};
 use retcd_mvcc::{
-    AlarmAction, AlarmType, CommandResult, DeleteRangeCmd, DeleteRangeOutput, KeyRange, MvccError,
-    PutCmd, PutOutput, RangeCmd, RangeOutput, StateMachineCommand, TxnCmd, TxnOpResult, TxnOutput,
+    hash_password_with_salt, AlarmAction, AlarmType, AuthCommand, AuthPermType, AuthPermission,
+    CommandResult, DeleteRangeCmd, DeleteRangeOutput, KeyRange, MvccError, PutCmd, PutOutput,
+    RangeCmd, RangeOutput, StateMachineCommand, TxnCmd, TxnOpResult, TxnOutput,
 };
+use retcd_proto::authpb;
 use retcd_proto::curppb;
 use retcd_proto::curppb::curp_server::Curp;
 use retcd_proto::etcdserverpb;
+use retcd_proto::etcdserverpb::auth_client::AuthClient;
+use retcd_proto::etcdserverpb::auth_server::Auth;
 use retcd_proto::etcdserverpb::cluster_client::ClusterClient;
 use retcd_proto::etcdserverpb::cluster_server::Cluster;
 use retcd_proto::etcdserverpb::kv_client::KvClient;
@@ -24,6 +29,7 @@ use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
+use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::node::{NodeError, RetcdNode};
@@ -74,6 +80,51 @@ pub fn map_node_err(err: NodeError) -> Status {
         }
         NodeError::Mvcc(MvccError::DuplicateKeyInTxn) => {
             Status::invalid_argument("etcdserver: duplicate key given in txn request")
+        }
+        NodeError::Mvcc(MvccError::RootUserNotExist) => {
+            Status::failed_precondition("etcdserver: root user does not exist")
+        }
+        NodeError::Mvcc(MvccError::RootRoleNotExist) => {
+            Status::failed_precondition("etcdserver: root user does not have root role")
+        }
+        NodeError::Mvcc(MvccError::UserAlreadyExist) => {
+            Status::failed_precondition("etcdserver: user name already exists")
+        }
+        NodeError::Mvcc(MvccError::UserEmpty) => {
+            Status::invalid_argument("etcdserver: user name is empty")
+        }
+        NodeError::Mvcc(MvccError::UserNotFound) => {
+            Status::failed_precondition("etcdserver: user name not found")
+        }
+        NodeError::Mvcc(MvccError::RoleAlreadyExist) => {
+            Status::failed_precondition("etcdserver: role name already exists")
+        }
+        NodeError::Mvcc(MvccError::RoleNotFound) => {
+            Status::failed_precondition("etcdserver: role name not found")
+        }
+        NodeError::Mvcc(MvccError::RoleEmpty) => {
+            Status::invalid_argument("etcdserver: role name is empty")
+        }
+        NodeError::Mvcc(MvccError::RoleNotGranted) => {
+            Status::failed_precondition("etcdserver: role is not granted to the user")
+        }
+        NodeError::Mvcc(MvccError::PermissionNotGranted) => {
+            Status::failed_precondition("etcdserver: permission is not granted to the role")
+        }
+        NodeError::Mvcc(MvccError::InvalidAuthMgmt) => {
+            Status::invalid_argument("etcdserver: invalid auth management")
+        }
+        NodeError::Mvcc(MvccError::AuthFailed) => Status::invalid_argument(
+            "etcdserver: authentication failed, invalid user ID or password",
+        ),
+        NodeError::Mvcc(MvccError::PermissionDenied) => {
+            Status::permission_denied("etcdserver: permission denied")
+        }
+        NodeError::Mvcc(MvccError::AuthNotEnabled) => {
+            Status::failed_precondition("etcdserver: authentication is not enabled")
+        }
+        NodeError::Mvcc(MvccError::InvalidAuthToken) => {
+            Status::unauthenticated("etcdserver: invalid auth token")
         }
         NodeError::NoLeader => Status::unavailable("etcdserver: no leader"),
         NodeError::InvalidArgument(msg) => Status::invalid_argument(msg),
@@ -138,6 +189,41 @@ impl GrpcService {
 
     fn map_err(err: NodeError) -> Status {
         map_node_err(err)
+    }
+
+    #[inline]
+    fn extract_token<T>(&self, req: &Request<T>) -> Option<String> {
+        if !self.node.is_auth_enabled() {
+            return None;
+        }
+        req.metadata()
+            .get("token")
+            .or_else(|| req.metadata().get("authorization"))
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned)
+    }
+
+    #[inline]
+    fn forward_req<T>(msg: T, token: Option<&str>) -> Request<T> {
+        let mut r = Request::new(msg);
+        if let Some(tok) = token {
+            if let Ok(val) = MetadataValue::try_from(tok) {
+                r.metadata_mut().insert("token", val);
+            }
+        }
+        r
+    }
+
+    fn forward_auth_client(ch: tonic::transport::Channel) -> AuthClient<tonic::transport::Channel> {
+        AuthClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MSG_BYTES)
+    }
+
+    fn hash_plaintext_password(password: &str) -> String {
+        let mut salt = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut salt);
+        hash_password_with_salt(password, salt)
     }
 
     fn forward_kv_client(ch: tonic::transport::Channel) -> KvClient<tonic::transport::Channel> {
@@ -249,7 +335,13 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::RangeRequest>,
     ) -> Result<Response<etcdserverpb::RangeResponse>, Status> {
+        let token = self.extract_token(&request);
         let req = request.into_inner();
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_kv_permission(token.as_deref(), &req.key, &req.range_end, false)
+                .map_err(Self::map_err)?;
+        }
         let serializable = req.serializable;
         let keys_only = req.keys_only;
 
@@ -257,7 +349,7 @@ impl Kv for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client.range(req).await;
+            let res = client.range(Self::forward_req(req, token.as_deref())).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -291,12 +383,18 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::PutRequest>,
     ) -> Result<Response<etcdserverpb::PutResponse>, Status> {
+        let token = self.extract_token(&request);
         let req = request.into_inner();
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_kv_permission(token.as_deref(), &req.key, &[], true)
+                .map_err(Self::map_err)?;
+        }
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client.put(req).await;
+            let res = client.put(Self::forward_req(req, token.as_deref())).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -325,12 +423,20 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::DeleteRangeRequest>,
     ) -> Result<Response<etcdserverpb::DeleteRangeResponse>, Status> {
+        let token = self.extract_token(&request);
         let req = request.into_inner();
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_kv_permission(token.as_deref(), &req.key, &req.range_end, true)
+                .map_err(Self::map_err)?;
+        }
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client.delete_range(req).await;
+            let res = client
+                .delete_range(Self::forward_req(req, token.as_deref()))
+                .await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -356,12 +462,20 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::TxnRequest>,
     ) -> Result<Response<etcdserverpb::TxnResponse>, Status> {
+        let token = self.extract_token(&request);
         let req = request.into_inner();
+        let auth_enabled = self.node.is_auth_enabled();
         if !self.node.is_leader() {
+            if auth_enabled {
+                let txn_check = TxnCmd::from_proto(req.clone());
+                self.node
+                    .check_txn_permission(token.as_deref(), &txn_check)
+                    .map_err(Self::map_err)?;
+            }
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client.txn(req).await;
+            let res = client.txn(Self::forward_req(req, token.as_deref())).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -374,6 +488,11 @@ impl Kv for GrpcService {
             .kv_txn_total
             .fetch_add(1, Ordering::Relaxed);
         let txn_cmd = TxnCmd::from_proto(req);
+        if auth_enabled {
+            self.node
+                .check_txn_permission(token.as_deref(), &txn_cmd)
+                .map_err(Self::map_err)?;
+        }
         if txn_cmd.is_readonly() {
             let out = self
                 .node
@@ -401,12 +520,20 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::CompactionRequest>,
     ) -> Result<Response<etcdserverpb::CompactionResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client.compact(req).await;
+            let res = client
+                .compact(Self::forward_req(req, token.as_deref()))
+                .await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -674,11 +801,19 @@ impl Lease for GrpcService {
         &self,
         request: Request<etcdserverpb::LeaseGrantRequest>,
     ) -> Result<Response<etcdserverpb::LeaseGrantResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_authenticated(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let mut req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_lease_client(ch);
-            return client.lease_grant(req).await;
+            return client
+                .lease_grant(Self::forward_req(req, token.as_deref()))
+                .await;
         }
         self.node
             .enforce_write_quota(64)
@@ -707,11 +842,19 @@ impl Lease for GrpcService {
         &self,
         request: Request<etcdserverpb::LeaseRevokeRequest>,
     ) -> Result<Response<etcdserverpb::LeaseRevokeResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_authenticated(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_lease_client(ch);
-            return client.lease_revoke(req).await;
+            return client
+                .lease_revoke(Self::forward_req(req, token.as_deref()))
+                .await;
         }
         let cmd = StateMachineCommand::LeaseRevoke { id: req.id };
         let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
@@ -775,11 +918,19 @@ impl Lease for GrpcService {
         &self,
         request: Request<etcdserverpb::LeaseTimeToLiveRequest>,
     ) -> Result<Response<etcdserverpb::LeaseTimeToLiveResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_authenticated(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_lease_client(ch);
-            return client.lease_time_to_live(req).await;
+            return client
+                .lease_time_to_live(Self::forward_req(req, token.as_deref()))
+                .await;
         }
         let cur_rev = self.node.mvcc.current_revision();
         match self.node.mvcc.lease_info(req.id) {
@@ -835,6 +986,12 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::AlarmRequest>,
     ) -> Result<Response<etcdserverpb::AlarmResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         let action = AlarmAction::from_i32(req.action);
         let alarm = AlarmType::from_i32(req.alarm);
@@ -864,7 +1021,7 @@ impl Maintenance for GrpcService {
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_maint_client(ch);
-            return client.alarm(req).await;
+            return client.alarm(Self::forward_req(req, token.as_deref())).await;
         }
 
         let member_id = if req.member_id == 0 && action == AlarmAction::Activate {
@@ -935,8 +1092,14 @@ impl Maintenance for GrpcService {
 
     async fn defragment(
         &self,
-        _request: Request<etcdserverpb::DefragmentRequest>,
+        request: Request<etcdserverpb::DefragmentRequest>,
     ) -> Result<Response<etcdserverpb::DefragmentResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let _ = self.node.defragment().await.map_err(Self::map_err)?;
         let cur_rev = self.node.mvcc.current_revision();
         Ok(Response::new(etcdserverpb::DefragmentResponse {
@@ -946,8 +1109,14 @@ impl Maintenance for GrpcService {
 
     async fn hash(
         &self,
-        _request: Request<etcdserverpb::HashRequest>,
+        request: Request<etcdserverpb::HashRequest>,
     ) -> Result<Response<etcdserverpb::HashResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let (h, rev, _) = self
             .node
             .mvcc
@@ -963,6 +1132,12 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::HashKvRequest>,
     ) -> Result<Response<etcdserverpb::HashKvResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         let (h, rev, comp) = self
             .node
@@ -979,8 +1154,14 @@ impl Maintenance for GrpcService {
 
     async fn snapshot(
         &self,
-        _request: Request<etcdserverpb::SnapshotRequest>,
+        request: Request<etcdserverpb::SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let node = Arc::clone(&self.node);
         let snap =
             tokio::task::spawn_blocking(move || crate::snapshot_io::build_offline_snapshot(&node))
@@ -1019,6 +1200,12 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::MoveLeaderRequest>,
     ) -> Result<Response<etcdserverpb::MoveLeaderResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         if !self.node.is_leader() {
             return Err(Status::failed_precondition("etcdserver: not leader"));
@@ -1047,12 +1234,20 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberAddRequest>,
     ) -> Result<Response<etcdserverpb::MemberAddResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_cluster_client(ch);
-            let res = client.member_add(req).await;
+            let res = client
+                .member_add(Self::forward_req(req, token.as_deref()))
+                .await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1077,12 +1272,20 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberRemoveRequest>,
     ) -> Result<Response<etcdserverpb::MemberRemoveResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_cluster_client(ch);
-            let res = client.member_remove(req).await;
+            let res = client
+                .member_remove(Self::forward_req(req, token.as_deref()))
+                .await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1106,12 +1309,20 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberUpdateRequest>,
     ) -> Result<Response<etcdserverpb::MemberUpdateResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_cluster_client(ch);
-            let res = client.member_update(req).await;
+            let res = client
+                .member_update(Self::forward_req(req, token.as_deref()))
+                .await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1171,12 +1382,20 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberPromoteRequest>,
     ) -> Result<Response<etcdserverpb::MemberPromoteResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_cluster_client(ch);
-            let res = client.member_promote(req).await;
+            let res = client
+                .member_promote(Self::forward_req(req, token.as_deref()))
+                .await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1194,6 +1413,595 @@ impl Cluster for GrpcService {
             header: Some(self.header(cur_rev)),
             members: members.into_iter().map(Self::member_to_proto).collect(),
         }))
+    }
+}
+
+#[tonic::async_trait]
+impl Auth for GrpcService {
+    async fn auth_enable(
+        &self,
+        request: Request<etcdserverpb::AuthEnableRequest>,
+    ) -> Result<Response<etcdserverpb::AuthEnableResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .auth_enable(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let mut signing_key = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut signing_key);
+        let cmd = StateMachineCommand::Auth(AuthCommand::Enable { signing_key });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(etcdserverpb::AuthEnableResponse {
+            header: Some(self.header(rev)),
+        }))
+    }
+
+    async fn auth_disable(
+        &self,
+        request: Request<etcdserverpb::AuthDisableRequest>,
+    ) -> Result<Response<etcdserverpb::AuthDisableResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .auth_disable(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let cmd = StateMachineCommand::Auth(AuthCommand::Disable);
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(etcdserverpb::AuthDisableResponse {
+            header: Some(self.header(rev)),
+        }))
+    }
+
+    async fn auth_status(
+        &self,
+        _request: Request<etcdserverpb::AuthStatusRequest>,
+    ) -> Result<Response<etcdserverpb::AuthStatusResponse>, Status> {
+        let (enabled, auth_revision) = self.node.mvcc.auth_status();
+        let rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::AuthStatusResponse {
+            header: Some(self.header(rev)),
+            enabled,
+            auth_revision,
+        }))
+    }
+
+    async fn authenticate(
+        &self,
+        request: Request<etcdserverpb::AuthenticateRequest>,
+    ) -> Result<Response<etcdserverpb::AuthenticateResponse>, Status> {
+        let req = request.into_inner();
+        let token = self
+            .node
+            .mvcc
+            .auth_authenticate(&req.name, &req.password, RetcdNode::unix_now_secs())
+            .map_err(|e| Self::map_err(e.into()))?;
+        let rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::AuthenticateResponse {
+            header: Some(self.header(rev)),
+            token,
+        }))
+    }
+
+    async fn user_add(
+        &self,
+        request: Request<etcdserverpb::AuthUserAddRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserAddResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .user_add(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let no_password = req.options.as_ref().is_some_and(|o| o.no_password);
+        let hashed_password = if no_password {
+            String::new()
+        } else if !req.hashed_password.is_empty() && req.hashed_password.starts_with("v1:") {
+            req.hashed_password
+        } else {
+            Self::hash_plaintext_password(&req.password)
+        };
+        let cmd = StateMachineCommand::Auth(AuthCommand::UserAdd {
+            name: req.name,
+            hashed_password,
+            no_password,
+        });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(etcdserverpb::AuthUserAddResponse {
+            header: Some(self.header(rev)),
+        }))
+    }
+
+    async fn user_get(
+        &self,
+        request: Request<etcdserverpb::AuthUserGetRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserGetResponse>, Status> {
+        let token = self.extract_token(&request);
+        let req = request.into_inner();
+        if self.node.is_auth_enabled() {
+            let id = self
+                .node
+                .verify_auth_token(token.as_deref())
+                .map_err(Self::map_err)?;
+            if !id.is_root && id.username != req.name {
+                return Err(Status::permission_denied("etcdserver: permission denied"));
+            }
+        }
+        let roles = self
+            .node
+            .mvcc
+            .auth_user_get(&req.name)
+            .map_err(|e| Self::map_err(e.into()))?;
+        let rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::AuthUserGetResponse {
+            header: Some(self.header(rev)),
+            roles,
+        }))
+    }
+
+    async fn user_list(
+        &self,
+        request: Request<etcdserverpb::AuthUserListRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserListResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let users = self.node.mvcc.auth_user_list();
+        let rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::AuthUserListResponse {
+            header: Some(self.header(rev)),
+            users,
+        }))
+    }
+
+    async fn user_delete(
+        &self,
+        request: Request<etcdserverpb::AuthUserDeleteRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserDeleteResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .user_delete(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let cmd = StateMachineCommand::Auth(AuthCommand::UserDelete { name: req.name });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(etcdserverpb::AuthUserDeleteResponse {
+            header: Some(self.header(rev)),
+        }))
+    }
+
+    async fn user_change_password(
+        &self,
+        request: Request<etcdserverpb::AuthUserChangePasswordRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserChangePasswordResponse>, Status> {
+        let token = self.extract_token(&request);
+        let req = request.into_inner();
+        if self.node.is_auth_enabled() {
+            let id = self
+                .node
+                .verify_auth_token(token.as_deref())
+                .map_err(Self::map_err)?;
+            if !id.is_root && id.username != req.name {
+                return Err(Status::permission_denied("etcdserver: permission denied"));
+            }
+        }
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .user_change_password(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let hashed_password =
+            if !req.hashed_password.is_empty() && req.hashed_password.starts_with("v1:") {
+                req.hashed_password
+            } else {
+                Self::hash_plaintext_password(&req.password)
+            };
+        let cmd = StateMachineCommand::Auth(AuthCommand::UserChangePassword {
+            name: req.name,
+            hashed_password,
+        });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(
+            etcdserverpb::AuthUserChangePasswordResponse {
+                header: Some(self.header(rev)),
+            },
+        ))
+    }
+
+    async fn user_grant_role(
+        &self,
+        request: Request<etcdserverpb::AuthUserGrantRoleRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserGrantRoleResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .user_grant_role(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let cmd = StateMachineCommand::Auth(AuthCommand::UserGrantRole {
+            user: req.user,
+            role: req.role,
+        });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(etcdserverpb::AuthUserGrantRoleResponse {
+            header: Some(self.header(rev)),
+        }))
+    }
+
+    async fn user_revoke_role(
+        &self,
+        request: Request<etcdserverpb::AuthUserRevokeRoleRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserRevokeRoleResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .user_revoke_role(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let cmd = StateMachineCommand::Auth(AuthCommand::UserRevokeRole {
+            user: req.name,
+            role: req.role,
+        });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(etcdserverpb::AuthUserRevokeRoleResponse {
+            header: Some(self.header(rev)),
+        }))
+    }
+
+    async fn role_add(
+        &self,
+        request: Request<etcdserverpb::AuthRoleAddRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleAddResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .role_add(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let cmd = StateMachineCommand::Auth(AuthCommand::RoleAdd { name: req.name });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(etcdserverpb::AuthRoleAddResponse {
+            header: Some(self.header(rev)),
+        }))
+    }
+
+    async fn role_get(
+        &self,
+        request: Request<etcdserverpb::AuthRoleGetRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleGetResponse>, Status> {
+        let token = self.extract_token(&request);
+        let req = request.into_inner();
+        if self.node.is_auth_enabled() {
+            let id = self
+                .node
+                .verify_auth_token(token.as_deref())
+                .map_err(Self::map_err)?;
+            if !id.is_root {
+                let user_roles = self
+                    .node
+                    .mvcc
+                    .auth_user_get(&id.username)
+                    .unwrap_or_default();
+                if !user_roles.iter().any(|r| r == &req.role) {
+                    return Err(Status::permission_denied("etcdserver: permission denied"));
+                }
+            }
+        }
+        let perms = self
+            .node
+            .mvcc
+            .auth_role_get(&req.role)
+            .map_err(|e| Self::map_err(e.into()))?;
+        let pb_perms = perms
+            .into_iter()
+            .map(|p| authpb::Permission {
+                perm_type: p.perm_type as i32,
+                key: p.key,
+                range_end: p.range_end,
+            })
+            .collect();
+        let rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::AuthRoleGetResponse {
+            header: Some(self.header(rev)),
+            perm: pb_perms,
+        }))
+    }
+
+    async fn role_list(
+        &self,
+        request: Request<etcdserverpb::AuthRoleListRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleListResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let roles = self.node.mvcc.auth_role_list();
+        let rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::AuthRoleListResponse {
+            header: Some(self.header(rev)),
+            roles,
+        }))
+    }
+
+    async fn role_delete(
+        &self,
+        request: Request<etcdserverpb::AuthRoleDeleteRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleDeleteResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .role_delete(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let cmd = StateMachineCommand::Auth(AuthCommand::RoleDelete { name: req.role });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(etcdserverpb::AuthRoleDeleteResponse {
+            header: Some(self.header(rev)),
+        }))
+    }
+
+    async fn role_grant_permission(
+        &self,
+        request: Request<etcdserverpb::AuthRoleGrantPermissionRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleGrantPermissionResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .role_grant_permission(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let Some(pb_perm) = req.perm else {
+            return Err(Status::invalid_argument("etcdserver: permission not given"));
+        };
+        let perm_type =
+            AuthPermType::from_i32(pb_perm.perm_type).map_err(|e| Self::map_err(e.into()))?;
+        let cmd = StateMachineCommand::Auth(AuthCommand::RoleGrantPermission {
+            role: req.name,
+            perm: AuthPermission {
+                perm_type,
+                key: pb_perm.key,
+                range_end: pb_perm.range_end,
+            },
+        });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(
+            etcdserverpb::AuthRoleGrantPermissionResponse {
+                header: Some(self.header(rev)),
+            },
+        ))
+    }
+
+    async fn role_revoke_permission(
+        &self,
+        request: Request<etcdserverpb::AuthRoleRevokePermissionRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleRevokePermissionResponse>, Status> {
+        let token = self.extract_token(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_root_permission(token.as_deref())
+                .map_err(Self::map_err)?;
+        }
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client
+                .role_revoke_permission(Self::forward_req(req, token.as_deref()))
+                .await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let cmd = StateMachineCommand::Auth(AuthCommand::RoleRevokePermission {
+            role: req.role,
+            key: req.key,
+            range_end: req.range_end,
+        });
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        let rev = match res {
+            CommandResult::Auth { revision, .. } => revision,
+            _ => self.node.mvcc.current_revision(),
+        };
+        Ok(Response::new(
+            etcdserverpb::AuthRoleRevokePermissionResponse {
+                header: Some(self.header(rev)),
+            },
+        ))
     }
 }
 

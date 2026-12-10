@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RETCD="$ROOT/target/release/retcd"
 RETCDUTL="$ROOT/target/release/retcdutl"
 RETCD_BENCH="$ROOT/target/release/retcd-bench"
+ETCD="$ROOT/.tools/etcd/etcd"
 ETCDCTL="$ROOT/.tools/etcd/etcdctl"
 TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/retcd-compat.XXXXXX")"
 PIDS=()
@@ -21,8 +22,8 @@ if [[ ! -x "$RETCD" || ! -x "$RETCDUTL" || ! -x "$RETCD_BENCH" ]]; then
   echo "Building retcd, retcdutl, and retcd-bench release binaries..."
   cargo build --release --bin retcd --bin retcdutl --bin retcd-bench
 fi
-if [[ ! -x "$ETCDCTL" ]]; then
-  echo "ERROR: $ETCDCTL not found" >&2
+if [[ ! -x "$ETCDCTL" || ! -x "$ETCD" ]]; then
+  echo "ERROR: $ETCD or $ETCDCTL not found (run 'make bootstrap' first)" >&2
   exit 1
 fi
 
@@ -470,5 +471,315 @@ if "$RETCD" \
   exit 1
 fi
 echo "    [bit-rot] corrupted node properly refused startup!"
+
+# Stop remaining DR nodes before Sections 14-16
+for p in "${PIDS[@]:-}"; do
+  [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
+  [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+done
+PIDS=()
+
+echo "=== 14. Zero-Downtime TLS / mTLS Hot Reload (SIGHUP + Concurrent R/W + Unbroken Watch) ==="
+HR_DIR="$TMPDIR/hotreload-pki"
+mkdir -p "$HR_DIR"
+cat >"$HR_DIR/ext.cnf" <<'EOF'
+subjectAltName=IP:127.0.0.1,DNS:localhost
+extendedKeyUsage=serverAuth,clientAuth
+EOF
+
+gen_hr_pki() {
+  local tag="$1"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$HR_DIR/${tag}-ca.key" -out "$HR_DIR/${tag}-ca.crt" -days 1 -subj "/CN=retcd-hr-ca-${tag}" 2>/dev/null
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$HR_DIR/${tag}-node.key" -out "$HR_DIR/${tag}-node.csr" -subj "/CN=127.0.0.1" 2>/dev/null
+  openssl x509 -req -in "$HR_DIR/${tag}-node.csr" -CA "$HR_DIR/${tag}-ca.crt" -CAkey "$HR_DIR/${tag}-ca.key" \
+    -CAcreateserial -out "$HR_DIR/${tag}-node.crt" -days 1 -extfile "$HR_DIR/ext.cnf" 2>/dev/null
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$HR_DIR/${tag}-client.key" -out "$HR_DIR/${tag}-client.csr" -subj "/CN=retcd-hr-client-${tag}" 2>/dev/null
+  openssl x509 -req -in "$HR_DIR/${tag}-client.csr" -CA "$HR_DIR/${tag}-ca.crt" -CAkey "$HR_DIR/${tag}-ca.key" \
+    -CAcreateserial -out "$HR_DIR/${tag}-client.crt" -days 1 -extfile "$HR_DIR/ext.cnf" 2>/dev/null
+}
+
+gen_hr_pki v1
+gen_hr_pki v2
+
+# Live files loaded by the running 3-node cluster (initially PKI v1)
+cp "$HR_DIR/v1-ca.crt"   "$HR_DIR/live-ca.crt"
+cp "$HR_DIR/v1-node.crt" "$HR_DIR/live-node.crt"
+cp "$HR_DIR/v1-node.key" "$HR_DIR/live-node.key"
+
+HR_PEERS="1=127.0.0.1:24911|127.0.0.1:24921,2=127.0.0.1:24912|127.0.0.1:24922,3=127.0.0.1:24913|127.0.0.1:24923"
+HR_EPS="https://127.0.0.1:24921,https://127.0.0.1:24922,https://127.0.0.1:24923"
+HR_V1_FLAGS=(--cacert="$HR_DIR/v1-ca.crt" --cert="$HR_DIR/v1-client.crt" --key="$HR_DIR/v1-client.key")
+HR_V2_FLAGS=(--cacert="$HR_DIR/v2-ca.crt" --cert="$HR_DIR/v2-client.crt" --key="$HR_DIR/v2-client.key")
+cat "$HR_DIR/v1-ca.crt" "$HR_DIR/v2-ca.crt" >"$HR_DIR/both-ca.crt"
+HR_BOTH_V1_FLAGS=(--cacert="$HR_DIR/both-ca.crt" --cert="$HR_DIR/v1-client.crt" --key="$HR_DIR/v1-client.key")
+
+for id in 1 2 3; do
+  "$RETCD" \
+    --id "$id" \
+    --name "hr-node${id}" \
+    --listen-peer-addr "127.0.0.1:$((24910 + id))" \
+    --listen-client-addr "127.0.0.1:$((24920 + id))" \
+    --metrics-addr "127.0.0.1:$((24930 + id))" \
+    --data-dir "$TMPDIR/hr-node${id}" \
+    --peers "$HR_PEERS" \
+    --wal-sync-mode full \
+    --tls-reload-interval-secs 1 \
+    --cert-file "$HR_DIR/live-node.crt" \
+    --key-file "$HR_DIR/live-node.key" \
+    --trusted-ca-file "$HR_DIR/live-ca.crt" \
+    --client-cert-auth \
+    --peer-cert-file "$HR_DIR/live-node.crt" \
+    --peer-key-file "$HR_DIR/live-node.key" \
+    --peer-trusted-ca-file "$HR_DIR/live-ca.crt" \
+    --peer-client-cert-auth \
+    >"$TMPDIR/hr-node${id}.log" 2>&1 &
+  PIDS[$id]=$!
+done
+
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" "${HR_V1_FLAGS[@]}" --endpoints="$HR_EPS" endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# Record original server leaf cert serial presented on TLS handshake
+SERIAL_V1=$(openssl x509 -in "$HR_DIR/v1-node.crt" -noout -serial)
+SERIAL_V2=$(openssl x509 -in "$HR_DIR/v2-node.crt" -noout -serial)
+LIVE_BEFORE=$(echo | openssl s_client -connect 127.0.0.1:24921 -CAfile "$HR_DIR/v1-ca.crt" -cert "$HR_DIR/v1-client.crt" -key "$HR_DIR/v1-client.key" 2>/dev/null | openssl x509 -noout -serial)
+[[ "$LIVE_BEFORE" == "$SERIAL_V1" ]] || { echo "FAIL: expected initial cert $SERIAL_V1, got $LIVE_BEFORE" >&2; exit 1; }
+
+# Start a persistent pre-rotation Watch connection on PKI v1 (MUST stay unbroken across cert & CA rotation!)
+HR_WATCH_LOG="$TMPDIR/hr-watch.out"
+"$ETCDCTL" "${HR_V1_FLAGS[@]}" --endpoints=https://127.0.0.1:24921 watch hr/ --prefix >"$HR_WATCH_LOG" 2>&1 &
+HR_WPID=$!
+sleep 0.3
+"$ETCDCTL" "${HR_V1_FLAGS[@]}" --endpoints="$HR_EPS" put hr/pre-rot "before" >/dev/null
+
+# Start concurrent background read/write load using combined trust bundle during rotation
+(
+  for i in $(seq 1 30); do
+    if ! "$ETCDCTL" "${HR_BOTH_V1_FLAGS[@]}" --endpoints="$HR_EPS" put "hr/bg/${i}" "v-${i}" >/dev/null 2>&1; then
+      # Expected to stop once CA1 is removed from server trust store; ignore after phase 2
+      break
+    fi
+    "$ETCDCTL" "${HR_BOTH_V1_FLAGS[@]}" --endpoints="$HR_EPS" get "hr/bg/${i}" --print-value-only >/dev/null 2>&1 || true
+  done
+) &
+HR_BGPID=$!
+
+# Phase 1: Install combined CA bundle (CA1+CA2) + rotate server cert/key to PKI v2, trigger SIGHUP (ZERO RESTART!)
+cp "$HR_DIR/both-ca.crt" "$HR_DIR/live-ca.crt"
+cp "$HR_DIR/v2-node.crt" "$HR_DIR/live-node.crt"
+cp "$HR_DIR/v2-node.key" "$HR_DIR/live-node.key"
+for id in 1 2 3; do
+  kill -HUP "${PIDS[$id]}"
+done
+sleep 0.5
+
+# Verify server immediately serves v2 cert AND v2 client immediately authenticates!
+LIVE_AFTER=$(echo | openssl s_client -connect 127.0.0.1:24921 -CAfile "$HR_DIR/v2-ca.crt" -cert "$HR_DIR/v2-client.crt" -key "$HR_DIR/v2-client.key" 2>/dev/null | openssl x509 -noout -serial)
+[[ "$LIVE_AFTER" == "$SERIAL_V2" ]] || { echo "FAIL: expected hot-reloaded cert $SERIAL_V2, got $LIVE_AFTER" >&2; exit 1; }
+"$ETCDCTL" "${HR_V2_FLAGS[@]}" --endpoints="$HR_EPS" put hr/post-rot-phase1 "v2-ok" >/dev/null
+[[ "$("$ETCDCTL" "${HR_V2_FLAGS[@]}" --endpoints=https://127.0.0.1:24922 get hr/post-rot-phase1 --print-value-only)" == "v2-ok" ]]
+
+# Phase 2: Shrink trusted CA bundle to CA2-only (testing periodic auto-reload too) -> stale v1 client MUST be rejected!
+cp "$HR_DIR/v2-ca.crt" "$HR_DIR/live-ca.crt"
+sleep 1.6
+if "$ETCDCTL" "${HR_V1_FLAGS[@]}" --endpoints=https://127.0.0.1:24921 --command-timeout=2s get hr/pre-rot >/dev/null 2>&1; then
+  echo "FAIL: stale v1 client still accepted after CA2-only hot reload!" >&2
+  exit 1
+fi
+"$ETCDCTL" "${HR_V2_FLAGS[@]}" --endpoints="$HR_EPS" put hr/post-rot-phase2 "after-ca-drop" >/dev/null
+sleep 0.3
+
+# Verify all 3 original node PIDs are STILL running (zero restart!) AND retcd_tls_reloads_total > 0!
+for id in 1 2 3; do
+  kill -0 "${PIDS[$id]}" || { echo "FAIL: hr-node${id} exited during hot reload!" >&2; exit 1; }
+done
+RELOAD_CNT=$(curl -sf http://127.0.0.1:24931/metrics | awk '/^retcd_tls_reloads_total / {print $2}')
+[[ "${RELOAD_CNT:-0}" -ge 2 ]] || { echo "FAIL: expected retcd_tls_reloads_total >= 2, got ${RELOAD_CNT:-0}" >&2; exit 1; }
+
+# Verify pre-rotation Watch stream stayed ALIVE and received events written AFTER both rotations!
+kill -0 "$HR_WPID" || { echo "FAIL: pre-rotation Watch stream dropped during TLS hot reload!" >&2; exit 1; }
+kill "$HR_WPID" 2>/dev/null || true
+wait "$HR_WPID" 2>/dev/null || true
+wait "$HR_BGPID" 2>/dev/null || true
+grep -q "before" "$HR_WATCH_LOG" || { echo "FAIL: watch missed pre-rotation event" >&2; exit 1; }
+grep -q "v2-ok" "$HR_WATCH_LOG" || { echo "FAIL: watch missed phase1 post-rotation event" >&2; exit 1; }
+grep -q "after-ca-drop" "$HR_WATCH_LOG" || { echo "FAIL: watch missed phase2 post-rotation event" >&2; exit 1; }
+echo "    [TLS hot-reload] zero-restart cert + CA rotation verified! (reloads=${RELOAD_CNT}, old Watch unbroken, stale v1 rejected, v2 active)"
+
+for p in "${PIDS[@]:-}"; do
+  [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
+  [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+done
+PIDS=()
+
+echo "=== 15. Go etcd v3.7.4 -> retcdutl migrate -> retcdutl snapshot restore -> 3-Node retcd ==="
+GO_INIT="go1=http://127.0.0.1:25411,go2=http://127.0.0.1:25412,go3=http://127.0.0.1:25413"
+GO_EPS="http://127.0.0.1:25421,http://127.0.0.1:25422,http://127.0.0.1:25423"
+for id in 1 2 3; do
+  "$ETCD" \
+    --name "go${id}" \
+    --data-dir "$TMPDIR/go-etcd-${id}" \
+    --listen-peer-urls "http://127.0.0.1:$((25410 + id))" \
+    --initial-advertise-peer-urls "http://127.0.0.1:$((25410 + id))" \
+    --listen-client-urls "http://127.0.0.1:$((25420 + id))" \
+    --advertise-client-urls "http://127.0.0.1:$((25420 + id))" \
+    --initial-cluster "$GO_INIT" \
+    --initial-cluster-token "compat-migrate-etcd" \
+    --initial-cluster-state new \
+    --log-level error \
+    >"$TMPDIR/go-etcd-${id}.log" 2>&1 &
+  PIDS[$id]=$!
+done
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" --endpoints="$GO_EPS" endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# Populate 120 keys across multiple prefixes + overwrite + 12 KiB large value + leased key in Go etcd!
+for i in $(seq 1 120); do
+  printf -v pad "%03d" "$i"
+  "$ETCDCTL" --endpoints="$GO_EPS" put "mig/ns$((i % 5))/k-${pad}" "go-val-${pad}" >/dev/null
+done
+"$ETCDCTL" --endpoints="$GO_EPS" put "mig/ns1/k-001" "go-val-001-updated" >/dev/null
+BIG_VAL=$(python3 -c "print('M' * 12288)")
+"$ETCDCTL" --endpoints="$GO_EPS" put "mig/big/blob" "$BIG_VAL" >/dev/null
+MIG_LEASE=$("$ETCDCTL" --endpoints="$GO_EPS" lease grant 300 | awk '{print $2}')
+"$ETCDCTL" --endpoints="$GO_EPS" put "mig/leased/item" "ephemeral-ok" --lease="$MIG_LEASE" >/dev/null
+
+# Dump canonical sorted key/value manifest from Go etcd
+"$ETCDCTL" --endpoints="$GO_EPS" get "" --from-key --write-out=json >"$TMPDIR/go-dump.json"
+
+# Run retcdutl migrate with small --page-size=35 to exercise multi-page consistent Range pagination!
+MIG_SNAP="$TMPDIR/from-go-etcd.rsdb"
+"$RETCDUTL" migrate --from-endpoints "$GO_EPS" --page-size 35 --out "$MIG_SNAP"
+"$RETCDUTL" snapshot status "$MIG_SNAP"
+
+# Stop original Go etcd cluster
+for p in "${PIDS[@]:-}"; do
+  [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
+  [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+done
+PIDS=()
+
+# Restore RSDB snapshot into a brand-new 3-node retcd cluster!
+MIG_PEERS="1=127.0.0.1:25511|127.0.0.1:25521,2=127.0.0.1:25512|127.0.0.1:25522,3=127.0.0.1:25513|127.0.0.1:25523"
+MIG_EPS="127.0.0.1:25521,127.0.0.1:25522,127.0.0.1:25523"
+for id in 1 2 3; do
+  "$RETCDUTL" snapshot restore "$MIG_SNAP" \
+    --id "$id" \
+    --name "mig-retcd${id}" \
+    --data-dir "$TMPDIR/mig-retcd${id}" \
+    --peers "$MIG_PEERS" \
+    --wal-sync-mode full
+done
+for id in 1 2 3; do
+  "$RETCD" \
+    --id "$id" \
+    --name "mig-retcd${id}" \
+    --listen-peer-addr "127.0.0.1:$((25510 + id))" \
+    --listen-client-addr "127.0.0.1:$((25520 + id))" \
+    --data-dir "$TMPDIR/mig-retcd${id}" \
+    --peers "$MIG_PEERS" \
+    --wal-sync-mode full \
+    >"$TMPDIR/mig-retcd${id}.log" 2>&1 &
+  PIDS[$id]=$!
+done
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" --endpoints="$MIG_EPS" endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+"$ETCDCTL" --endpoints="$MIG_EPS" get "" --from-key --write-out=json >"$TMPDIR/retcd-dump.json"
+
+python3 - "$TMPDIR/go-dump.json" "$TMPDIR/retcd-dump.json" <<'PY'
+import json, sys
+src = json.load(open(sys.argv[1]))
+dst = json.load(open(sys.argv[2]))
+assert src["count"] == dst["count"], f"count mismatch: {src['count']} != {dst['count']}"
+assert len(src["kvs"]) == len(dst["kvs"]) == 122, f"unexpected kv len: {len(src['kvs'])} vs {len(dst['kvs'])}"
+src_pairs = [(kv["key"], kv["value"]) for kv in src["kvs"]]
+dst_pairs = [(kv["key"], kv["value"]) for kv in dst["kvs"]]
+assert src_pairs == dst_pairs, "KV key/value bytes mismatch after migration!"
+print(f"    [migrate] 100% EXACT match across all {len(dst_pairs)} keys & values (including 12KiB cold blob + leased key)!")
+PY
+
+echo "=== 16. Auth / RBAC Core Subset (etcdctl user/role/auth across 3-Node retcd + Restart) ==="
+"$ETCDCTL" --endpoints="$MIG_EPS" user add root --new-user-password=rootpw >/dev/null
+"$ETCDCTL" --endpoints="$MIG_EPS" role add root >/dev/null
+"$ETCDCTL" --endpoints="$MIG_EPS" user grant-role root root >/dev/null
+"$ETCDCTL" --endpoints="$MIG_EPS" auth enable >/dev/null
+
+# Unauthenticated access MUST be rejected!
+if "$ETCDCTL" --endpoints=127.0.0.1:25521 get mig/ns1/k-001 >/dev/null 2>&1; then
+  echo "FAIL: unauthenticated get succeeded with Auth enabled!" >&2
+  exit 1
+fi
+
+# Create restricted user `alice` with readwrite ONLY on prefix `tenant-a/`
+"$ETCDCTL" --endpoints="$MIG_EPS" --user=root:rootpw user add alice --new-user-password=alicepw >/dev/null
+"$ETCDCTL" --endpoints="$MIG_EPS" --user=root:rootpw role add role-a >/dev/null
+"$ETCDCTL" --endpoints="$MIG_EPS" --user=root:rootpw role grant-permission role-a readwrite --prefix tenant-a/ >/dev/null
+"$ETCDCTL" --endpoints="$MIG_EPS" --user=root:rootpw user grant-role alice role-a >/dev/null
+
+# Alice can write via node 1 and read via node 2 & node 3 (Raft-replicated signing key + RBAC!)
+"$ETCDCTL" --endpoints=127.0.0.1:25521 --user=alice:alicepw put tenant-a/hello "rbac-ok" >/dev/null
+[[ "$("$ETCDCTL" --endpoints=127.0.0.1:25522 --user=alice:alicepw get tenant-a/hello --print-value-only)" == "rbac-ok" ]]
+[[ "$("$ETCDCTL" --endpoints=127.0.0.1:25523 --user=alice:alicepw get tenant-a/hello --consistency=s --print-value-only)" == "rbac-ok" ]]
+
+# Alice CANNOT read or write outside `tenant-a/`!
+if "$ETCDCTL" --endpoints=127.0.0.1:25521 --user=alice:alicepw get mig/ns1/k-001 >/dev/null 2>&1; then
+  echo "FAIL: alice read key outside granted prefix!" >&2
+  exit 1
+fi
+if "$ETCDCTL" --endpoints=127.0.0.1:25521 --user=alice:alicepw put tenant-b/nope bad >/dev/null 2>&1; then
+  echo "FAIL: alice wrote key outside granted prefix!" >&2
+  exit 1
+fi
+
+# Kill & restart node 3 -> verify Auth state persists cleanly via WAL/Snapshot!
+kill -9 "${PIDS[3]}" 2>/dev/null || true
+wait "${PIDS[3]}" 2>/dev/null || true
+"$RETCD" \
+  --id 3 --name mig-retcd3 \
+  --listen-peer-addr 127.0.0.1:25513 --listen-client-addr 127.0.0.1:25523 \
+  --data-dir "$TMPDIR/mig-retcd3" --peers "$MIG_PEERS" --wal-sync-mode full \
+  >"$TMPDIR/mig-retcd3.log" 2>&1 &
+PIDS[3]=$!
+for _ in $(seq 1 40); do
+  if "$ETCDCTL" --endpoints=127.0.0.1:25523 --user=alice:alicepw get tenant-a/hello --consistency=s --print-value-only >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+[[ "$("$ETCDCTL" --endpoints=127.0.0.1:25523 --user=alice:alicepw get tenant-a/hello --consistency=s --print-value-only)" == "rbac-ok" ]]
+
+# Ensure surviving cluster has an elected leader after node 3 restart before leader writes
+for _ in $(seq 1 30); do
+  if "$ETCDCTL" --endpoints="$MIG_EPS" --user=root:rootpw endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# Delete alice -> immediate revocation; disable auth -> unauthenticated access resumes!
+"$ETCDCTL" --endpoints="$MIG_EPS" --user=root:rootpw user delete alice >/dev/null
+if "$ETCDCTL" --endpoints=127.0.0.1:25521 --user=alice:alicepw get tenant-a/hello >/dev/null 2>&1; then
+  echo "FAIL: deleted user alice still authenticated!" >&2
+  exit 1
+fi
+"$ETCDCTL" --endpoints="$MIG_EPS" --user=root:rootpw auth disable >/dev/null
+[[ "$("$ETCDCTL" --endpoints=127.0.0.1:25521 get tenant-a/hello --print-value-only)" == "rbac-ok" ]]
+echo "    [Auth/RBAC] Raft-replicated users/roles/Bearer tokens/prefix RBAC + restart persistence verified!"
 
 echo "=== ALL REAL etcdctl COMPATIBILITY TESTS PASSED 100%! ==="

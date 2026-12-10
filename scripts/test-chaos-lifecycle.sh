@@ -171,7 +171,7 @@ wait_and_promote_learner() {
 }
 
 echo "======================================================================"
-echo " retcd v0.3 Multi-Process Chaos & Production Lifecycle Verification"
+echo " retcd v0.4.0 Multi-Process Chaos & Production Lifecycle Verification"
 echo "======================================================================"
 
 INIT_PEERS="1=$(peer_addr 1)|$(client_addr 1),2=$(peer_addr 2)|$(client_addr 2),3=$(peer_addr 3)|$(client_addr 3)"

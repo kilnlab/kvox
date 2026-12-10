@@ -12,9 +12,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
+description = "High-performance etcd v3 wire-compatible distributed MVCC key-value store engineered in Rust"
+repository = "https://github.com/retcd/retcd"
+homepage = "https://github.com/retcd/retcd"
+readme = "README.md"
+keywords = ["etcd", "raft", "distributed", "mvcc", "kv-store"]
+categories = ["database-implementations", "network-programming"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"

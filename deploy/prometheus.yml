@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "retcd"
+    static_configs:
+      - targets:
+          - "172.28.0.11:9091"
+          - "172.28.0.12:9091"
+          - "172.28.0.13:9091"
+        labels:
+          cluster: "retcd-local"

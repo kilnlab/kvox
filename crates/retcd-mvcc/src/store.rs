@@ -11,6 +11,7 @@ use retcd_storage::{ColdBackend, ColdPtr, MemColdLog};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
 
+use crate::auth::{AuthIdentity, AuthPermission, AuthState, AUTH_SNAP_MAGIC};
 use crate::command::{
     AlarmAction, AlarmMember, AlarmType, ApplyOutput, CommandResult, CompareCmd, CompareOp,
     CompareTargetValue, DeleteRangeCmd, DeleteRangeOutput, PutCmd, PutOutput, RangeCmd,
@@ -562,6 +563,7 @@ struct MvccInner {
     rev_events: VecDeque<(i64, SmallVec<[RevEventRef; 1]>)>,
     leases: FxHashMap<i64, LeaseRecord>,
     alarms: BTreeSet<AlarmMember>,
+    auth: AuthState,
     /// Logical in-use bytes (live + uncompacted versions).
     logical_bytes: usize,
     /// Approximate live hot RAM bytes (excluding cold disk segments).
@@ -589,6 +591,8 @@ pub struct MvccStore {
     current_rev: AtomicI64,
     compacted_rev: AtomicI64,
     has_nospace_alarm: AtomicBool,
+    /// Lock-free hot-path gate: `false` (default) skips ALL auth/RBAC checks with 1 atomic load!
+    auth_enabled: AtomicBool,
     /// Non-zero while an async background snapshot is actively scanning `inner`.
     active_snapshots: AtomicUsize,
     snapshot_pin_rev: AtomicI64,
@@ -631,6 +635,7 @@ impl MvccStore {
             current_rev: AtomicI64::new(1),
             compacted_rev: AtomicI64::new(0),
             has_nospace_alarm: AtomicBool::new(false),
+            auth_enabled: AtomicBool::new(false),
             active_snapshots: AtomicUsize::new(0),
             snapshot_pin_rev: AtomicI64::new(0),
             pending_gc: AtomicBool::new(false),
@@ -659,6 +664,70 @@ impl MvccStore {
     #[inline]
     pub fn has_nospace_alarm(&self) -> bool {
         self.has_nospace_alarm.load(Ordering::Acquire)
+    }
+
+    /// Single-atomic hot-path gate: returns `false` when Auth is disabled (default, zero overhead).
+    #[inline]
+    pub fn is_auth_enabled(&self) -> bool {
+        self.auth_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn auth_status(&self) -> (bool, u64) {
+        let inner = self.inner.read();
+        (inner.auth.enabled, inner.auth.auth_revision)
+    }
+
+    pub fn auth_authenticate(
+        &self,
+        name: &str,
+        password: &str,
+        now_unix_secs: u64,
+    ) -> Result<String> {
+        self.inner
+            .read()
+            .auth
+            .authenticate(name, password, now_unix_secs)
+    }
+
+    pub fn auth_verify_token(&self, token: &str, now_unix_secs: u64) -> Result<AuthIdentity> {
+        self.inner.read().auth.verify_token(token, now_unix_secs)
+    }
+
+    pub fn auth_is_range_permitted(
+        &self,
+        username: &str,
+        key: &[u8],
+        range_end: &[u8],
+        need_write: bool,
+    ) -> bool {
+        self.inner
+            .read()
+            .auth
+            .is_range_permitted(username, key, range_end, need_write)
+    }
+
+    pub fn auth_user_get(&self, name: &str) -> Result<Vec<String>> {
+        let inner = self.inner.read();
+        let Some(u) = inner.auth.users.get(name) else {
+            return Err(MvccError::UserNotFound);
+        };
+        Ok(u.roles.iter().cloned().collect())
+    }
+
+    pub fn auth_user_list(&self) -> Vec<String> {
+        self.inner.read().auth.users.keys().cloned().collect()
+    }
+
+    pub fn auth_role_get(&self, role: &str) -> Result<Vec<AuthPermission>> {
+        let inner = self.inner.read();
+        let Some(r) = inner.auth.roles.get(role) else {
+            return Err(MvccError::RoleNotFound);
+        };
+        Ok(r.permissions.clone())
+    }
+
+    pub fn auth_role_list(&self) -> Vec<String> {
+        self.inner.read().auth.roles.keys().cloned().collect()
     }
 
     pub fn alarms(&self) -> Vec<AlarmMember> {
@@ -1488,6 +1557,19 @@ impl MvccStore {
                     events,
                 })
             }
+            StateMachineCommand::Auth(auth_cmd) => {
+                let auth_revision = inner.auth.apply(auth_cmd)?;
+                self.auth_enabled
+                    .store(inner.auth.enabled, Ordering::Release);
+                Ok(ApplyOutput {
+                    revision: cur_rev,
+                    result: CommandResult::Auth {
+                        revision: cur_rev,
+                        auth_revision,
+                    },
+                    events,
+                })
+            }
         }
     }
 
@@ -2258,13 +2340,14 @@ impl MvccStore {
     /// Acquires `inner.read()` only in micro-batches of 256 keys so `apply_batch()` is never stalled.
     pub fn snapshot_local_full(&self) -> Result<CapturedLocalSnapshot> {
         let _guard = self.enter_snapshot_pin();
-        let (snap_rev, comp_rev, leases, alarms, rev_blocks, rev_events) = {
+        let (snap_rev, comp_rev, leases, alarms, auth_snap, rev_blocks, rev_events) = {
             let inner = self.inner.read();
             let rev = self.current_rev.load(Ordering::Acquire);
             self.snapshot_pin_rev.store(rev, Ordering::Release);
             let comp = self.compacted_rev.load(Ordering::Acquire);
             let leases = snapshot_leases_vec(&inner.leases);
             let alarms: Vec<AlarmMember> = inner.alarms.iter().copied().collect();
+            let auth_snap = inner.auth.clone();
             let rbs: Vec<RevBlockMeta> = inner
                 .rev_blocks
                 .iter()
@@ -2277,7 +2360,7 @@ impl MvccStore {
                 .filter(|(r, _)| *r <= rev)
                 .cloned()
                 .collect();
-            (rev, comp, leases, alarms, rbs, revs)
+            (rev, comp, leases, alarms, auth_snap, rbs, revs)
         };
         // Clear dirty set for upcoming delta snapshots.
         self.dirty_since_snap.lock().clear();
@@ -2344,6 +2427,9 @@ impl MvccStore {
         buf.put_u32_le(key_count);
         buf.put_slice(&serialized_keys);
         encode_leases_alarms_revlog(&leases, &alarms, &rev_blocks, &rev_events, &mut buf);
+        if auth_snap.is_non_default() {
+            auth_snap.encode_snapshot(&mut buf);
+        }
 
         self.force_full_snapshot.store(false, Ordering::Release);
         Ok(CapturedLocalSnapshot {
@@ -2361,13 +2447,14 @@ impl MvccStore {
             let mut d = self.dirty_since_snap.lock();
             d.drain().collect()
         };
-        let (snap_rev, comp_rev, leases, alarms, rev_blocks, rev_events) = {
+        let (snap_rev, comp_rev, leases, alarms, auth_snap, rev_blocks, rev_events) = {
             let inner = self.inner.read();
             let rev = self.current_rev.load(Ordering::Acquire);
             self.snapshot_pin_rev.store(rev, Ordering::Release);
             let comp = self.compacted_rev.load(Ordering::Acquire);
             let leases = snapshot_leases_vec(&inner.leases);
             let alarms: Vec<AlarmMember> = inner.alarms.iter().copied().collect();
+            let auth_snap = inner.auth.clone();
             let rbs: Vec<RevBlockMeta> = inner
                 .rev_blocks
                 .iter()
@@ -2380,7 +2467,7 @@ impl MvccStore {
                 .filter(|(r, _)| *r <= rev)
                 .cloned()
                 .collect();
-            (rev, comp, leases, alarms, rbs, revs)
+            (rev, comp, leases, alarms, auth_snap, rbs, revs)
         };
 
         let mut referenced_segs = self.pinned_snapshot_segs.read().clone();
@@ -2439,6 +2526,9 @@ impl MvccStore {
         buf.put_u32_le(entry_count);
         buf.put_slice(&serialized);
         encode_leases_alarms_revlog(&leases, &alarms, &rev_blocks, &rev_events, &mut buf);
+        if auth_snap.is_non_default() {
+            auth_snap.encode_snapshot(&mut buf);
+        }
 
         Ok(CapturedLocalSnapshot {
             data: buf.freeze(),
@@ -2452,14 +2542,15 @@ impl MvccStore {
     /// `Maintenance.Snapshot`, and DST). Uses non-blocking micro-batch reads.
     pub fn snapshot_bytes(&self) -> Bytes {
         let _guard = self.enter_snapshot_pin();
-        let (snap_rev, comp_rev, leases, alarms) = {
+        let (snap_rev, comp_rev, leases, alarms, auth_snap) = {
             let inner = self.inner.read();
             let rev = self.current_rev.load(Ordering::Acquire);
             self.snapshot_pin_rev.store(rev, Ordering::Release);
             let comp = self.compacted_rev.load(Ordering::Acquire);
             let leases = snapshot_leases_vec(&inner.leases);
             let alarms: Vec<AlarmMember> = inner.alarms.iter().copied().collect();
-            (rev, comp, leases, alarms)
+            let auth_snap = inner.auth.clone();
+            (rev, comp, leases, alarms, auth_snap)
         };
 
         let mut keys_buf = BytesMut::with_capacity(64 * 1024);
@@ -2538,7 +2629,101 @@ impl MvccStore {
         buf.put_slice(&keys_buf);
         encode_leases(&leases, &mut buf);
         encode_alarms(&alarms, &mut buf);
+        if auth_snap.is_non_default() {
+            auth_snap.encode_snapshot(&mut buf);
+        }
         buf.freeze()
+    }
+
+    /// Builds a self-contained portable `MVCP` snapshot payload directly from an external
+    /// point-in-time key-value export (e.g., `retcdutl migrate` pulling from Go `etcd`).
+    ///
+    /// Returns `(mvcp_bytes, kv_hash)` where `kv_hash` matches `MvccStore::hash_kv(0)` once
+    /// restored, and every key's `create_revision`, `mod_revision`, `version`, and active
+    /// `lease` binding are preserved verbatim.
+    pub fn build_portable_snapshot_from_kvs(
+        revision: i64,
+        compact_revision: i64,
+        kvs: &[StoredKv],
+        leases: &[(i64, i64)],
+    ) -> Result<(Bytes, u32)> {
+        let snap_rev = revision.max(1);
+        let comp_rev = compact_revision.clamp(0, snap_rev);
+
+        // Build sorted unique key map (last occurrence wins if duplicate) and active lease map.
+        let mut lease_map: BTreeMap<i64, (i64, Vec<Bytes>)> = BTreeMap::new();
+        for &(id, ttl) in leases {
+            if id != 0 && ttl > 0 {
+                lease_map.insert(id, (ttl, Vec::new()));
+            }
+        }
+
+        let mut sorted_kvs: BTreeMap<&[u8], &StoredKv> = BTreeMap::new();
+        for kv in kvs {
+            if !kv.key.is_empty() {
+                sorted_kvs.insert(kv.key.as_ref(), kv);
+            }
+        }
+
+        let mut keys_buf = BytesMut::with_capacity(sorted_kvs.len() * 64 + 256);
+        let mut hasher = crc32fast::Hasher::new();
+
+        for (&_kslice, &kv) in &sorted_kvs {
+            // Only preserve lease attachment if the lease is still active in `lease_map`.
+            let effective_lease = if kv.lease != 0 {
+                if let Some((_ttl, attached)) = lease_map.get_mut(&kv.lease) {
+                    attached.push(kv.key.clone());
+                    kv.lease
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            let mod_rev = kv.mod_revision.clamp(1, snap_rev);
+            let create_rev = kv.create_revision.clamp(1, mod_rev);
+            let version = kv.version.max(1);
+
+            keys_buf.put_u32_le(kv.key.len() as u32);
+            keys_buf.put_slice(&kv.key);
+            keys_buf.put_u32_le(1); // 1 history entry (point-in-time live value)
+            keys_buf.put_u8(1); // Put
+            keys_buf.put_u32_le(kv.value.len() as u32);
+            keys_buf.put_slice(&kv.value);
+            keys_buf.put_i64_le(create_rev);
+            keys_buf.put_i64_le(mod_rev);
+            keys_buf.put_i64_le(version);
+            keys_buf.put_i64_le(effective_lease);
+
+            // Compute exact `MvccStore::hash_kv` CRC32C digest over the restored live dataset.
+            hasher.update(&(kv.key.len() as u32).to_le_bytes());
+            hasher.update(&kv.key);
+            hasher.update(&(kv.value.len() as u32).to_le_bytes());
+            hasher.update(&kv.value);
+            hasher.update(&create_rev.to_le_bytes());
+            hasher.update(&mod_rev.to_le_bytes());
+            hasher.update(&version.to_le_bytes());
+            hasher.update(&effective_lease.to_le_bytes());
+        }
+
+        let lease_vec: Vec<(i64, i64, Vec<Bytes>)> = lease_map
+            .into_iter()
+            .map(|(id, (ttl, mut attached))| {
+                attached.sort();
+                (id, ttl, attached)
+            })
+            .collect();
+
+        let mut buf = BytesMut::with_capacity(keys_buf.len() + 1024);
+        buf.put_slice(&SNAP_MAGIC_PORTABLE);
+        buf.put_i64_le(snap_rev);
+        buf.put_i64_le(comp_rev);
+        buf.put_u32_le(sorted_kvs.len() as u32);
+        buf.put_slice(&keys_buf);
+        encode_leases(&lease_vec, &mut buf);
+        encode_alarms(&[], &mut buf);
+        Ok((buf.freeze(), hasher.finalize()))
     }
 
     /// Restores MVCC + Lease + Alarm state from either a portable (`MVCP`/`MVCC`) or local
@@ -2636,10 +2821,14 @@ impl MvccStore {
         if has_alarms && pos < raw.len() {
             new_inner.alarms = decode_alarms(raw, &mut pos)?;
         }
+        if pos + 4 <= raw.len() && raw[pos..pos + 4] == AUTH_SNAP_MAGIC {
+            new_inner.auth = AuthState::decode_snapshot(raw, &mut pos)?;
+        }
         let has_nospace = new_inner
             .alarms
             .iter()
             .any(|a| a.alarm == AlarmType::NoSpace);
+        let auth_enabled = new_inner.auth.enabled;
 
         let _ = self.cold.sync();
         let mut pinned = FxHashSet::default();
@@ -2656,6 +2845,7 @@ impl MvccStore {
         self.current_rev.store(cur_rev, Ordering::Release);
         self.compacted_rev.store(comp_rev, Ordering::Release);
         self.has_nospace_alarm.store(has_nospace, Ordering::Release);
+        self.auth_enabled.store(auth_enabled, Ordering::Release);
         self.force_full_snapshot.store(true, Ordering::Release);
         self.dirty_since_snap.lock().clear();
         *self.pinned_snapshot_segs.write() = pinned;
@@ -2694,10 +2884,14 @@ impl MvccStore {
         new_inner.alarms = alarms;
         new_inner.rev_blocks = rev_blocks;
         new_inner.rev_events = rev_events;
+        if pos + 4 <= raw.len() && raw[pos..pos + 4] == AUTH_SNAP_MAGIC {
+            new_inner.auth = AuthState::decode_snapshot(raw, &mut pos)?;
+        }
         let has_nospace = new_inner
             .alarms
             .iter()
             .any(|a| a.alarm == AlarmType::NoSpace);
+        let auth_enabled = new_inner.auth.enabled;
 
         let mut inner = self.inner.write();
         self.apply_seq.fetch_add(1, Ordering::Release);
@@ -2708,6 +2902,7 @@ impl MvccStore {
         self.current_rev.store(cur_rev, Ordering::Release);
         self.compacted_rev.store(comp_rev, Ordering::Release);
         self.has_nospace_alarm.store(has_nospace, Ordering::Release);
+        self.auth_enabled.store(auth_enabled, Ordering::Release);
         self.force_full_snapshot.store(false, Ordering::Release);
         self.dirty_since_snap.lock().clear();
         *self.pinned_snapshot_segs.write() = pinned;
@@ -2751,6 +2946,11 @@ impl MvccStore {
             }
         }
         let (leases, alarms, rev_blocks, rev_events) = decode_leases_alarms_revlog(raw, &mut pos)?;
+        let auth_opt = if pos + 4 <= raw.len() && raw[pos..pos + 4] == AUTH_SNAP_MAGIC {
+            Some(AuthState::decode_snapshot(raw, &mut pos)?)
+        } else {
+            None
+        };
         let has_nospace = alarms.iter().any(|a| a.alarm == AlarmType::NoSpace);
 
         let mut inner = self.inner.write();
@@ -2780,6 +2980,11 @@ impl MvccStore {
         inner.alarms = alarms;
         inner.rev_blocks = rev_blocks;
         inner.rev_events = rev_events;
+        if let Some(auth_state) = auth_opt {
+            self.auth_enabled
+                .store(auth_state.enabled, Ordering::Release);
+            inner.auth = auth_state;
+        }
 
         // Recompute exact accounting + pinned segments.
         let mut log_b = 0usize;

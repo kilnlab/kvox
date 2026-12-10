@@ -4,7 +4,7 @@
 //! gRPC requests resolve their RPC method in a single array lookup (~3ns, zero alloc).
 
 use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bytes::BufMut;
 
@@ -35,6 +35,23 @@ pub enum RpcMethod {
     ClusterMemberRemove,
     ClusterMemberUpdate,
     ClusterMemberPromote,
+    AuthEnable,
+    AuthDisable,
+    AuthStatus,
+    AuthAuthenticate,
+    AuthUserAdd,
+    AuthUserGet,
+    AuthUserList,
+    AuthUserDelete,
+    AuthUserChangePassword,
+    AuthUserGrantRole,
+    AuthUserRevokeRole,
+    AuthRoleAdd,
+    AuthRoleGet,
+    AuthRoleList,
+    AuthRoleDelete,
+    AuthRoleGrantPermission,
+    AuthRoleRevokePermission,
     CurpPropose,
     CurpWaitSynced,
     CurpFetchCluster,
@@ -71,6 +88,23 @@ impl RpcMethod {
             b"/etcdserverpb.Cluster/MemberRemove" => Self::ClusterMemberRemove,
             b"/etcdserverpb.Cluster/MemberUpdate" => Self::ClusterMemberUpdate,
             b"/etcdserverpb.Cluster/MemberPromote" => Self::ClusterMemberPromote,
+            b"/etcdserverpb.Auth/AuthEnable" => Self::AuthEnable,
+            b"/etcdserverpb.Auth/AuthDisable" => Self::AuthDisable,
+            b"/etcdserverpb.Auth/AuthStatus" => Self::AuthStatus,
+            b"/etcdserverpb.Auth/Authenticate" => Self::AuthAuthenticate,
+            b"/etcdserverpb.Auth/UserAdd" => Self::AuthUserAdd,
+            b"/etcdserverpb.Auth/UserGet" => Self::AuthUserGet,
+            b"/etcdserverpb.Auth/UserList" => Self::AuthUserList,
+            b"/etcdserverpb.Auth/UserDelete" => Self::AuthUserDelete,
+            b"/etcdserverpb.Auth/UserChangePassword" => Self::AuthUserChangePassword,
+            b"/etcdserverpb.Auth/UserGrantRole" => Self::AuthUserGrantRole,
+            b"/etcdserverpb.Auth/UserRevokeRole" => Self::AuthUserRevokeRole,
+            b"/etcdserverpb.Auth/RoleAdd" => Self::AuthRoleAdd,
+            b"/etcdserverpb.Auth/RoleGet" => Self::AuthRoleGet,
+            b"/etcdserverpb.Auth/RoleList" => Self::AuthRoleList,
+            b"/etcdserverpb.Auth/RoleDelete" => Self::AuthRoleDelete,
+            b"/etcdserverpb.Auth/RoleGrantPermission" => Self::AuthRoleGrantPermission,
+            b"/etcdserverpb.Auth/RoleRevokePermission" => Self::AuthRoleRevokePermission,
             b"/retcd.curp.Curp/Propose" => Self::CurpPropose,
             b"/retcd.curp.Curp/WaitSynced" => Self::CurpWaitSynced,
             b"/retcd.curp.Curp/FetchCluster" => Self::CurpFetchCluster,
@@ -177,9 +211,17 @@ fn encode_plain_str(dst: &mut bytes::BytesMut, s: &[u8]) {
     dst.put_slice(s);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderFieldKind {
+    Other,
+    Path,
+    Auth,
+}
+
 struct DynEntry {
-    is_path: bool,
+    kind: HeaderFieldKind,
     method: Option<RpcMethod>,
+    auth_token: Option<Arc<str>>,
     name_len: usize,
     size: usize,
 }
@@ -211,10 +253,21 @@ impl HpackDecoder {
     }
 
     /// Decodes an HPACK header block, updating dynamic table state and returning
-    /// the resolved [`RpcMethod`] for `:path`.
+    /// the resolved [`RpcMethod`] for `:path` (zero-allocation fast path when Auth is disabled).
     pub fn decode_path(&mut self, block: &[u8]) -> Result<RpcMethod, &'static str> {
+        self.decode_headers(block, false).map(|(m, _)| m)
+    }
+
+    /// Decodes an HPACK header block, resolving `:path` and (ONLY when `capture_auth` is `true`)
+    /// extracting any gRPC `token` or HTTP `authorization` header value.
+    pub fn decode_headers(
+        &mut self,
+        block: &[u8],
+        capture_auth: bool,
+    ) -> Result<(RpcMethod, Option<Arc<str>>), &'static str> {
         let mut pos = 0usize;
         let mut found = RpcMethod::Unknown;
+        let mut auth_token: Option<Arc<str>> = None;
 
         while pos < block.len() {
             let b = block[pos];
@@ -227,26 +280,44 @@ impl HpackDecoder {
                 if idx > 61 {
                     let d = idx - 62;
                     let entry = self.dyn_table.get(d).ok_or("hpack dyn index oob")?;
-                    if entry.is_path {
-                        if let Some(m) = entry.method {
-                            found = m;
+                    match entry.kind {
+                        HeaderFieldKind::Path => {
+                            if let Some(m) = entry.method {
+                                found = m;
+                            }
                         }
+                        HeaderFieldKind::Auth if capture_auth => {
+                            if let Some(ref tok) = entry.auth_token {
+                                auth_token = Some(Arc::clone(tok));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             } else if (b & 0x40) != 0 {
                 // Literal Header Field with Incremental Indexing (6-bit prefix)
                 let name_idx = decode_int(block, &mut pos, 6)?;
-                let (is_path, name_len) = self.read_name(block, &mut pos, name_idx)?;
+                let (kind, name_len) = self.read_name(block, &mut pos, name_idx, capture_auth)?;
                 self.read_string(block, &mut pos, true)?;
                 let val_len = self.scratch_val.len();
-                let method = if is_path {
-                    let m = RpcMethod::from_path(&self.scratch_val);
-                    found = m;
-                    Some(m)
-                } else {
-                    None
-                };
-                self.insert_dyn(is_path, method, name_len, name_len + val_len + 32);
+                let mut method = None;
+                let mut tok_entry = None;
+                match kind {
+                    HeaderFieldKind::Path => {
+                        let m = RpcMethod::from_path(&self.scratch_val);
+                        found = m;
+                        method = Some(m);
+                    }
+                    HeaderFieldKind::Auth if capture_auth => {
+                        if let Ok(s) = std::str::from_utf8(&self.scratch_val) {
+                            let arc: Arc<str> = Arc::from(s);
+                            auth_token = Some(Arc::clone(&arc));
+                            tok_entry = Some(arc);
+                        }
+                    }
+                    _ => {}
+                }
+                self.insert_dyn(kind, method, tok_entry, name_len, name_len + val_len + 32);
             } else if (b & 0x20) != 0 {
                 // Dynamic Table Size Update (5-bit prefix)
                 let new_max = decode_int(block, &mut pos, 5)?;
@@ -255,15 +326,23 @@ impl HpackDecoder {
             } else {
                 // Literal without Indexing (0000xxxx) or Never Indexed (0001xxxx), 4-bit prefix
                 let name_idx = decode_int(block, &mut pos, 4)?;
-                let (is_path, _) = self.read_name(block, &mut pos, name_idx)?;
+                let (kind, _) = self.read_name(block, &mut pos, name_idx, capture_auth)?;
                 self.read_string(block, &mut pos, true)?;
-                if is_path {
-                    found = RpcMethod::from_path(&self.scratch_val);
+                match kind {
+                    HeaderFieldKind::Path => {
+                        found = RpcMethod::from_path(&self.scratch_val);
+                    }
+                    HeaderFieldKind::Auth if capture_auth => {
+                        if let Ok(s) = std::str::from_utf8(&self.scratch_val) {
+                            auth_token = Some(Arc::from(s));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
-        Ok(found)
+        Ok((found, auth_token))
     }
 
     fn read_name(
@@ -271,18 +350,35 @@ impl HpackDecoder {
         block: &[u8],
         pos: &mut usize,
         name_idx: usize,
-    ) -> Result<(bool, usize), &'static str> {
+        capture_auth: bool,
+    ) -> Result<(HeaderFieldKind, usize), &'static str> {
         if name_idx == 0 {
             self.read_string(block, pos, false)?;
-            let is_path = self.scratch_name.as_slice() == b":path";
-            Ok((is_path, self.scratch_name.len()))
+            let kind = if self.scratch_name.as_slice() == b":path" {
+                HeaderFieldKind::Path
+            } else if capture_auth
+                && (self.scratch_name.as_slice() == b"token"
+                    || self.scratch_name.as_slice() == b"authorization")
+            {
+                HeaderFieldKind::Auth
+            } else {
+                HeaderFieldKind::Other
+            };
+            Ok((kind, self.scratch_name.len()))
         } else if name_idx <= 61 {
-            let is_path = name_idx == 4 || name_idx == 5;
-            Ok((is_path, STATIC_NAME_LENS[name_idx]))
+            let kind = if name_idx == 4 || name_idx == 5 {
+                HeaderFieldKind::Path
+            } else if capture_auth && name_idx == 23 {
+                // Static table index 23 = "authorization" (RFC 7541 Appendix A)
+                HeaderFieldKind::Auth
+            } else {
+                HeaderFieldKind::Other
+            };
+            Ok((kind, STATIC_NAME_LENS[name_idx]))
         } else {
             let d = name_idx - 62;
             let entry = self.dyn_table.get(d).ok_or("hpack name dyn index oob")?;
-            Ok((entry.is_path, entry.name_len))
+            Ok((entry.kind, entry.name_len))
         }
     }
 
@@ -319,8 +415,9 @@ impl HpackDecoder {
 
     fn insert_dyn(
         &mut self,
-        is_path: bool,
+        kind: HeaderFieldKind,
         method: Option<RpcMethod>,
+        auth_token: Option<Arc<str>>,
         name_len: usize,
         entry_size: usize,
     ) {
@@ -337,8 +434,9 @@ impl HpackDecoder {
             }
         }
         self.dyn_table.push_front(DynEntry {
-            is_path,
+            kind,
             method,
+            auth_token,
             name_len,
             size: entry_size,
         });

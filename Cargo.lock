@@ -1121,7 +1121,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "retcd-bench"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "retcd-client"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "retcd-consensus"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "retcd-mvcc"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1184,6 +1184,7 @@ dependencies = [
  "retcd-proto",
  "retcd-storage",
  "rustc-hash",
+ "sha2",
  "smallvec",
  "tempfile",
  "thiserror",
@@ -1192,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "retcd-proto"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "prost",
@@ -1203,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "retcd-server"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1235,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "retcd-sim"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -1253,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "retcd-storage"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "crc32fast",

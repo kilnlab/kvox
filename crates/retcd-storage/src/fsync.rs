@@ -1,7 +1,8 @@
-//! Isolated low-level OS file synchronization and preallocation primitives.
+//! Isolated low-level OS file synchronization, page-cache eviction, and preallocation primitives.
 //!
 //! This is the ONLY module in the workspace permitted to use `unsafe` code,
-//! strictly scoped to POSIX/Darwin `fcntl`/`fsync` syscalls on live file descriptors.
+//! strictly scoped to POSIX/Darwin/Linux `fcntl`/`fsync`/`fallocate`/`posix_fadvise`
+//! syscalls on live file descriptors.
 
 #![allow(unsafe_code)]
 
@@ -12,7 +13,9 @@ use std::path::Path;
 /// Durability barrier mode for WAL and Snapshot persistence.
 ///
 /// On macOS (Darwin), stock Go `etcd` invokes `fcntl(fd, F_FULLFSYNC)` on every
-/// WAL flush. Therefore `SyncMode::Full` is the default and MUST be used for
+/// WAL flush. On Linux, `fdatasync(2)` (`File::sync_data`) on `fallocate`-preallocated
+/// WAL segments provides the physical durability barrier without extra inode-size metadata
+/// flushes. Therefore `SyncMode::Full` is the default and MUST be used for
 /// apples-to-apples comparisons against `etcd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncMode {
@@ -58,9 +61,14 @@ pub fn sync_dir(dir: &Path, mode: SyncMode) -> io::Result<()> {
     sync_file(&f, mode)
 }
 
-/// Hints the OS kernel to bypass unified page cache for background sequential writes
-/// (snapshots, cold value log segments) so they do not flood dirty pages and stall
-/// foreground WAL `F_FULLFSYNC` barriers on macOS APFS.
+/// Hints the OS kernel to bypass or drop unified page cache pages for background sequential
+/// writes (snapshots, cold value log segments, preallocated WAL segments) so they do not
+/// flood dirty pages and stall foreground WAL durability barriers.
+///
+/// - On macOS: toggles sticky `fcntl(fd, F_NOCACHE, 1/0)`.
+/// - On Linux: invokes `posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)` when `enabled` is `true`
+///   (and `POSIX_FADV_NORMAL` when `false`). Callers writing snapshots/cold segments invoke this
+///   both before writes (macOS) and after `sync_file` (Linux page-cache eviction of clean pages).
 pub fn set_nocache(file: &File, enabled: bool) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -80,7 +88,31 @@ pub fn set_nocache(file: &File, enabled: bool) -> io::Result<()> {
         Ok(())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let advice = if enabled {
+            libc::POSIX_FADV_DONTNEED
+        } else {
+            libc::POSIX_FADV_NORMAL
+        };
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `&File`.
+        // `offset = 0, len = 0` advises the kernel over the entire file range.
+        // `posix_fadvise` returns 0 on success or a positive errno value directly.
+        let rc = unsafe { libc::posix_fadvise(fd, 0, 0, advice) };
+        if rc != 0
+            && rc != libc::EINVAL
+            && rc != libc::ESPIPE
+            && rc != libc::ENOSYS
+            && rc != libc::EBADF
+        {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (file, enabled);
         Ok(())
@@ -88,17 +120,33 @@ pub fn set_nocache(file: &File, enabled: bool) -> io::Result<()> {
 }
 
 /// Preallocates `size` bytes on disk for a newly created WAL segment so sequential
-/// writes avoid per-write extent allocation metadata updates during `F_FULLFSYNC`.
+/// writes avoid per-write extent allocation metadata updates during `F_FULLFSYNC` / `fdatasync`.
+///
+/// - On Linux: uses native `fallocate(fd, 0, 0, size)` to reserve contiguous zeroed extents on
+///   ext4/xfs/btrfs without sparse holes; falls back to `posix_fallocate` and finally `set_len`
+///   only on filesystems reporting `EOPNOTSUPP`/`ENOSYS`/`EINVAL` (preserving real `ENOSPC`/`EIO`
+///   errors).
+/// - On macOS: uses `fcntl(fd, F_PREALLOCATE, ...)` + `set_len`.
 pub fn preallocate(file: &File, size: u64) -> io::Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::io::AsRawFd;
         let fd = file.as_raw_fd();
+        let len = libc::off_t::try_from(size).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "preallocate size overflows off_t",
+            )
+        })?;
         let mut fstore = libc::fstore_t {
             fst_flags: libc::F_ALLOCATEALL,
             fst_posmode: libc::F_PEOFPOSMODE,
             fst_offset: 0,
-            fst_length: size as libc::off_t,
+            fst_length: len,
             fst_bytesalloc: 0,
         };
         // SAFETY: `fd` is an open file descriptor borrowed from `&File` for the duration
@@ -117,13 +165,69 @@ pub fn preallocate(file: &File, size: u64) -> io::Result<()> {
         Ok(())
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let len = libc::off_t::try_from(size).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "preallocate size overflows off_t",
+            )
+        })?;
+
+        // 1. Primary path: Linux native `fallocate(fd, mode=0, offset=0, len)` allocates
+        //    real disk extents and extends the file size atomically without sparse holes.
+        loop {
+            // SAFETY: `fd` is a valid open file descriptor borrowed from `&File`, and
+            // `len > 0` fits within `libc::off_t`.
+            let rc = unsafe { libc::fallocate(fd, 0, 0, len) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            let raw = err.raw_os_error();
+            if raw == Some(libc::EINTR) {
+                continue;
+            }
+            // Only fall back when the underlying filesystem/kernel lacks `fallocate` support;
+            // propagate real errors like `ENOSPC`, `EIO`, `EFBIG`, `EACCES`.
+            let unsupported = raw == Some(libc::EOPNOTSUPP)
+                || raw == Some(libc::ENOSYS)
+                || raw == Some(libc::EINVAL);
+            if !unsupported {
+                return Err(err);
+            }
+            break;
+        }
+
+        // 2. Fallback path: POSIX `posix_fallocate` (note: returns 0 or positive errno directly).
+        loop {
+            // SAFETY: `fd` is a valid open file descriptor borrowed from `&File`, and
+            // `len > 0` fits within `libc::off_t`.
+            let rc = unsafe { libc::posix_fallocate(fd, 0, len) };
+            if rc == 0 {
+                return Ok(());
+            }
+            if rc == libc::EINTR {
+                continue;
+            }
+            let unsupported = rc == libc::EOPNOTSUPP
+                || rc == libc::ENOSYS
+                || rc == libc::EINVAL
+                || rc == libc::ESPIPE;
+            if !unsupported {
+                return Err(io::Error::from_raw_os_error(rc));
+            }
+            break;
+        }
+
+        // 3. Final fallback (e.g. exotic FUSE/virtual filesystems): logical `ftruncate`.
         file.set_len(size)?;
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         file.set_len(size)?;
         Ok(())
@@ -192,12 +296,16 @@ mod tests {
             .truncate(true)
             .open(&path)
             .expect("open");
+        preallocate(&f, 0).expect("preallocate 0");
         preallocate(&f, 1024 * 1024).expect("preallocate");
         assert_eq!(f.metadata().expect("meta").len(), 1024 * 1024);
+        set_nocache(&f, true).expect("set_nocache true");
         f.write_all(b"hello retcd").expect("write");
         sync_file(&f, SyncMode::None).expect("sync none");
         sync_file(&f, SyncMode::Fsync).expect("sync fsync");
         sync_file(&f, SyncMode::Full).expect("sync full");
+        set_nocache(&f, true).expect("evict cache after sync");
+        set_nocache(&f, false).expect("set_nocache false");
         sync_dir(dir.path(), SyncMode::Full).expect("sync dir");
     }
 }

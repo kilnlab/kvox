@@ -16,6 +16,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[derive(Debug, Parser)]
 #[command(
     name = "retcd",
+    version,
     about = "High-performance etcd v3 wire-compatible distributed KV store"
 )]
 struct Args {
@@ -138,6 +139,10 @@ struct Args {
     /// Enable peer certificate authentication (mTLS) on internal Raft peer transport.
     #[arg(long, default_value_t = false)]
     peer_client_cert_auth: bool,
+
+    /// Periodic interval (seconds) to check TLS cert/key/CA files for zero-downtime hot reload (0 = SIGHUP only).
+    #[arg(long, default_value_t = retcd_server::config::DEFAULT_TLS_RELOAD_INTERVAL_SECS)]
+    tls_reload_interval_secs: u64,
 }
 
 #[tokio::main]
@@ -203,6 +208,7 @@ async fn main() -> anyhow::Result<()> {
             trusted_ca_file: args.peer_trusted_ca_file,
             client_cert_auth: args.peer_client_cert_auth,
         },
+        tls_reload_interval_secs: args.tls_reload_interval_secs,
     };
 
     let (sd_tx, sd_rx) = watch::channel(false);

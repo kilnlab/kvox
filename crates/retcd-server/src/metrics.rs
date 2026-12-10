@@ -33,6 +33,7 @@ pub struct ServerMetrics {
     pub snapshots_delta_total: AtomicU64,
     pub watch_active_watchers: AtomicU64,
     pub watch_events_sent_total: AtomicU64,
+    pub tls_reloads_total: AtomicU64,
 }
 
 impl ServerMetrics {
@@ -93,7 +94,9 @@ impl ServerMetrics {
              # TYPE retcd_watch_active_watchers gauge\n\
              retcd_watch_active_watchers {}\n\
              # TYPE retcd_watch_events_sent_total counter\n\
-             retcd_watch_events_sent_total {}\n",
+             retcd_watch_events_sent_total {}\n\
+             # TYPE retcd_tls_reloads_total counter\n\
+             retcd_tls_reloads_total {}\n",
             self.kv_range_total.load(Ordering::Relaxed),
             self.kv_put_total.load(Ordering::Relaxed),
             self.kv_delete_total.load(Ordering::Relaxed),
@@ -121,6 +124,7 @@ impl ServerMetrics {
             (w.total_fsync_ns as f64) / 1e9,
             self.watch_active_watchers.load(Ordering::Relaxed),
             self.watch_events_sent_total.load(Ordering::Relaxed),
+            self.tls_reloads_total.load(Ordering::Relaxed),
         )
     }
 }

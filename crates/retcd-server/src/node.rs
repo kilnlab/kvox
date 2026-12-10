@@ -29,6 +29,7 @@ use crate::config::{PeerSpec, ServerConfig};
 use crate::lease::LeaseTracker;
 use crate::metrics::ServerMetrics;
 use crate::peer::PeerTransport;
+use crate::tls::{ReloadableTlsAcceptor, ReloadableTlsConnector};
 use crate::watch::WatchHub;
 
 #[derive(Debug, Error)]
@@ -174,6 +175,8 @@ pub struct RetcdNode {
     pub wal_metrics: Arc<WalMetrics>,
     pub shared: Arc<SharedRaftState>,
     pub cluster_config: RwLock<ClusterConfig>,
+    pub peer_tls_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
+    pub peer_tls_connector: Option<Arc<ReloadableTlsConnector>>,
 
     proposal_tx: mpsc::UnboundedSender<ProposalReq>,
     read_tx: mpsc::UnboundedSender<ReadIndexReq>,
@@ -285,9 +288,9 @@ impl RetcdNode {
         let client_tls_enabled = cfg.client_tls.is_configured();
         let peer_tls_enabled = cfg.peer_tls.is_configured();
         let peer_tls_acceptor =
-            crate::tls::build_server_acceptor(&cfg.peer_tls, &[b"retcd-peer/1"])
+            ReloadableTlsAcceptor::new("peer-inbound", cfg.peer_tls.clone(), &[b"retcd-peer/1"])
                 .map_err(NodeError::InvalidArgument)?;
-        let peer_tls_connector = crate::tls::build_peer_client_connector(&cfg.peer_tls)
+        let peer_tls_connector = ReloadableTlsConnector::new("peer-outbound", cfg.peer_tls.clone())
             .map_err(NodeError::InvalidArgument)?;
 
         let initial_cluster = cfg.initial_cluster_config(client_tls_enabled, peer_tls_enabled);
@@ -336,8 +339,8 @@ impl RetcdNode {
                 &cfg.peers,
                 inbound_tx,
                 cfg.peer_latency_ms,
-                peer_tls_acceptor,
-                peer_tls_connector,
+                peer_tls_acceptor.clone(),
+                peer_tls_connector.clone(),
                 shutdown.clone(),
             );
             t.sync_cluster_config(&active_cluster_cfg);
@@ -378,6 +381,8 @@ impl RetcdNode {
             wal_metrics,
             shared: Arc::clone(&shared),
             cluster_config: RwLock::new(active_cluster_cfg),
+            peer_tls_acceptor,
+            peer_tls_connector,
             proposal_tx,
             read_tx,
             curp_tx,
@@ -489,6 +494,109 @@ impl RetcdNode {
         self.shared.is_learner.load(Ordering::Acquire)
     }
 
+    /// Lock-free hot-path gate: returns `false` when Auth is disabled (default, zero overhead).
+    #[inline]
+    pub fn is_auth_enabled(&self) -> bool {
+        self.mvcc.is_auth_enabled()
+    }
+
+    #[inline]
+    pub fn unix_now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+
+    pub fn verify_auth_token(&self, token: Option<&str>) -> NodeResult<retcd_mvcc::AuthIdentity> {
+        let tok = token.ok_or(NodeError::Mvcc(MvccError::InvalidAuthToken))?;
+        Ok(self.mvcc.auth_verify_token(tok, Self::unix_now_secs())?)
+    }
+
+    pub fn check_authenticated(&self, token: Option<&str>) -> NodeResult<()> {
+        if !self.is_auth_enabled() {
+            return Ok(());
+        }
+        let _ = self.verify_auth_token(token)?;
+        Ok(())
+    }
+
+    pub fn check_root_permission(&self, token: Option<&str>) -> NodeResult<()> {
+        if !self.is_auth_enabled() {
+            return Ok(());
+        }
+        let id = self.verify_auth_token(token)?;
+        if !id.is_root {
+            return Err(NodeError::Mvcc(MvccError::PermissionDenied));
+        }
+        Ok(())
+    }
+
+    pub fn check_kv_permission(
+        &self,
+        token: Option<&str>,
+        key: &[u8],
+        range_end: &[u8],
+        need_write: bool,
+    ) -> NodeResult<()> {
+        if !self.is_auth_enabled() {
+            return Ok(());
+        }
+        let id = self.verify_auth_token(token)?;
+        if id.is_root
+            || self
+                .mvcc
+                .auth_is_range_permitted(&id.username, key, range_end, need_write)
+        {
+            Ok(())
+        } else {
+            Err(NodeError::Mvcc(MvccError::PermissionDenied))
+        }
+    }
+
+    pub fn check_txn_permission(&self, token: Option<&str>, txn: &TxnCmd) -> NodeResult<()> {
+        if !self.is_auth_enabled() {
+            return Ok(());
+        }
+        let id = self.verify_auth_token(token)?;
+        if id.is_root {
+            return Ok(());
+        }
+        fn check_txn_rec(
+            mvcc: &MvccStore,
+            user: &str,
+            t: &TxnCmd,
+        ) -> std::result::Result<(), MvccError> {
+            for c in &t.compare {
+                if !mvcc.auth_is_range_permitted(user, &c.key, &c.range_end, false) {
+                    return Err(MvccError::PermissionDenied);
+                }
+            }
+            for op in t.success.iter().chain(t.failure.iter()) {
+                match op {
+                    retcd_mvcc::TxnOp::Range(r) => {
+                        if !mvcc.auth_is_range_permitted(user, &r.key, &r.range_end, false) {
+                            return Err(MvccError::PermissionDenied);
+                        }
+                    }
+                    retcd_mvcc::TxnOp::Put(p) => {
+                        if !mvcc.auth_is_range_permitted(user, &p.key, &[], true) {
+                            return Err(MvccError::PermissionDenied);
+                        }
+                    }
+                    retcd_mvcc::TxnOp::DeleteRange(d) => {
+                        if !mvcc.auth_is_range_permitted(user, &d.key, &d.range_end, true) {
+                            return Err(MvccError::PermissionDenied);
+                        }
+                    }
+                    retcd_mvcc::TxnOp::Txn(nested) => check_txn_rec(mvcc, user, nested)?,
+                }
+            }
+            Ok(())
+        }
+        check_txn_rec(&self.mvcc, &id.username, txn)?;
+        Ok(())
+    }
+
     pub fn cluster_members(&self) -> Vec<MemberInfo> {
         self.cluster_config
             .read()
@@ -561,6 +669,13 @@ impl RetcdNode {
     /// Invalidates cached client channel to `peer_id` (e.g. after leader crash/failover).
     pub fn evict_peer_channel(&self, peer_id: NodeId) {
         self.peer_channels.write().remove(&peer_id);
+    }
+
+    /// Invalidates all cached follower-to-leader forwarding channels (called after client TLS
+    /// hot-reload so new forwarded RPCs pick up rotated client certificates & CA bundles while
+    /// in-flight RPCs complete cleanly on their existing handles).
+    pub fn evict_all_peer_channels(&self) {
+        self.peer_channels.write().clear();
     }
 
     /// Returns a cached persistent `tonic::Channel` to `leader_id` for transparent forwarding
@@ -1631,10 +1746,21 @@ impl RaftDriver {
     fn maybe_announce_self_attrs(&mut self) {
         let my_id = self.node.cfg.node_id;
         let my_name = &self.node.cfg.name;
-        let my_client_url = self
-            .node
-            .cfg
-            .client_url_string(self.node.cfg.client_tls.is_configured());
+        let tls = self.node.cfg.client_tls.is_configured();
+        let my_client_url = if self.node.cfg.listen_client_addr.ip().is_unspecified() {
+            self.node
+                .peer_spec(my_id)
+                .map(|p| {
+                    if tls {
+                        format!("https://{}", p.client_addr)
+                    } else {
+                        format!("http://{}", p.client_addr)
+                    }
+                })
+                .unwrap_or_else(|| self.node.cfg.client_url_string(tls))
+        } else {
+            self.node.cfg.client_url_string(tls)
+        };
         let needs_announce = self
             .core
             .cluster_config()

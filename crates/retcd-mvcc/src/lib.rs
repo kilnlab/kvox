@@ -1,10 +1,15 @@
-//! High-concurrency zero-copy hybrid cold/hot MVCC KV, Lease & Alarm state machine for `retcd`.
+//! High-concurrency zero-copy hybrid cold/hot MVCC KV, Lease, Alarm & Auth/RBAC state machine for `retcd`.
 
+pub mod auth;
 pub mod command;
 pub mod error;
 pub mod key_range;
 pub mod store;
 
+pub use auth::{
+    hash_password_with_salt, verify_password, AuthCommand, AuthIdentity, AuthPermType,
+    AuthPermission, AuthRole, AuthState, AuthUser,
+};
 pub use command::{
     AlarmAction, AlarmMember, AlarmType, ApplyOutput, CommandResult, CompareCmd, CompareOp,
     CompareTargetValue, DeleteRangeCmd, DeleteRangeOutput, PutCmd, PutOutput, RangeCmd,

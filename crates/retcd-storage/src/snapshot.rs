@@ -140,6 +140,8 @@ impl SnapshotStore {
                 p.wait_for_background_sync_slot(Duration::from_millis(25));
             }
             sync_file(&f, self.sync_mode)?;
+            // On Linux, `POSIX_FADV_DONTNEED` evicts clean pages after sync; on macOS this is a no-op.
+            let _ = set_nocache(&f, true);
         }
 
         fs::rename(&tmp_path, &final_path)?;

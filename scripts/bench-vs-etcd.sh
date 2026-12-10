@@ -248,11 +248,23 @@ start_retcd_cluster() {
   exit 1
 }
 
+host_summary() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    echo "$(sysctl -n machdep.cpu.brand_string) ($(sysctl -n hw.ncpu)C / $(($(sysctl -n hw.memsize)/1024/1024/1024))GB)"
+  else
+    local cpu cores mem_gb
+    cpu=$(awk -F: '/model name/{gsub(/^ +/,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || uname -m)
+    cores=$(nproc 2>/dev/null || echo "?")
+    mem_gb=$(awk '/MemTotal/{printf "%d", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo "?")
+    echo "${cpu} (${cores}C / ${mem_gb}GB, Linux $(uname -r))"
+  fi
+}
+
 echo "======================================================================"
 echo " retcd vs Stock Go etcd v3.7.4 — 3-Node Fair Benchmark Suite"
-echo " Host: $(sysctl -n machdep.cpu.brand_string) ($(sysctl -n hw.ncpu)C / $(($(sysctl -n hw.memsize)/1024/1024/1024))GB)"
-echo " etcd: $($ETCD --version | head -n 1) (Darwin WAL F_FULLFSYNC)"
-echo " retcd: --wal-sync-mode=${SYNC_MODE} (Darwin WAL F_FULLFSYNC when full)"
+echo " Host: $(host_summary)"
+echo " etcd: $($ETCD --version | head -n 1)"
+echo " retcd: $($RETCD --version) (--wal-sync-mode=${SYNC_MODE})"
 echo "======================================================================"
 
 echo ""

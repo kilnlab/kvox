@@ -2,6 +2,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use retcd_proto::etcdserverpb;
 use smallvec::SmallVec;
 
+use crate::auth::{decode_auth_cmd, encode_auth_cmd, AuthCommand};
 use crate::error::{MvccError, Result};
 use crate::key_range::KeyRange;
 use crate::store::{MvccEvent, StoredKv};
@@ -88,6 +89,7 @@ pub enum StateMachineCommand {
         member_id: u64,
         alarm: AlarmType,
     },
+    Auth(AuthCommand),
     Noop,
 }
 
@@ -323,7 +325,8 @@ impl StateMachineCommand {
             Self::Compact { .. }
             | Self::LeaseGrant { .. }
             | Self::LeaseRevoke { .. }
-            | Self::Alarm { .. } => {
+            | Self::Alarm { .. }
+            | Self::Auth(_) => {
                 out.push(KeyRange::all());
             }
             Self::Noop => {}
@@ -376,6 +379,10 @@ impl StateMachineCommand {
                 buf.put_u64_le(*member_id);
                 buf.put_u8(*alarm as u8);
             }
+            Self::Auth(a) => {
+                buf.put_u8(8);
+                encode_auth_cmd(a, buf);
+            }
         }
     }
 
@@ -404,6 +411,12 @@ impl StateMachineCommand {
                     member_id,
                     alarm,
                 })
+            }
+            8 => {
+                let mut pos = cur.pos;
+                let cmd = decode_auth_cmd(&cur.data, &mut pos)?;
+                cur.pos = pos;
+                Ok(Self::Auth(cmd))
             }
             other => Err(MvccError::Codec(format!("unknown command tag {other}"))),
         }
@@ -734,6 +747,10 @@ pub enum CommandResult {
     Alarm {
         revision: i64,
         alarms: Vec<AlarmMember>,
+    },
+    Auth {
+        revision: i64,
+        auth_revision: u64,
     },
     Noop {
         revision: i64,

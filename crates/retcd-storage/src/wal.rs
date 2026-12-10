@@ -433,6 +433,8 @@ impl Wal {
                         SyncMode::Fsync
                     };
                     sync_file(&f, prep_sync)?;
+                    // Evict any zeroed prealloc pages on Linux, then restore normal caching before active WAL writes.
+                    let _ = set_nocache(&f, true);
                     let _ = set_nocache(&f, false);
                     f.seek(SeekFrom::Start(0))?;
                     Ok(f)

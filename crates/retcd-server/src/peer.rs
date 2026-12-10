@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -8,10 +9,9 @@ use rustc_hash::FxHashMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::config::{parse_url_socket_addr, PeerSpec};
-use crate::tls::server_name_for_addr;
+use crate::tls::{server_name_for_addr, ReloadableTlsAcceptor, ReloadableTlsConnector};
 
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 
@@ -30,7 +30,7 @@ struct PeerLink {
 pub struct PeerTransport {
     self_id: NodeId,
     peer_latency_ms: u64,
-    tls_connector: Option<TlsConnector>,
+    tls_connector: Option<Arc<ReloadableTlsConnector>>,
     shutdown: watch::Receiver<bool>,
     senders: FxHashMap<NodeId, PeerLink>,
 }
@@ -43,8 +43,8 @@ impl PeerTransport {
         peers: &[PeerSpec],
         inbound_tx: mpsc::UnboundedSender<RaftMessage>,
         peer_latency_ms: u64,
-        tls_acceptor: Option<TlsAcceptor>,
-        tls_connector: Option<TlsConnector>,
+        tls_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
+        tls_connector: Option<Arc<ReloadableTlsConnector>>,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
         // Spawn inbound TCP (or rustls mTLS) listener
@@ -133,7 +133,7 @@ impl PeerTransport {
 async fn inbound_listener_loop(
     listen_addr: SocketAddr,
     inbound_tx: mpsc::UnboundedSender<RaftMessage>,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let listener = match TcpListener::bind(listen_addr).await {
@@ -163,7 +163,7 @@ async fn inbound_listener_loop(
                 let _ = stream.set_nodelay(true);
                 let tx = inbound_tx.clone();
                 let mut sd = shutdown.clone();
-                let acc = tls_acceptor.clone();
+                let acc = tls_acceptor.as_ref().map(|r| r.current());
                 tokio::spawn(async move {
                     if let Some(acceptor) = acc {
                         match acceptor.accept(stream).await {
@@ -246,7 +246,7 @@ async fn outbound_peer_loop(
     addr: SocketAddr,
     mut rx: mpsc::UnboundedReceiver<RaftMessage>,
     peer_latency_ms: u64,
-    tls_connector: Option<TlsConnector>,
+    tls_connector: Option<Arc<ReloadableTlsConnector>>,
     mut shutdown: watch::Receiver<bool>,
     mut peer_stop: watch::Receiver<bool>,
 ) {
@@ -331,7 +331,7 @@ fn append_framed(msg: &RaftMessage, scratch: &mut BytesMut, out: &mut BytesMut) 
 async fn send_payload(
     stream_opt: &mut Option<PeerConn>,
     addr: SocketAddr,
-    tls_connector: Option<&TlsConnector>,
+    tls_connector: Option<&Arc<ReloadableTlsConnector>>,
     payload: &[u8],
 ) -> std::io::Result<()> {
     if stream_opt.is_none() {
@@ -339,7 +339,8 @@ async fn send_payload(
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"))??;
         let _ = tcp.set_nodelay(true);
-        let conn = if let Some(connector) = tls_connector {
+        let conn = if let Some(reloader) = tls_connector {
+            let connector = reloader.current();
             let server_name = server_name_for_addr(addr);
             let tls = tokio::time::timeout(
                 Duration::from_millis(1000),

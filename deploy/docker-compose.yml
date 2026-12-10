@@ -1,0 +1,101 @@
+services:
+  retcd1:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: retcd:0.4.0
+    container_name: retcd1
+    command:
+      - --id=1
+      - --name=retcd1
+      - --listen-peer-addr=0.0.0.0:2380
+      - --listen-client-addr=0.0.0.0:2379
+      - --metrics-addr=0.0.0.0:9091
+      - --data-dir=/var/lib/retcd
+      - --wal-sync-mode=full
+      - --peers=1=172.28.0.11:2380|172.28.0.11:2379,2=172.28.0.12:2380|172.28.0.12:2379,3=172.28.0.13:2380|172.28.0.13:2379
+    ports:
+      - "2379:2379"
+      - "9091:9091"
+    volumes:
+      - retcd1-data:/var/lib/retcd
+    networks:
+      retcd-net:
+        ipv4_address: 172.28.0.11
+    restart: unless-stopped
+
+  retcd2:
+    image: retcd:0.4.0
+    container_name: retcd2
+    depends_on:
+      - retcd1
+    command:
+      - --id=2
+      - --name=retcd2
+      - --listen-peer-addr=0.0.0.0:2380
+      - --listen-client-addr=0.0.0.0:2379
+      - --metrics-addr=0.0.0.0:9091
+      - --data-dir=/var/lib/retcd
+      - --wal-sync-mode=full
+      - --peers=1=172.28.0.11:2380|172.28.0.11:2379,2=172.28.0.12:2380|172.28.0.12:2379,3=172.28.0.13:2380|172.28.0.13:2379
+    ports:
+      - "22379:2379"
+      - "9092:9091"
+    volumes:
+      - retcd2-data:/var/lib/retcd
+    networks:
+      retcd-net:
+        ipv4_address: 172.28.0.12
+    restart: unless-stopped
+
+  retcd3:
+    image: retcd:0.4.0
+    container_name: retcd3
+    depends_on:
+      - retcd1
+    command:
+      - --id=3
+      - --name=retcd3
+      - --listen-peer-addr=0.0.0.0:2380
+      - --listen-client-addr=0.0.0.0:2379
+      - --metrics-addr=0.0.0.0:9091
+      - --data-dir=/var/lib/retcd
+      - --wal-sync-mode=full
+      - --peers=1=172.28.0.11:2380|172.28.0.11:2379,2=172.28.0.12:2380|172.28.0.12:2379,3=172.28.0.13:2380|172.28.0.13:2379
+    ports:
+      - "32379:2379"
+      - "9093:9091"
+    volumes:
+      - retcd3-data:/var/lib/retcd
+    networks:
+      retcd-net:
+        ipv4_address: 172.28.0.13
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: retcd-prometheus
+    depends_on:
+      - retcd1
+      - retcd2
+      - retcd3
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    networks:
+      retcd-net:
+        ipv4_address: 172.28.0.20
+    restart: unless-stopped
+
+volumes:
+  retcd1-data:
+  retcd2-data:
+  retcd3-data:
+
+networks:
+  retcd-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
