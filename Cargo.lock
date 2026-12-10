@@ -706,6 +706,155 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "kvox-bench"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "futures",
+ "hdrhistogram",
+ "kvox-client",
+ "kvox-proto",
+ "kvox-sim",
+ "prost",
+ "rand",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "kvox-client"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "kvox-proto",
+ "thiserror",
+ "tokio",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
+name = "kvox-consensus"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "parking_lot",
+ "proptest",
+ "rand",
+ "rustc-hash",
+ "smallvec",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "kvox-mvcc"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "kvox-proto",
+ "kvox-storage",
+ "parking_lot",
+ "proptest",
+ "ring",
+ "rustc-hash",
+ "smallvec",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "kvox-proto"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "prost",
+ "prost-types",
+ "tonic",
+ "tonic-build",
+]
+
+[[package]]
+name = "kvox-server"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "crossbeam-channel",
+ "futures",
+ "kvox-consensus",
+ "kvox-mvcc",
+ "kvox-proto",
+ "kvox-storage",
+ "mimalloc",
+ "parking_lot",
+ "prost",
+ "rand",
+ "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
+ "sha2",
+ "smallvec",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "kvox-sim"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "kvox-consensus",
+ "kvox-mvcc",
+ "kvox-proto",
+ "kvox-storage",
+ "proptest",
+ "rand",
+ "rustc-hash",
+ "smallvec",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "kvox-storage"
+version = "0.4.0"
+dependencies = [
+ "bytes",
+ "crc32fast",
+ "crossbeam-channel",
+ "libc",
+ "parking_lot",
+ "proptest",
+ "rustc-hash",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1118,155 +1267,6 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
-
-[[package]]
-name = "retcd-bench"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "futures",
- "hdrhistogram",
- "prost",
- "rand",
- "retcd-client",
- "retcd-proto",
- "retcd-sim",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tonic",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "retcd-client"
-version = "0.4.0"
-dependencies = [
- "bytes",
- "futures",
- "retcd-proto",
- "thiserror",
- "tokio",
- "tonic",
- "tracing",
-]
-
-[[package]]
-name = "retcd-consensus"
-version = "0.4.0"
-dependencies = [
- "bytes",
- "crc32fast",
- "parking_lot",
- "proptest",
- "rand",
- "rustc-hash",
- "smallvec",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "retcd-mvcc"
-version = "0.4.0"
-dependencies = [
- "bytes",
- "crc32fast",
- "parking_lot",
- "proptest",
- "retcd-proto",
- "retcd-storage",
- "ring",
- "rustc-hash",
- "smallvec",
- "tempfile",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "retcd-proto"
-version = "0.4.0"
-dependencies = [
- "bytes",
- "prost",
- "prost-types",
- "tonic",
- "tonic-build",
-]
-
-[[package]]
-name = "retcd-server"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "bytes",
- "clap",
- "crossbeam-channel",
- "futures",
- "mimalloc",
- "parking_lot",
- "prost",
- "rand",
- "retcd-consensus",
- "retcd-mvcc",
- "retcd-proto",
- "retcd-storage",
- "rustc-hash",
- "rustls",
- "rustls-pki-types",
- "sha2",
- "smallvec",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tonic",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "retcd-sim"
-version = "0.4.0"
-dependencies = [
- "bytes",
- "proptest",
- "rand",
- "retcd-consensus",
- "retcd-mvcc",
- "retcd-proto",
- "retcd-storage",
- "rustc-hash",
- "smallvec",
- "tempfile",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "retcd-storage"
-version = "0.4.0"
-dependencies = [
- "bytes",
- "crc32fast",
- "crossbeam-channel",
- "libc",
- "parking_lot",
- "proptest",
- "rustc-hash",
- "tempfile",
- "thiserror",
- "tracing",
-]
 
 [[package]]
 name = "ring"

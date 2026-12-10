@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-platform external tool bootstrapper for retcd verification & benchmarking.
+# Cross-platform external tool bootstrapper for kvox verification & benchmarking.
 # Auto-detects OS (darwin/linux) and CPU arch (amd64/arm64) and installs:
 #   - .tools/etcd/{etcd,etcdctl,etcdutl,benchmark}
 #   - .tools/k8s/{kube-apiserver,kubectl}
@@ -72,10 +72,10 @@ detect_arch() {
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
 
-echo "==> retcd tool bootstrapper (os=${OS}, arch=${ARCH}, etcd=${ETCD_VERSION}, k8s=${K8S_VERSION})"
+echo "==> kvox tool bootstrapper (os=${OS}, arch=${ARCH}, etcd=${ETCD_VERSION}, k8s=${K8S_VERSION})"
 mkdir -p "$ETCD_DIR" "$K8S_DIR"
 
-TMP_DL="$(mktemp -d "${TMPDIR:-/tmp}/retcd-bootstrap.XXXXXX")"
+TMP_DL="$(mktemp -d "${TMPDIR:-/tmp}/kvox-bootstrap.XXXXXX")"
 cleanup() { rm -rf "$TMP_DL"; }
 trap cleanup EXIT
 

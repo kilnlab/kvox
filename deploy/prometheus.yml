@@ -3,11 +3,11 @@ global:
   evaluation_interval: 5s
 
 scrape_configs:
-  - job_name: "retcd"
+  - job_name: "kvox"
     static_configs:
       - targets:
           - "172.28.0.11:9091"
           - "172.28.0.12:9091"
           - "172.28.0.13:9091"
         labels:
-          cluster: "retcd-local"
+          cluster: "kvox-local"

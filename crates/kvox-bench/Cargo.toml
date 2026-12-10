@@ -1,0 +1,39 @@
+[package]
+name = "kvox-bench"
+description = "Pipelined HTTP/2 gRPC benchmark, WAN CURP tester, and live chaos linearizability verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "kvox-bench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+hdrhistogram.workspace = true
+prost.workspace = true
+rand.workspace = true
+kvox-client = { path = "../kvox-client" }
+kvox-proto = { path = "../kvox-proto" }
+kvox-sim = { path = "../kvox-sim" }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

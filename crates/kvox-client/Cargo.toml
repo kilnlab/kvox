@@ -1,0 +1,22 @@
+[package]
+name = "kvox-client"
+description = "Rust etcd v3 and CURP 1-RTT gRPC client library for kvox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures.workspace = true
+kvox-proto = { path = "../kvox-proto" }
+thiserror.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true

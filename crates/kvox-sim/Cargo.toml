@@ -1,0 +1,29 @@
+[package]
+name = "kvox-sim"
+description = "Deterministic discrete-event chaos simulator and Wing & Gong linearizability verifier for kvox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+rand.workspace = true
+kvox-consensus = { path = "../kvox-consensus" }
+kvox-mvcc = { path = "../kvox-mvcc" }
+kvox-proto = { path = "../kvox-proto" }
+kvox-storage = { path = "../kvox-storage" }
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

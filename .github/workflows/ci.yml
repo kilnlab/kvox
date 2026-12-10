@@ -107,14 +107,14 @@ jobs:
           target: runtime
           push: false
           load: true
-          tags: retcd:ci-runtime
+          tags: kvox:ci-runtime
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Verify runtime image versions
         run: |
-          docker run --rm --entrypoint /usr/local/bin/retcd retcd:ci-runtime --version
-          docker run --rm --entrypoint /usr/local/bin/retcdutl retcd:ci-runtime --version
+          docker run --rm --entrypoint /usr/local/bin/kvox kvox:ci-runtime --version
+          docker run --rm --entrypoint /usr/local/bin/kvoxutl kvox:ci-runtime --version
 
       - name: Build distroless image
         uses: docker/build-push-action@v6
@@ -122,5 +122,5 @@ jobs:
           context: .
           target: distroless
           push: false
-          tags: retcd:ci-distroless
+          tags: kvox:ci-distroless
           cache-from: type=gha

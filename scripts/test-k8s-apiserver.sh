@@ -2,21 +2,21 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RETCD="$ROOT/target/release/retcd"
-RETCD_BENCH="$ROOT/target/release/retcd-bench"
+KVOX="$ROOT/target/release/kvox"
+KVOX_BENCH="$ROOT/target/release/kvox-bench"
 ETCD="$ROOT/.tools/etcd/etcd"
 ETCDCTL="$ROOT/.tools/etcd/etcdctl"
 KUBE_APISERVER="$ROOT/.tools/k8s/kube-apiserver"
 KUBECTL="$ROOT/.tools/k8s/kubectl"
 
-for bin in "$RETCD" "$RETCD_BENCH" "$ETCD" "$ETCDCTL" "$KUBE_APISERVER" "$KUBECTL"; do
+for bin in "$KVOX" "$KVOX_BENCH" "$ETCD" "$ETCDCTL" "$KUBE_APISERVER" "$KUBECTL"; do
   if [[ ! -x "$bin" ]]; then
     echo "ERROR: required binary missing or not executable: $bin" >&2
     exit 1
   fi
 done
 
-TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/retcd-k8s.XXXXXX")"
+TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/kvox-k8s.XXXXXX")"
 STORE_PIDS=()
 API_PID=""
 
@@ -59,7 +59,7 @@ sum_store_rss_mb() {
 # Generate self-signed CA, admin client cert (system:masters), and service account key.
 mkdir -p "$TMPDIR/certs"
 openssl genrsa -out "$TMPDIR/certs/ca.key" 2048 2>/dev/null
-openssl req -x509 -new -nodes -key "$TMPDIR/certs/ca.key" -subj "/CN=retcd-k8s-ca" \
+openssl req -x509 -new -nodes -key "$TMPDIR/certs/ca.key" -subj "/CN=kvox-k8s-ca" \
   -days 1 -out "$TMPDIR/certs/ca.crt" 2>/dev/null
 openssl genrsa -out "$TMPDIR/certs/admin.key" 2048 2>/dev/null
 openssl req -new -key "$TMPDIR/certs/admin.key" -subj "/CN=admin/O=system:masters" \
@@ -98,39 +98,39 @@ kctl() {
   "$KUBECTL" --kubeconfig="$KUBECONFIG" "$@"
 }
 
-start_retcd_node() {
+start_kvox_node() {
   local id="$1"
   local tag="$2"
   local pport=$((27100 + id))
   local cport=$((27200 + id))
   local mport=$((27300 + id))
   local peers="1=127.0.0.1:27101|127.0.0.1:27201,2=127.0.0.1:27102|127.0.0.1:27202,3=127.0.0.1:27103|127.0.0.1:27203"
-  "$RETCD" \
+  "$KVOX" \
     --id "$id" \
     --listen-peer-addr "127.0.0.1:${pport}" \
     --listen-client-addr "127.0.0.1:${cport}" \
     --metrics-addr "127.0.0.1:${mport}" \
-    --data-dir "$TMPDIR/retcd-${tag}-n${id}" \
+    --data-dir "$TMPDIR/kvox-${tag}-n${id}" \
     --peers "$peers" \
     --wal-sync-mode full \
-    >"$TMPDIR/retcd-${tag}-n${id}.log" 2>&1 &
+    >"$TMPDIR/kvox-${tag}-n${id}.log" 2>&1 &
   STORE_PIDS[$id]=$!
 }
 
-start_retcd_cluster() {
+start_kvox_cluster() {
   local tag="$1"
   STORE_PIDS=()
-  start_retcd_node 1 "$tag"
-  start_retcd_node 2 "$tag"
-  start_retcd_node 3 "$tag"
+  start_kvox_node 1 "$tag"
+  start_kvox_node 2 "$tag"
+  start_kvox_node 3 "$tag"
   for _ in $(seq 1 60); do
     if "$ETCDCTL" --endpoints=127.0.0.1:27201,127.0.0.1:27202,127.0.0.1:27203 endpoint health >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.2
   done
-  echo "ERROR: retcd cluster failed to become healthy" >&2
-  cat "$TMPDIR/retcd-${tag}-n1.log" >&2 || true
+  echo "ERROR: kvox cluster failed to become healthy" >&2
+  cat "$TMPDIR/kvox-${tag}-n1.log" >&2 || true
   exit 1
 }
 
@@ -266,7 +266,7 @@ func doReq(c *http.Client, method, url string, body []byte) (int, []byte, error)
 
 func runFunctional(c *http.Client, base string) {
 	// 1. Create dedicated test namespace
-	ns := "retcd-k8s-e2e"
+	ns := "kvox-k8s-e2e"
 	code, body, err := doReq(c, "POST", base+"/api/v1/namespaces",
 		[]byte(fmt.Sprintf(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"%s"}}`, ns)))
 	if err != nil || (code != 201 && code != 409) {
@@ -321,7 +321,7 @@ func runFunctional(c *http.Client, base string) {
 	fmt.Println("  [OK] Concurrent CRUD (Namespace, 12x ConfigMap, 12x Secret, 12x Pod, 12x Lease)")
 
 	// 3. List Pagination (limit=10 + continue token across 35 ConfigMaps!)
-	pageNS := "retcd-k8s-page"
+	pageNS := "kvox-k8s-page"
 	doReq(c, "POST", base+"/api/v1/namespaces",
 		[]byte(fmt.Sprintf(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"%s"}}`, pageNS)))
 	for i := 0; i < 35; i++ {
@@ -415,7 +415,7 @@ func runFunctional(c *http.Client, base string) {
 	fmt.Println("  [OK] Optimistic Concurrency Control (8 concurrent CAS updates -> exactly 1x 200 OK, 7x 409 Conflict)")
 
 	// 5. ResourceVersion Watch + Disconnect & Resume without missed events!
-	watchNS := "retcd-k8s-watch"
+	watchNS := "kvox-k8s-watch"
 	doReq(c, "POST", base+"/api/v1/namespaces",
 		[]byte(fmt.Sprintf(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"%s"}}`, watchNS)))
 	st, listB, e := doReq(c, "GET", base+"/api/v1/namespaces/"+watchNS+"/configmaps", nil)
@@ -496,7 +496,7 @@ func runFunctional(c *http.Client, base string) {
 	fmt.Printf("  [OK] ResourceVersion Watch Replay & Disconnect/Resume (%v -> disconnect -> %v)\n", evs1, evs2)
 
 	// 6. Large ~768 KiB ConfigMap via kube-apiserver (near K8s 1 MiB ConfigMap limit!)
-	bigData := strings.Repeat("K8S_RETCD_DATA_", 50000) // ~750 KiB
+	bigData := strings.Repeat("K8S_KVOX_DATA_", 50000) // ~750 KiB
 	bigBody := fmt.Sprintf(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"big-cm","namespace":"%s"},"data":{"blob":"%s"}}`, ns, bigData)
 	if st, b, e := doReq(c, "POST", base+"/api/v1/namespaces/"+ns+"/configmaps", []byte(bigBody)); e != nil || st != 201 {
 		panic(fmt.Sprintf("large ConfigMap failed: st=%d err=%v body=%s", st, e, string(b[:min(len(b), 200)])))
@@ -508,8 +508,8 @@ func runFunctional(c *http.Client, base string) {
 }
 
 func runBench(c *http.Client, base, label string, clients, durSecs int) {
-	benchNS := "retcd-k8s-bench"
-	benchWriteNS := "retcd-k8s-bench-writes"
+	benchNS := "kvox-k8s-bench"
+	benchWriteNS := "kvox-k8s-bench-writes"
 	doReq(c, "POST", base+"/api/v1/namespaces",
 		[]byte(fmt.Sprintf(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"%s"}}`, benchNS)))
 	doReq(c, "POST", base+"/api/v1/namespaces",
@@ -602,7 +602,7 @@ func runBench(c *http.Client, base, label string, clients, durSecs int) {
 		return nil
 	})
 
-	// 2. K8s CREATE ConfigMap (isolated namespace so LIST dataset stays identical between etcd & retcd!)
+	// 2. K8s CREATE ConfigMap (isolated namespace so LIST dataset stays identical between etcd & kvox!)
 	var seq atomic.Int64
 	measure(fmt.Sprintf("K8s CREATE ConfigMap (c=%d)", clients), clients, func(wid, iter int) error {
 		id := seq.Add(1)
@@ -634,7 +634,7 @@ func main() {
 	server := flag.String("server", "https://127.0.0.1:16443", "apiserver URL")
 	cert := flag.String("cert", "", "client cert")
 	key := flag.String("key", "", "client key")
-	label := flag.String("label", "retcd", "bench label")
+	label := flag.String("label", "kvox", "bench label")
 	clients := flag.Int("clients", 32, "concurrency")
 	dur := flag.Int("dur", 5, "bench duration secs")
 	flag.Parse()
@@ -653,19 +653,19 @@ echo "=== Building K8s API Go test & benchmark harness ==="
 
 echo ""
 echo "======================================================================"
-echo " [PART 1] Real Kubernetes kube-apiserver E2E Verification on 3-Node retcd"
+echo " [PART 1] Real Kubernetes kube-apiserver E2E Verification on 3-Node kvox"
 echo "======================================================================"
-start_retcd_cluster "e2e"
-RETCD_EPS="http://127.0.0.1:27201,http://127.0.0.1:27202,http://127.0.0.1:27203"
-RETCD_CTL_EPS="127.0.0.1:27201,127.0.0.1:27202,127.0.0.1:27203"
+start_kvox_cluster "e2e"
+KVOX_EPS="http://127.0.0.1:27201,http://127.0.0.1:27202,http://127.0.0.1:27203"
+KVOX_CTL_EPS="127.0.0.1:27201,127.0.0.1:27202,127.0.0.1:27203"
 
-echo "=== 1. Verifying HTTP/1.1 /health & /version on retcd client port ==="
+echo "=== 1. Verifying HTTP/1.1 /health & /version on kvox client port ==="
 curl -sf http://127.0.0.1:27201/health | grep -q '"health":"true"'
 curl -sf http://127.0.0.1:27201/version | grep -q '"etcdserver"'
 
-echo "=== 2. Starting real Kubernetes $("$KUBE_APISERVER" --version) against 3-node retcd ==="
-start_kube_apiserver "$RETCD_EPS" "retcd-e2e"
-echo "  [OK] kube-apiserver is /readyz against 3-node retcd!"
+echo "=== 2. Starting real Kubernetes $("$KUBE_APISERVER" --version) against 3-node kvox ==="
+start_kube_apiserver "$KVOX_EPS" "kvox-e2e"
+echo "  [OK] kube-apiserver is /readyz against 3-node kvox!"
 kctl get namespaces
 
 echo "=== 3. Running K8s Functional Suite (CRUD, Pagination, 409 OCC, Watch Resume, Large CM) ==="
@@ -675,37 +675,37 @@ echo "=== 3. Running K8s Functional Suite (CRUD, Pagination, 409 OCC, Watch Resu
   --cert="$TMPDIR/certs/admin.crt" \
   --key="$TMPDIR/certs/admin.key"
 
-echo "=== 4. Verifying >4 MiB Object Storage directly on 3-node retcd (Cold ValueLog + HTTP/2 Flow Control) ==="
-"$RETCD_BENCH" --endpoints="$RETCD_CTL_EPS" large-kv --size-bytes=5242880 --key="k8s/large/5mb"
+echo "=== 4. Verifying >4 MiB Object Storage directly on 3-node kvox (Cold ValueLog + HTTP/2 Flow Control) ==="
+"$KVOX_BENCH" --endpoints="$KVOX_CTL_EPS" large-kv --size-bytes=5242880 --key="k8s/large/5mb"
 echo "  [OK] 5 MiB value round-tripped across follower->leader->follower via HTTP/2 flow control & ColdLog"
 
 echo "=== 5. Compact + List/Watch Recovery through kube-apiserver ==="
 OLD_RV=$(curl -sk --cert "$TMPDIR/certs/admin.crt" --key "$TMPDIR/certs/admin.key" \
-  "https://127.0.0.1:${KUBE_PORT}/api/v1/namespaces/retcd-k8s-e2e/configmaps" \
+  "https://127.0.0.1:${KUBE_PORT}/api/v1/namespaces/kvox-k8s-e2e/configmaps" \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['metadata']['resourceVersion'])")
-kctl -n retcd-k8s-e2e create configmap post-old-rv --from-literal=a=1 >/dev/null
+kctl -n kvox-k8s-e2e create configmap post-old-rv --from-literal=a=1 >/dev/null
 CUR_REV=$("$ETCDCTL" --endpoints=127.0.0.1:27201 endpoint status --write-out=json | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['Status']['header']['revision'])")
 "$ETCDCTL" --endpoints=127.0.0.1:27201 compact "$CUR_REV" --physical >/dev/null
 # Fresh List + Create + Get after Compact must succeed cleanly!
-kctl -n retcd-k8s-e2e get configmap post-old-rv -o jsonpath='{.data.a}' | grep -q "^1$"
+kctl -n kvox-k8s-e2e get configmap post-old-rv -o jsonpath='{.data.a}' | grep -q "^1$"
 NEW_RV=$(curl -sk --cert "$TMPDIR/certs/admin.crt" --key "$TMPDIR/certs/admin.key" \
-  "https://127.0.0.1:${KUBE_PORT}/api/v1/namespaces/retcd-k8s-e2e/configmaps" \
+  "https://127.0.0.1:${KUBE_PORT}/api/v1/namespaces/kvox-k8s-e2e/configmaps" \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['metadata']['resourceVersion'])")
 [[ -n "$OLD_RV" && -n "$NEW_RV" ]] || { echo "FAIL: missing OLD_RV='$OLD_RV' or NEW_RV='$NEW_RV'"; exit 1; }
 # Start a fresh Watch at post-compact NEW_RV and verify live event delivery!
 WATCH_OUT="$TMPDIR/post_compact_watch.out"
 curl -sk --cert "$TMPDIR/certs/admin.crt" --key "$TMPDIR/certs/admin.key" \
-  "https://127.0.0.1:${KUBE_PORT}/api/v1/namespaces/retcd-k8s-e2e/configmaps?watch=true&resourceVersion=${NEW_RV}&timeoutSeconds=2" \
+  "https://127.0.0.1:${KUBE_PORT}/api/v1/namespaces/kvox-k8s-e2e/configmaps?watch=true&resourceVersion=${NEW_RV}&timeoutSeconds=2" \
   >"$WATCH_OUT" 2>/dev/null &
 WPID=$!
 sleep 0.25
-kctl -n retcd-k8s-e2e create configmap post-compact-ok --from-literal=ok=yes >/dev/null
+kctl -n kvox-k8s-e2e create configmap post-compact-ok --from-literal=ok=yes >/dev/null
 wait "$WPID" 2>/dev/null || true
 grep -q "post-compact-ok" "$WATCH_OUT" || { echo "FAIL: post-compact Watch missed live event"; cat "$WATCH_OUT"; exit 1; }
-kctl -n retcd-k8s-e2e get configmap post-compact-ok -o jsonpath='{.data.ok}' | grep -q "^yes$"
+kctl -n kvox-k8s-e2e get configmap post-compact-ok -o jsonpath='{.data.ok}' | grep -q "^yes$"
 echo "  [OK] Compact (rev=$CUR_REV, old_rv=$OLD_RV -> new_rv=$NEW_RV) + post-compaction List/Create/Watch recovery verified"
 
-echo "=== 6. Killing 1 retcd Node (Live Leader Kill!) -> Seamless K8s Control-Plane Failover ==="
+echo "=== 6. Killing 1 kvox Node (Live Leader Kill!) -> Seamless K8s Control-Plane Failover ==="
 LEADER_ID=1
 for id in 1 2 3; do
   cport=$((27200 + id))
@@ -714,35 +714,35 @@ for id in 1 2 3; do
     break
   fi
 done
-echo "  Killing retcd leader node ${LEADER_ID} (pid=${STORE_PIDS[$LEADER_ID]})..."
+echo "  Killing kvox leader node ${LEADER_ID} (pid=${STORE_PIDS[$LEADER_ID]})..."
 kill -9 "${STORE_PIDS[$LEADER_ID]}" 2>/dev/null || true
 wait "${STORE_PIDS[$LEADER_ID]}" 2>/dev/null || true
 
 # Verify kube-apiserver seamlessly fails over to the remaining 2-node quorum!
 FAILOVER_OK=0
 for _ in $(seq 1 30); do
-  if kctl -n retcd-k8s-e2e create configmap after-leader-kill --from-literal=survived=true >/dev/null 2>&1; then
+  if kctl -n kvox-k8s-e2e create configmap after-leader-kill --from-literal=survived=true >/dev/null 2>&1; then
     FAILOVER_OK=1
     break
   fi
   sleep 0.25
 done
 if [[ "$FAILOVER_OK" != "1" ]]; then
-  echo "FAIL: kube-apiserver could not write after killing retcd leader node $LEADER_ID" >&2
+  echo "FAIL: kube-apiserver could not write after killing kvox leader node $LEADER_ID" >&2
   exit 1
 fi
-kctl -n retcd-k8s-e2e get configmap after-leader-kill -o jsonpath='{.data.survived}' | grep -q "^true$"
+kctl -n kvox-k8s-e2e get configmap after-leader-kill -o jsonpath='{.data.survived}' | grep -q "^true$"
 # Restart the killed node and verify cluster rejoins cleanly!
-start_retcd_node "$LEADER_ID" "e2e"
+start_kvox_node "$LEADER_ID" "e2e"
 sleep 1.2
-"$ETCDCTL" --endpoints="$RETCD_CTL_EPS" endpoint health >/dev/null
+"$ETCDCTL" --endpoints="$KVOX_CTL_EPS" endpoint health >/dev/null
 echo "  [OK] Killed leader node ${LEADER_ID}, kube-apiserver seamlessly survived failover, restarted node rejoined!"
 
 stop_all
 
 echo ""
 echo "======================================================================"
-echo " [PART 2] Real kube-apiserver Benchmark: 3-Node etcd v3.7.4 vs 3-Node retcd"
+echo " [PART 2] Real kube-apiserver Benchmark: 3-Node etcd v3.7.4 vs 3-Node kvox"
 echo "======================================================================"
 
 echo ">>> [A] kube-apiserver + 3-Node Stock Go etcd v3.7.4 (F_FULLFSYNC)..."
@@ -761,19 +761,19 @@ echo "    [etcd] 3-node RSS after K8s load:  $(sum_store_rss_mb) MB"
 stop_all
 
 echo ""
-echo ">>> [B] kube-apiserver + 3-Node retcd (--wal-sync-mode=full, F_FULLFSYNC)..."
-start_retcd_cluster "bench"
-start_kube_apiserver "http://127.0.0.1:27201,http://127.0.0.1:27202,http://127.0.0.1:27203" "retcd-bench"
-echo "    [retcd] 3-node RSS before K8s load: $(sum_store_rss_mb) MB"
+echo ">>> [B] kube-apiserver + 3-Node kvox (--wal-sync-mode=full, F_FULLFSYNC)..."
+start_kvox_cluster "bench"
+start_kube_apiserver "http://127.0.0.1:27201,http://127.0.0.1:27202,http://127.0.0.1:27203" "kvox-bench"
+echo "    [kvox] 3-node RSS before K8s load: $(sum_store_rss_mb) MB"
 "$TMPDIR/k8s_harness" \
   --mode=bench \
-  --label="retcd" \
+  --label="kvox" \
   --clients=32 \
   --dur=5 \
   --server="https://127.0.0.1:${KUBE_PORT}" \
   --cert="$TMPDIR/certs/admin.crt" \
   --key="$TMPDIR/certs/admin.key"
-echo "    [retcd] 3-node RSS after K8s load:  $(sum_store_rss_mb) MB"
+echo "    [kvox] 3-node RSS after K8s load:  $(sum_store_rss_mb) MB"
 stop_all
 
 echo ""

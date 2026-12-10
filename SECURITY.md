@@ -9,7 +9,7 @@
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in `retcd`, **please do not open a public GitHub issue**.
+If you discover a security vulnerability in `kvox`, **please do not open a public GitHub issue**.
 
 Instead, please report it privately via GitHub Security Advisories (**Security → Advisories → Report a vulnerability**) or email the maintainers with:
 
@@ -21,13 +21,13 @@ We aim to acknowledge reports within **48 hours** and provide an initial assessm
 
 ## Security Architecture Overview
 
-`retcd` implements defense-in-depth tailored for production distributed key-value deployments:
+`kvox` implements defense-in-depth tailored for production distributed key-value deployments:
 
 - **Memory Safety**: Workspace-wide `#![deny(unsafe_code)]`; zero OpenSSL or C TLS bindings.
 - **Pure-Rust TLS / mTLS**: Client gRPC (`h2` + `http/1.1` ALPN), internal Raft peer transport, and follower-to-leader forwarding use `rustls` + `ring` with strict WebPKI CA verification (`--client-cert-auth`, `--peer-client-cert-auth`).
 - **Zero-Downtime Certificate & CA Hot Reload**: Periodic mtime/SHA-256 verification and `SIGHUP` support atomic rotation of server certificates, private keys, and trusted CA bundles without restarting nodes; partial or mismatched rotation files are atomically rejected while preserving active credentials.
 - **Auth & RBAC**: Optional Raft-replicated user/role RBAC (`AuthEnable`, prefix/range `READ`/`WRITE`/`READWRITE`) with standard `PBKDF2-HMAC-SHA256` password hashing (100,000 iterations via `ring`; plaintext passwords never enter WAL or snapshots) and cluster-wide `ring::hmac` HMAC-SHA256 signed Bearer tokens with hardware-backed constant-time verification (`ring::pbkdf2::verify` / `ring::hmac::verify`).
-- **Storage Integrity**: Hardware CRC32C checksums on WAL records, ColdLog frames, and snapshots, plus SHA-256 digests on offline `RSDB` snapshots, with strict startup refusal upon silent disk bit-rot.
+- **Storage Integrity**: Hardware CRC32C checksums on WAL records, ColdLog frames, and snapshots, plus SHA-256 digests on offline `KSDB` snapshots, with strict startup refusal upon silent disk bit-rot.
 
 ## Production Hardening Recommendations
 

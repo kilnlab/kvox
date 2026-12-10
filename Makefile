@@ -18,7 +18,7 @@ build-release:
 	cargo build --release --workspace
 
 sim:
-	cargo test --release -p retcd-sim -- --nocapture
+	cargo test --release -p kvox-sim -- --nocapture
 
 compat: build-release
 	bash scripts/test-etcdctl-compat.sh

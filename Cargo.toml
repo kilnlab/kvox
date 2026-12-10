@@ -1,14 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/retcd-proto",
-    "crates/retcd-storage",
-    "crates/retcd-mvcc",
-    "crates/retcd-consensus",
-    "crates/retcd-server",
-    "crates/retcd-client",
-    "crates/retcd-sim",
-    "crates/retcd-bench",
+    "crates/kvox-proto",
+    "crates/kvox-storage",
+    "crates/kvox-mvcc",
+    "crates/kvox-consensus",
+    "crates/kvox-server",
+    "crates/kvox-client",
+    "crates/kvox-sim",
+    "crates/kvox-bench",
 ]
 
 [workspace.package]
@@ -17,8 +17,8 @@ edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
 description = "High-performance etcd v3 wire-compatible distributed MVCC key-value store engineered in Rust"
-repository = "https://github.com/retcd/retcd"
-homepage = "https://github.com/retcd/retcd"
+repository = "https://github.com/kvox/kvox"
+homepage = "https://github.com/kvox/kvox"
 readme = "README.md"
 keywords = ["etcd", "raft", "distributed", "mvcc", "kv-store"]
 categories = ["database-implementations", "network-programming"]

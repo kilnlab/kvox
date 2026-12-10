@@ -2,17 +2,17 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RETCD="$ROOT/target/release/retcd"
-RETCDUTL="$ROOT/target/release/retcdutl"
-RETCD_BENCH="$ROOT/target/release/retcd-bench"
+KVOX="$ROOT/target/release/kvox"
+KVOXUTL="$ROOT/target/release/kvoxutl"
+KVOX_BENCH="$ROOT/target/release/kvox-bench"
 ETCDCTL="$ROOT/.tools/etcd/etcdctl"
 
-if [[ ! -x "$RETCD" || ! -x "$RETCDUTL" || ! -x "$RETCD_BENCH" ]]; then
+if [[ ! -x "$KVOX" || ! -x "$KVOXUTL" || ! -x "$KVOX_BENCH" ]]; then
   echo "ERROR: release binaries missing; run 'make build-release' first" >&2
   exit 1
 fi
 
-TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/retcd-chaos.XXXXXX")"
+TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/kvox-chaos.XXXXXX")"
 declare -a NODE_PIDS=()
 
 cleanup() {
@@ -47,7 +47,7 @@ start_node() {
   ddir="$TMPDIR/node${id}"
   logf="$TMPDIR/node${id}.log"
 
-  "$RETCD" \
+  "$KVOX" \
     --id "$id" \
     --name "$name" \
     --listen-peer-addr "$paddr" \
@@ -171,7 +171,7 @@ wait_and_promote_learner() {
 }
 
 echo "======================================================================"
-echo " retcd v0.4.0 Multi-Process Chaos & Production Lifecycle Verification"
+echo " kvox v0.4.0 Multi-Process Chaos & Production Lifecycle Verification"
 echo "======================================================================"
 
 INIT_PEERS="1=$(peer_addr 1)|$(client_addr 1),2=$(peer_addr 2)|$(client_addr 2),3=$(peer_addr 3)|$(client_addr 3)"
@@ -209,7 +209,7 @@ echo ">>> [Phase A] ZERO-ERROR Online Fault Replacement Under Concurrent Read/Wr
 echo "    leader=node${LEADER_ID}, destroying follower=node${FOLLOWER_VICTIM}, surviving=[${SURVIVING_IDS[*]}]"
 
 STOP_A="$TMPDIR/stopA"
-"$RETCD_BENCH" \
+"$KVOX_BENCH" \
   --endpoints="$SURVIVING_EPS" \
   chaos-verify \
   --workers 8 \
@@ -274,7 +274,7 @@ echo ""
 echo ">>> [Phase B] Full Multi-Process Chaos Lifecycle (MoveLeader x3, Kill Leader, Replace Node, Compact, Snapshot)"
 
 STOP_B="$TMPDIR/stopB"
-"$RETCD_BENCH" \
+"$KVOX_BENCH" \
   --endpoints="$ACTIVE_EPS_A" \
   chaos-verify \
   --workers 8 \
@@ -369,7 +369,7 @@ echo "    B4. Triggering Compact(rev=${COMPACT_TARGET}) & etcdctl snapshot save 
 "$ETCDCTL" --endpoints="$CUR_L_EP" compact --physical "$COMPACT_TARGET" >/dev/null
 SNAP_FILE="$TMPDIR/chaos-live.snap"
 "$ETCDCTL" --endpoints="$CUR_L_EP" snapshot save "$SNAP_FILE" >/dev/null
-"$RETCDUTL" snapshot status "$SNAP_FILE"
+"$KVOXUTL" snapshot status "$SNAP_FILE"
 
 sleep 1.0
 touch "$STOP_B"

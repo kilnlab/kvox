@@ -1,103 +1,103 @@
-x-retcd-build: &retcd-build
+x-kvox-build: &kvox-build
   build:
     context: ..
     dockerfile: Dockerfile
-  image: retcd:0.4.0
+  image: kvox:0.4.0
 
 services:
-  retcd1:
-    <<: *retcd-build
-    container_name: retcd1
+  kvox1:
+    <<: *kvox-build
+    container_name: kvox1
     command:
       - --id=1
-      - --name=retcd1
+      - --name=kvox1
       - --listen-peer-addr=0.0.0.0:2380
       - --listen-client-addr=0.0.0.0:2379
       - --metrics-addr=0.0.0.0:9091
-      - --data-dir=/var/lib/retcd
+      - --data-dir=/var/lib/kvox
       - --wal-sync-mode=full
       - --peers=1=172.28.0.11:2380|172.28.0.11:2379,2=172.28.0.12:2380|172.28.0.12:2379,3=172.28.0.13:2380|172.28.0.13:2379
     ports:
       - "2379:2379"
       - "9091:9091"
     volumes:
-      - retcd1-data:/var/lib/retcd
+      - kvox1-data:/var/lib/kvox
     networks:
-      retcd-net:
+      kvox-net:
         ipv4_address: 172.28.0.11
     restart: unless-stopped
 
-  retcd2:
-    <<: *retcd-build
-    container_name: retcd2
+  kvox2:
+    <<: *kvox-build
+    container_name: kvox2
     depends_on:
-      - retcd1
+      - kvox1
     command:
       - --id=2
-      - --name=retcd2
+      - --name=kvox2
       - --listen-peer-addr=0.0.0.0:2380
       - --listen-client-addr=0.0.0.0:2379
       - --metrics-addr=0.0.0.0:9091
-      - --data-dir=/var/lib/retcd
+      - --data-dir=/var/lib/kvox
       - --wal-sync-mode=full
       - --peers=1=172.28.0.11:2380|172.28.0.11:2379,2=172.28.0.12:2380|172.28.0.12:2379,3=172.28.0.13:2380|172.28.0.13:2379
     ports:
       - "22379:2379"
       - "9092:9091"
     volumes:
-      - retcd2-data:/var/lib/retcd
+      - kvox2-data:/var/lib/kvox
     networks:
-      retcd-net:
+      kvox-net:
         ipv4_address: 172.28.0.12
     restart: unless-stopped
 
-  retcd3:
-    <<: *retcd-build
-    container_name: retcd3
+  kvox3:
+    <<: *kvox-build
+    container_name: kvox3
     depends_on:
-      - retcd1
+      - kvox1
     command:
       - --id=3
-      - --name=retcd3
+      - --name=kvox3
       - --listen-peer-addr=0.0.0.0:2380
       - --listen-client-addr=0.0.0.0:2379
       - --metrics-addr=0.0.0.0:9091
-      - --data-dir=/var/lib/retcd
+      - --data-dir=/var/lib/kvox
       - --wal-sync-mode=full
       - --peers=1=172.28.0.11:2380|172.28.0.11:2379,2=172.28.0.12:2380|172.28.0.12:2379,3=172.28.0.13:2380|172.28.0.13:2379
     ports:
       - "32379:2379"
       - "9093:9091"
     volumes:
-      - retcd3-data:/var/lib/retcd
+      - kvox3-data:/var/lib/kvox
     networks:
-      retcd-net:
+      kvox-net:
         ipv4_address: 172.28.0.13
     restart: unless-stopped
 
   prometheus:
     image: prom/prometheus:v2.55.1
-    container_name: retcd-prometheus
+    container_name: kvox-prometheus
     depends_on:
-      - retcd1
-      - retcd2
-      - retcd3
+      - kvox1
+      - kvox2
+      - kvox3
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
       - "9090:9090"
     networks:
-      retcd-net:
+      kvox-net:
         ipv4_address: 172.28.0.20
     restart: unless-stopped
 
 volumes:
-  retcd1-data:
-  retcd2-data:
-  retcd3-data:
+  kvox1-data:
+  kvox2-data:
+  kvox3-data:
 
 networks:
-  retcd-net:
+  kvox-net:
     driver: bridge
     ipam:
       config:

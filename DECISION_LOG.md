@@ -1,4 +1,4 @@
-# `retcd` Architecture & Engineering Decision Log
+# `kvox` Architecture & Engineering Decision Log
 
 > **Contract Lock-In (Phase 0 — Pre-Code Commitment)**  
 > This document locks in system goals, boundaries, algorithmic and storage trade-offs, hardware-grounded durability parity, and anti-cheating acceptance criteria prior to writing implementation code.
@@ -8,10 +8,10 @@
 ## 1. System Goals & Scope Boundaries
 
 ### Core Objective
-Design and build **`retcd`** from scratch in Rust: a production-grade, distributed, strongly consistent (linearizable) MVCC key-value store that is **wire-compatible with the etcd v3 gRPC core API subset** (`etcdserverpb` / `mvccpb`), engineered to dramatically outperform stock Go `etcd` (v3.7.4) on throughput, tail latency (p99/p999), WAN write latency, and memory efficiency under **strictly equivalent crash-recovery durability semantics**.
+Design and build **`kvox`** from scratch in Rust: a production-grade, distributed, strongly consistent (linearizable) MVCC key-value store that is **wire-compatible with the etcd v3 gRPC core API subset** (`etcdserverpb` / `mvccpb`), engineered to dramatically outperform stock Go `etcd` (v3.7.4) on throughput, tail latency (p99/p999), WAN write latency, and memory efficiency under **strictly equivalent crash-recovery durability semantics**.
 
 ### Quantitative Delusional Targets (3-Node Cluster, Same Apple M1 8C/16GB Host)
-Baseline control: Real stock Go **`etcd v3.7.4`** 3-node cluster, measured with official `etcd` `benchmark` binary and unified `retcd-bench` harness.
+Baseline control: Real stock Go **`etcd v3.7.4`** 3-node cluster, measured with official `etcd` `benchmark` binary and unified `kvox-bench` harness.
 - **Linearizable `Range` QPS**: **5x–10x+** vs stock 3-node `etcd`.
 - **High-concurrency `Put` QPS**: **3x–5x+** vs stock 3-node `etcd` under identical `F_FULLFSYNC` WAL durability.
 - **Tail Latency (`p99` / `p999`)**: **≤ 1/3–1/5** of stock `etcd` on both reads and writes (zero GC stop-the-world pauses).
@@ -24,7 +24,7 @@ Verified against real `etcdctl v3.7.4`, Go `clientv3`, and official `benchmark`:
 - **`etcdserverpb.Watch`**: bidirectional streaming `Watch` (create/cancel/progress request, single key & range/prefix, `start_revision` historical replay, `prev_kv`, `filters`, `progress_notify`, strict revision ordering).
 - **`etcdserverpb.Lease`**: `LeaseGrant`, `LeaseRevoke`, `LeaseKeepAlive` (bidi stream), `LeaseTimeToLive`, `LeaseLeases`, plus leader-driven deterministic lease expiry triggering atomic key deletion and Watch `DELETE` events.
 - **`etcdserverpb.Maintenance`** & **`etcdserverpb.Cluster`**: `Status` (`leader`, `raftTerm`, `raftIndex`, `raftAppliedIndex`, `dbSize`, `version`, `header.revision`), `HashKV`, `Cluster.MemberList`, and gRPC/HTTP health & Prometheus `/metrics`.
-- **Native CURP Extension (`retcd.curp.Curp`)**: 1-RTT speculative fast-path proposal + `WaitSynced` slow-path fallback, consumed by `retcd-client` for WAN benchmarks and DST verification.
+- **Native CURP Extension (`kvox.curp.Curp`)**: 1-RTT speculative fast-path proposal + `WaitSynced` slow-path fallback, consumed by `kvox-client` for WAN benchmarks and DST verification.
 
 ### Explicit Non-Goals (Architectural Purity)
 - etcd v2 HTTP/JSON API.
@@ -43,7 +43,7 @@ Before writing code, we audited stock **`etcd v3.7.4`** source (`server/storage/
 | `bbolt v1.5.0` Backend (`fdatasync`) | `os.File.Sync()` (`fsync`) batched every 100ms / 10k ops | **0.044 ms** (~22.5k/s) |
 
 ### Anti-Cheating Durability Rules
-1. **`retcd` default durability mode (`--wal-sync-mode=full`) MUST execute `fcntl(fd, F_FULLFSYNC)` on macOS** (and `fdatasync` on Linux) on every WAL commit batch before any entry is counted as persisted or acknowledged to a client — matching `etcd` WAL's exact physical non-volatile flush barrier.
+1. **`kvox` default durability mode (`--wal-sync-mode=full`) MUST execute `fcntl(fd, F_FULLFSYNC)` on macOS** (and `fdatasync` on Linux) on every WAL commit batch before any entry is counted as persisted or acknowledged to a client — matching `etcd` WAL's exact physical non-volatile flush barrier.
 2. Every WAL frame is protected by **hardware-accelerated CRC32C** (`crc32fast`, ARMv8 CRC instructions on M1); checksums are NEVER disabled in benchmarks.
 3. No pure-memory cheating: every committed write is persisted to physical disk on a majority quorum (≥ 2 of 3 nodes) before returning OK to the client; restarting crashed nodes replays Snapshot + WAL and recovers 100% of committed state.
 4. `--wal-sync-mode=fsync` (standard POSIX `fsync`) may be benchmarked only as a clearly labeled supplementary row, never substituted for the headline apples-to-apples comparison against stock `etcd`.
@@ -58,10 +58,10 @@ Before writing code, we audited stock **`etcd v3.7.4`** source (`server/storage/
 | Intra-DC Write Throughput | 1 batch per RTT+fsync (poor) | Moderate batching; Go GC + proto alloc + bbolt stall | **Adaptive Group Commit + Pipelined AppendEntries + Parallel Leader WAL & Replication + Zero-Proto Binary Peer Framing** |
 | Linearizable Read Latency | 1 Raft log append + fsync | 1 RTT ReadIndex + BoltDB read tx | **0-RTT LeaseRead (monotonic clock drift guard) + Batched ReadIndex fallback** |
 | WAN Non-Conflicting Write (30–50ms RTT) | 2 RTT | 2 RTT | **1 RTT via CURP Speculative Pool (durable witness WAL) + Async Raft `after_sync`** |
-| Determinism & Verification | Hard (coupled to Tokio/IO) | Hard | **Pure state machine + deterministic `Clock` / `Transport` / `Storage` traits -> `retcd-sim` DST** |
+| Determinism & Verification | Hard (coupled to Tokio/IO) | Hard | **Pure state machine + deterministic `Clock` / `Transport` / `Storage` traits -> `kvox-sim` DST** |
 
 ### Architectural Details & Safety Invariants
-1. **Pipelined Raft Engine (`retcd-consensus`)**:
+1. **Pipelined Raft Engine (`kvox-consensus`)**:
    - Pure sans-IO / trait-abstracted Raft state machine with **PreVote** (prevents partitioned nodes from bumping terms and disrupting stable leaders), **CheckQuorum** (leader steps down if it cannot hear from a majority within an election timeout), **Adaptive Group Commit**, and **Pipelined AppendEntries** (leader updates `next_index` optimistically upon dispatch and allows multiple in-flight batches per follower while tracking `match_index` strictly).
    - **Parallel Disk + Network**: On a proposal batch, the leader appends to in-memory log, immediately dispatches binary-framed `AppendEntries` to followers over persistent multiplexed TCP streams, AND concurrently submits the batch to a dedicated WAL I/O writer thread for `pwrite` + `F_FULLFSYNC`. While `F_FULLFSYNC` #N (~3.8ms) runs, incoming client proposals continuously accumulate into batch #N+1 so batch size scales linearly with concurrency $C$.
    - **Asynchronous Apply Pipeline**: Committed Raft entries are handed off in strict index order to the MVCC state machine applier without stalling the next Raft replication batch.
@@ -87,14 +87,14 @@ Before writing code, we audited stock **`etcd v3.7.4`** source (`server/storage/
 1. **Double-write + periodic `F_FULLFSYNC`/B+tree stall**: `etcd` writes every mutation to WAL (`F_FULLFSYNC`), then buffers into `bbolt` (copy-on-write B+tree) which periodically freezes writers to flush dirty pages and sync every 100ms, causing severe tail latency spikes and competing with WAL on the SSD.
 2. **Per-read deserialization & Go GC pressure**: Every `Range` acquires a `bbolt` read tx + `treeIndex` lock, copies bytes out of mmap pages, unmarshals protobuf `mvccpb.KeyValue` into newly allocated Go structs, and feeds the garbage collector.
 
-### `retcd` Storage Architecture (`retcd-storage` + `retcd-mvcc`)
-1. **Segmented Preallocated Append-Only WAL (`retcd-storage`)**:
+### `kvox` Storage Architecture (`kvox-storage` + `kvox-mvcc`)
+1. **Segmented Preallocated Append-Only WAL (`kvox-storage`)**:
    - Fixed-size preallocated segments (default 64 MiB via `F_PREALLOCATE` on macOS / `fallocate` on Linux) to avoid APFS extent metadata updates on every write.
    - Zero-copy compact binary frame format: `[magic: 2B][kind: 1B][flags: 1B][len: 4B][crc32c: 4B][payload: len B]`, supporting Raft entries, HardState updates, and CURP witness records.
    - **Adaptive Group Commit**: A dedicated writer thread drains all queued WAL write batches into a single reusable aligned write buffer (`Vec<u8>`), issues one contiguous `write_all` + one `F_FULLFSYNC` (or `fsync` in `fsync` mode), and notifies all waiters in the batch simultaneously.
    - **Crash Recovery & Truncation**: On startup, scans segments in order, validates every CRC32C frame, cleanly stops at any torn tail frame (crash mid-write), replays into Raft log + MVCC, and supports atomic Raft log truncation (on conflict) and prefix compaction after Snapshot.
    - **Snapshots**: Periodic background point-in-time MVCC snapshot written to a temporary file with CRC32C footer, `F_FULLFSYNC`'d, and atomically `rename()`d + directory `fsync`'d, allowing safe WAL segment reclamation without 100ms BoltDB micro-stalls.
-2. **Lock-Free / Sharded Zero-Copy MVCC Engine (`retcd-mvcc`)**:
+2. **Lock-Free / Sharded Zero-Copy MVCC Engine (`kvox-mvcc`)**:
    - **Zero-Copy `bytes::Bytes` end-to-end**: `prost-build` configured with `.bytes(["."])` so gRPC requests, WAL entries, MVCC stored keys/values, Watch events, and gRPC responses share ref-counted `Bytes` with zero payload `memcpy`.
    - **Dual-Index Fast Read Path**:
      - **64-Shard Concurrent Point-Lookup Map** (`[parking_lot::RwLock<FxHashMap<Bytes, CurrentEntry>>; 64]`): Single-key latest-revision `Range` (the #1 hot path) hashes the key, grabs one of 64 uncontended shard read locks, and bumps `Bytes` refcount — **O(1), zero allocation, near-linear scaling across all 8 Apple M1 cores!**
@@ -120,18 +120,18 @@ Before writing code, we audited stock **`etcd v3.7.4`** source (`server/storage/
    - MVCC `revision` strict monotonicity; `create_revision`/`mod_revision`/`version` exact etcd v3 semantics.
    - Watch event strict revision monotonicity with zero missed or duplicate events across replay + live handoff.
    - Lease expiration atomicity (all attached keys deleted in one revision with Watch `DELETE` events).
-2. **Deterministic Simulation Testing (`retcd-sim`)**:
+2. **Deterministic Simulation Testing (`kvox-sim`)**:
    - Pure deterministic discrete-event simulator injecting asymmetric network partitions, packet drop/reorder/jitter, leader kills, node crash+restart with WAL replay (including torn tail frames), slow disk writes, and clock drift across **≥ 100 random seeds**.
 3. **Linearizability Checker**:
    - Wing & Gong / Porcupine-style concurrent history linearizability checker verifying 0 violations across concurrent `Put`/`Range`/`Delete`/`Txn` under active fault injection and failover.
 4. **Real Client Compatibility**:
-   - Automated E2E test suite running real `.tools/etcd/etcdctl` against a live 3-node `retcd` cluster covering KV, Txn, Compact, Watch (live + replay + cancel), Lease (grant/attach/keepalive/ttl/revoke/expire), and Maintenance Status.
+   - Automated E2E test suite running real `.tools/etcd/etcdctl` against a live 3-node `kvox` cluster covering KV, Txn, Compact, Watch (live + replay + cancel), Lease (grant/attach/keepalive/ttl/revoke/expire), and Maintenance Status.
 5. **Iterative Profiling & Optimization Loop (≥ 3 Rounds)**:
-   - One-command reproducible `scripts/bench-vs-etcd.sh` testing 3-node `etcd v3.7.4` vs 3-node `retcd` (warm-up + steady-state, QPS, avg/p50/p95/p99/p999, RSS, CPU, fsync count) across all required workloads, with each optimization round measured and logged honestly in `BENCHMARK_REPORT.md`.
+   - One-command reproducible `scripts/bench-vs-etcd.sh` testing 3-node `etcd v3.7.4` vs 3-node `kvox` (warm-up + steady-state, QPS, avg/p50/p95/p99/p999, RSS, CPU, fsync count) across all required workloads, with each optimization round measured and logged honestly in `BENCHMARK_REPORT.md`.
 6. **Hard Engineering Gates**:
    - `cargo fmt --all -- --check` == 0 diff
    - `cargo clippy --workspace --all-targets -- -D warnings` == 0 warnings
-   - `#![deny(unsafe_code)]` workspace-wide (only one tiny isolated `retcd-storage/src/fsync.rs` module allowed `unsafe` for `libc::fcntl(F_FULLFSYNC)` / `F_PREALLOCATE` / `F_NOCACHE` with explicit safety invariants and unit tests)
+   - `#![deny(unsafe_code)]` workspace-wide (only one tiny isolated `kvox-storage/src/fsync.rs` module allowed `unsafe` for `libc::fcntl(F_FULLFSYNC)` / `F_PREALLOCATE` / `F_NOCACHE` with explicit safety invariants and unit tests)
    - Zero `unwrap()`/`expect()` on request hot paths; `thiserror` typed error hierarchy; `tracing` logs; Prometheus `/metrics`; graceful shutdown.
 
 ---
@@ -141,17 +141,17 @@ Before writing code, we audited stock **`etcd v3.7.4`** source (`server/storage/
 After v0.1 proved ~1M QPS linearizable reads and 3x+ write throughput under strict `F_FULLFSYNC`, empirical profiling exposed three production-readiness gaps: (1) ~822 MB–1.1 GB 3-node RSS after ~650k uncompacted writes, (2) 84–196 ms `p999` write latency spikes during simultaneous snapshots and WAL rotations, and (3) untested compatibility with a real Kubernetes `kube-apiserver`. v0.2 resolves all three without relaxing `F_FULLFSYNC` durability or regressing hot-path throughput.
 
 ### 7.1 Cold/Hot Hybrid MVCC Engine & Memory Ceiling Control
-1. **Segmented CRC32C Cold Value & History Log (`retcd-storage/src/cold_log.rs`)**:
-   - Abstracts cold storage behind `ColdBackend` (`DiskColdLog` in production, `MemColdLog` with unsynced crash-loss simulation in `retcd-sim`).
-   - **Zero-syscall foreground `append()`**: Appends purely into a 256 KiB userspace buffer; a dedicated `retcd-cold-flush` thread asynchronously writes rotated buffers to 16 MiB `.vlog` files with `F_NOCACHE` + `IoPacer` WAL-gap pacing. Reads check LRU cache -> active buffer -> in-flight queue -> lock-free positional `pread` + hardware CRC32C in strict causal order.
+1. **Segmented CRC32C Cold Value & History Log (`kvox-storage/src/cold_log.rs`)**:
+   - Abstracts cold storage behind `ColdBackend` (`DiskColdLog` in production, `MemColdLog` with unsynced crash-loss simulation in `kvox-sim`).
+   - **Zero-syscall foreground `append()`**: Appends purely into a 256 KiB userspace buffer; a dedicated `kvox-cold-flush` thread asynchronously writes rotated buffers to 16 MiB `.vlog` files with `F_NOCACHE` + `IoPacer` WAL-gap pacing. Reads check LRU cache -> active buffer -> in-flight queue -> lock-free positional `pread` + hardware CRC32C in strict causal order.
    - **Lock-free `sync()`**: Hands off the active tail in <5 µs, drains the flusher, and on macOS APFS uses POSIX `fsync` on prefix dirty segments followed by a single final `F_FULLFSYNC` barrier so every dirty cold segment is persisted to NAND before any snapshot references it without stalling foreground `apply_batch()`.
-2. **Tiered `MvccStore` (`retcd-mvcc/src/store.rs`)**:
+2. **Tiered `MvccStore` (`kvox-mvcc/src/store.rs`)**:
    - Retains the 64-shard Seqlock point-lookup map (`HotPointEntry::{Inline, Cold}`) so small latest-revision `Range` reads stay ~970k QPS while large values (> 4 KiB) spill directly to `ColdBackend` without bloating RAM.
    - Detaches small values from parent network buffers and reuses canonical key `Bytes` on overwrite, preventing follower `AppendEntries` frames from pinning multi-kilobyte slabs.
    - Spills per-key historical versions beyond `hot_history_spill_len = 12` into compact `ColdChunkMeta` records and spills `rev_events` in blocks of 256 revisions into `RevBlockMeta` records (`hot_ram_bytes` drops to ~220 KiB after `Compact`).
    - `Compact` reads boundary chunks via `read_uncached()` and evicts the cold LRU cache (`clear_cache()`), preventing compaction from populating 3 × cache budget with dead historical data.
 3. **Allocator & Quota Enforcement (`mimalloc`, `--quota-backend-bytes`, `NOSPACE`)**:
-   - Integrated `mimalloc` as `#[global_allocator]` in `retcd-server` (preserving workspace-wide `#![deny(unsafe_code)]`) for aggressive OS page purging.
+   - Integrated `mimalloc` as `#[global_allocator]` in `kvox-server` (preserving workspace-wide `#![deny(unsafe_code)]`) for aggressive OS page purging.
    - Implemented `--quota-backend-bytes` (default 2 GiB) aligned with etcd `Alarm` RPCs (`AlarmType::NoSpace`), write rejection (`ResourceExhausted: etcdserver: mvcc: database space exceeded`) on `Put`/`Txn`/`LeaseGrant`, and automatic `NOSPACE` disarming once `Compact` + crash-atomic two-phase `Defragment` (`defragment_rewrite` -> full local snapshot -> `set_pinned_snapshot_segs` GC) brings storage below quota.
 
 ### 7.2 Non-Blocking Incremental Snapshots & `p999` Spike Elimination
@@ -164,7 +164,7 @@ After v0.1 proved ~1M QPS linearizable reads and 3x+ write throughput under stri
 
 ### 7.3 Kubernetes `kube-apiserver` v1.37 Compatibility & Verification
 - Audited `.tools/etcd-src` (`v3.7.4`) and aligned all `kube-apiserver` dependencies: exact `rpctypes` gRPC status codes and error messages, HTTP/1.1 `/health`/`/livez`/`/readyz`/`/version`/`/metrics` demuxing on the client port, full RFC 7540 outbound/inbound HTTP/2 flow control (`H2FlowState` with continuous drain loop and per-stream `WINDOW_UPDATE` supporting >4 MiB objects), `Watch` (`ProgressNotify`, `Compacted` with unique `watch_id`, `PrevKV`, `Filters`, `Fragment`), `Range` pagination (`limit`+`more`+`count`), `Txn` (`Compare_VALUE` on missing key = `false`, nested pre-txn compare evaluation, 0-RTT read-only `Txn` fast path), `Maintenance.Defragment`, and `Alarm`.
-- Expanded `retcd-sim` DST to **340 random seeds** (320 fault-injection cold-tier + snapshot-chain + historical-MVCC-read seeds + 20 `NOSPACE` quota/compact/defrag recovery seeds, plus permanent regression tests for Seed 16 cold-chunk compact boundary ordering and Seed 1009 crash-atomic defrag snapshot pinning) — 0 violations.
+- Expanded `kvox-sim` DST to **340 random seeds** (320 fault-injection cold-tier + snapshot-chain + historical-MVCC-read seeds + 20 `NOSPACE` quota/compact/defrag recovery seeds, plus permanent regression tests for Seed 16 cold-chunk compact boundary ordering and Seed 1009 crash-atomic defrag snapshot pinning) — 0 violations.
 - Added `scripts/test-k8s-apiserver.sh` (`make k8s`) verifying real `kube-apiserver v1.37.0` E2E functionality and head-to-head K8s API performance against 3-node stock `etcd v3.7.4`.
 
 ---
@@ -174,7 +174,7 @@ After v0.1 proved ~1M QPS linearizable reads and 3x+ write throughput under stri
 v0.3 closes the remaining production-deployment blockers for edge, multi-region, and test/staging Kubernetes control planes: dynamic online Raft membership & fault replacement, zero-OpenSSL full-link TLS/mTLS, offline disaster-recovery snapshots, silent bit-rot startup refusal, and 1,070-seed chaos DST + live multi-process chaos linearizability verification.
 
 ### 8.1 Safe Single-Step Raft Membership & Smooth Leadership Transfer (`MoveLeader`)
-1. **Raft §4.1 Single-Step Membership (`retcd-consensus/src/raft.rs`, `types.rs`, `wire.rs`)**:
+1. **Raft §4.1 Single-Step Membership (`kvox-consensus/src/raft.rs`, `types.rs`, `wire.rs`)**:
    - Added `EntryType::ConfChange`, `ClusterConfig`, `MemberInfo`, and `ConfChange::{AddNode, RemoveNode, PromoteLearner, UpdatePeer, UpdateMemberAttrs}`.
    - Enforces the strict single-step safety barrier (`pending_conf_index <= commit_index`) and Raft §8 leader-term barrier (`commit_index >= term_start_index`) before accepting any new membership mutation, preventing overlapping quorum changes.
    - Non-voting `Learner` nodes receive log replication and `InstallSnapshotReq` without counting toward election or commit quorums, and `MemberPromote` enforces etcd's catch-up readiness threshold (`check_learner_ready`) before promoting to a voting member.
@@ -184,19 +184,19 @@ v0.3 closes the remaining production-deployment blockers for edge, multi-region,
    - Added `RaftMessage::TimeoutNow` and `RequestVoteReq.is_leader_transfer` (allowing an explicit transferee to bypass follower `within_leader_lease`).
    - **Three-Layer `LeaseRead` Safety Barrier**:
      1. `RaftCore::transfer_leadership` immediately sets `lease_valid_until_ms = 0` AND `term_lease_disabled = true` for the remainder of `current_term` so even an arbitrarily delayed `TimeoutNow` can never overlap a renewed leader lease.
-     2. `RetcdNode` clears `shared.lease_valid_until_ms = 0` (`Release`) **before** `TimeoutNow` hits the peer socket.
+     2. `KvoxNode` clears `shared.lease_valid_until_ms = 0` (`Release`) **before** `TimeoutNow` hits the peer socket.
      3. Both `try_inline_fast_get` and `range()` execute a post-read atomic Seqlock barrier (`fence(Acquire)` + re-verify `is_leader && term == term_before && now_ms < lease_valid_until_ms`) after reading `MvccStore`, closing OS thread-preemption windows during `MoveLeader` with ~1 ns overhead.
 
 ### 8.2 Full-Link Pure-`rustls` TLS / mTLS (Zero OpenSSL)
-- Built `retcd-server/src/tls.rs` strictly on `rustls 0.23` + `tokio-rustls 0.26` + `ring` (zero OpenSSL / C-library runtime dependency), supporting standard etcd flags (`--cert-file`, `--key-file`, `--trusted-ca-file`, `--client-cert-auth`, and `--peer-*` equivalents).
+- Built `kvox-server/src/tls.rs` strictly on `rustls 0.23` + `tokio-rustls 0.26` + `ring` (zero OpenSSL / C-library runtime dependency), supporting standard etcd flags (`--cert-file`, `--key-file`, `--trusted-ca-file`, `--client-cert-auth`, and `--peer-*` equivalents).
 - Monomorphized `h2grpc.rs` (`handle_connection<S: AsyncRead + AsyncWrite + Unpin>`) over `TcpStream` (plaintext) and `TlsStream<TcpStream>` (TLS/mTLS with ALPN `["h2", "http/1.1"]`, supporting both HTTP/1.1 and HTTP/2 `/health`, `/livez`, `/readyz`, `/version`, `/metrics` probes).
-- Upgraded binary `PeerTransport` (`peer.rs`) for inbound `TlsAcceptor` + outbound `TlsConnector` (ALPN `retcd-peer/1`, `ServerName::IpAddress` SAN verification) and follower-to-leader `tonic` forwarding over `https://` + `ClientTlsConfig`.
+- Upgraded binary `PeerTransport` (`peer.rs`) for inbound `TlsAcceptor` + outbound `TlsConnector` (ALPN `kvox-peer/1`, `ServerName::IpAddress` SAN verification) and follower-to-leader `tonic` forwarding over `https://` + `ClientTlsConfig`.
 - Empirically measured **-13.1% overhead at 816k QPS** linearizable `Range` (**29.1× faster than mTLS `etcd`**) and **-6.0% overhead on `Put c=256`** (**3.16× faster than mTLS `etcd`**) under identical ECDSA P-256 full-link Client+Peer mTLS + `F_FULLFSYNC`.
 
-### 8.3 Offline Disaster Recovery (`Maintenance.Snapshot` & `retcdutl`)
-- Implemented `RSDB` v1 offline snapshot container (`retcd-server/src/snapshot_io.rs`): 64-byte metadata header + portable `MVCP` state + zero padding to a 512-byte boundary + trailing 32-byte SHA-256 digest (`total_size % 512 == 32`).
+### 8.3 Offline Disaster Recovery (`Maintenance.Snapshot` & `kvoxutl`)
+- Implemented `KSDB` v1 offline snapshot container (`kvox-server/src/snapshot_io.rs`): 64-byte metadata header + portable `MVCP` state + zero padding to a 512-byte boundary + trailing 32-byte SHA-256 digest (`total_size % 512 == 32`).
 - `Maintenance.Snapshot` (both `h2grpc.rs` and `grpc.rs`) streams 32 KiB chunks with exact `remaining_bytes` followed by the trailing SHA-256 chunk — 100% wire-compatible with unmodified `etcdctl snapshot save`.
-- Added `retcdutl` binary (`snapshot status` and `snapshot restore`) which validates SHA-256 integrity, refuses to overwrite non-empty data directories, restores full KV + uncompacted history + leases + exact `revision`/`compact_revision` into fresh `DiskColdLog` + `SnapshotStore` (`RCS2` at index 1, term 1) + `Wal` (`HardState` + new `ClusterConfig`).
+- Added `kvoxutl` binary (`snapshot status` and `snapshot restore`) which validates SHA-256 integrity, refuses to overwrite non-empty data directories, restores full KV + uncompacted history + leases + exact `revision`/`compact_revision` into fresh `DiskColdLog` + `SnapshotStore` (`RCS2` at index 1, term 1) + `Wal` (`HardState` + new `ClusterConfig`).
 
 ### 8.4 Silent Bit-Rot Refusal, Clock-Jump Hardening & 1,070-Seed Chaos DST
 - **Storage Bit-Rot Refusal**:
@@ -205,9 +205,9 @@ v0.3 closes the remaining production-deployment blockers for edge, multi-region,
   - `DiskColdLog::open`: validates all closed `.vlog` segments on startup (`validate_closed_segment`) and refuses mid-segment bit-rot.
 - **Clock Jump Hardening**: `RaftCore::tick` detects both abnormal forward pauses (`> 3 × heartbeat_interval_ms`) and backward clock jumps (`now_ms < last_tick_ms`), immediately revoking leader leases (`lease_valid_until_ms = 0`) and re-anchoring election/heartbeat timers to prevent deadlocks.
 - **1,070-Seed Chaos DST & Multi-Process Chaos Script**:
-  - Expanded `retcd-sim` to **1,070 randomized seeds** (500 general fault+cold-tier+CURP + 250 dynamic membership/MoveLeader/mid-ConfChange crash + 150 `ENOSPC`/quota + 120 leader clock-jump & extreme `0.5x..2.0x` drift + 50 real-disk bit-rot checksum refusal) + 5 permanent regression tests — 0 violations, 0 deadlocks, 0 split-brain.
+  - Expanded `kvox-sim` to **1,070 randomized seeds** (500 general fault+cold-tier+CURP + 250 dynamic membership/MoveLeader/mid-ConfChange crash + 150 `ENOSPC`/quota + 120 leader clock-jump & extreme `0.5x..2.0x` drift + 50 real-disk bit-rot checksum refusal) + 5 permanent regression tests — 0 violations, 0 deadlocks, 0 split-brain.
   - Enhanced `linearizability.rs` with mathematically exact Indeterminate Overwrite Pruning (forbidding redundant `Indeterminate Put/Delete` chains without losing completeness, while retaining `Indeterminate -> Indeterminate CAS` chains) and target-state prioritization, collapsing failover-burst verification from >500k states to ~40ms.
-  - Added `retcd-bench chaos-verify` and `scripts/test-chaos-lifecycle.sh` (`make chaos`) proving both zero-error/zero-violation online node replacement and full multi-process chaos linearizability.
+  - Added `kvox-bench chaos-verify` and `scripts/test-chaos-lifecycle.sh` (`make chaos`) proving both zero-error/zero-violation online node replacement and full multi-process chaos linearizability.
 
 ---
 
@@ -215,7 +215,7 @@ v0.3 closes the remaining production-deployment blockers for edge, multi-region,
 
 v0.4.0 addresses every Linux production storage primitive, operational certificate-lifecycle gap, Go `etcd` migration path, optional Auth/RBAC requirement, and open-source reproducibility artifact identified in the v0.3 audit — while empirically preserving zero hot-path performance regression.
 
-### 9.1 Linux Native Storage Primitives (`retcd-storage/src/fsync.rs`)
+### 9.1 Linux Native Storage Primitives (`kvox-storage/src/fsync.rs`)
 - Under `#[cfg(target_os = "linux")]`, `preallocate(file, size)` now invokes `libc::fallocate(fd, 0, 0, len)` (with `EINTR` retry and safe degradation to `libc::posix_fallocate` → `file.set_len` only on unsupported-filesystem errors `EOPNOTSUPP`/`ENOSYS`/`EINVAL`, never masking real `ENOSPC`/`EIO`/`EFBIG`). This reserves real contiguous zero-filled extents on ext4/XFS/btrfs so subsequent WAL `fdatasync(2)` calls skip inode-size and extent-allocation metadata commits.
 - Replaced the no-op Linux `set_nocache` implementation with `libc::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)` (and `POSIX_FADV_NORMAL` when disabled), and added post-sync eviction calls in `SnapshotStore::save_paced`, `DiskColdLog::sync`, and WAL background segment preallocation so clean background I/O pages are evicted immediately from the Linux page cache.
 - Verified clean compilation of the Linux `#[cfg(target_os = "linux")]` branch alongside macOS Darwin under workspace-wide `#![deny(unsafe_code)]`.
@@ -223,18 +223,18 @@ v0.4.0 addresses every Linux production storage primitive, operational certifica
 ### 9.2 Zero-Downtime TLS / mTLS Certificate & CA Bundle Hot Reload (`tls.rs`, `h2grpc.rs`, `peer.rs`, `node.rs`)
 - Introduced `ReloadableTlsAcceptor` and `ReloadableTlsConnector` wrapping `RwLock<TlsAcceptor>` / `RwLock<TlsConnector>` alongside `(mtime, len, sha256)` file fingerprints.
 - Chose whole-config atomic `TlsAcceptor` swap on TCP `accept()` over `rustls::server::ResolvesServerCert` alone so **server cert, private key, AND mTLS `WebPkiClientVerifier` CA bundle** all hot-reload atomically together, with ~10ns accept-time cost and zero per-RPC overhead on established connections.
-- Background watcher (`spawn_tls_hot_reloader`) triggers on both periodic checks (`--tls-reload-interval-secs`, default 2s) and Unix `SIGHUP`, atomically preserving existing active credentials if a rotation is mid-flight (partial/mismatched files), evicting cached follower-to-leader `tonic` forwarding channels on client TLS reloads, and exporting `retcd_tls_reloads_total` on `/metrics`.
+- Background watcher (`spawn_tls_hot_reloader`) triggers on both periodic checks (`--tls-reload-interval-secs`, default 2s) and Unix `SIGHUP`, atomically preserving existing active credentials if a rotation is mid-flight (partial/mismatched files), evicting cached follower-to-leader `tonic` forwarding channels on client TLS reloads, and exporting `kvox_tls_reloads_total` on `/metrics`.
 - Verified via both unit tests and a live 3-node mTLS E2E test (`make compat` Section 14) confirming zero-restart cert + CA rotation while a pre-rotation Watch stream and concurrent read/write load continue unbroken.
 
-### 9.3 Consistent Live Migration from Go `etcd` (`retcdutl migrate`)
-- Added `MvccStore::build_portable_snapshot_from_kvs` and `retcd-server/src/migrate.rs` exposed as `retcdutl migrate --from-endpoints ... [--cacert/--cert/--key] [--user user:pass] [--out snapshot.rsdb] [--to-endpoints ...]`.
+### 9.3 Consistent Live Migration from Go `etcd` (`kvoxutl migrate`)
+- Added `MvccStore::build_portable_snapshot_from_kvs` and `kvox-server/src/migrate.rs` exposed as `kvoxutl migrate --from-endpoints ... [--cacert/--cert/--key] [--user user:pass] [--out snapshot.ksdb] [--to-endpoints ...]`.
 - Guarantees a consistent point-in-time export from a live Go `etcd` cluster by pinning `Maintenance.Status` revision, querying active leases, and running a paginated `KV.Range` cursor (`[0x00, +inf)`, `sort_order=ASCEND`, advancing `last_key || 0x00`) strictly at `revision = snap_rev`.
-- Writes an atomic SHA-256-protected `RSDB` v1 snapshot directly restorable by `retcdutl snapshot restore` into a 3-node `retcd` cluster (verified end-to-end against a real 3-node Go `etcd v3.7.4` cluster in `make compat` Section 15 with 100% key/value/count equality including >12 KiB cold blobs and leased keys).
+- Writes an atomic SHA-256-protected `KSDB` v1 snapshot directly restorable by `kvoxutl snapshot restore` into a 3-node `kvox` cluster (verified end-to-end against a real 3-node Go `etcd v3.7.4` cluster in `make compat` Section 15 with 100% key/value/count equality including >12 KiB cold blobs and leased keys).
 
 ### 9.4 Zero-Overhead Raft-Replicated Auth / RBAC Core Subset
-- Implemented `retcd-mvcc/src/auth.rs` + all 17 `etcdserverpb.Auth` RPCs in `grpc.rs` / `h2grpc.rs` / `hpack.rs`.
+- Implemented `kvox-mvcc/src/auth.rs` + all 17 `etcdserverpb.Auth` RPCs in `grpc.rs` / `h2grpc.rs` / `hpack.rs`.
 - **Zero-Regression Architecture**: `MvccStore::is_auth_enabled()` is a single `AtomicBool` checked once on `FRAME_HEADERS` HPACK decode, inline `Range` fast path, and direct `Put`/`Txn` submission. When Auth is disabled (default), zero token strings are allocated and linearizable `Range` hits **980,850 QPS** (plaintext) / **849,388 QPS** (mTLS).
 - When enabled, passwords are hashed via standard `PBKDF2-HMAC-SHA256` (100,000 iterations via `ring::pbkdf2`) before Raft proposal (never entering WAL/snapshots), `AuthState` (users, roles, permissions, `auth_revision`, and cluster-wide 32-byte `ring::hmac` HMAC-SHA256 `signing_key`) replicates deterministically through Raft and persists in backward-compatible trailing `AUTH` sections of `MVCP`/`MVC2`/`MVD2` snapshots. Bearer tokens work identically on leader and followers via both `token` (`etcdctl`) and `Authorization: Bearer` headers with constant-time verification (`ring::pbkdf2::verify` / `ring::hmac::verify`) and merged-interval prefix/range RBAC enforcement.
 
 ### 9.5 Open-Source Release Infrastructure
-- Aligned workspace & CLI versions (`retcd --version`, `retcdutl --version`) to `0.4.0`; added `LICENSE` (Apache-2.0), `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `scripts/bootstrap-tools.sh` (`make bootstrap`), multi-stage `Dockerfile` (`runtime` + `distroless`), `deploy/docker-compose.yml` + `deploy/prometheus.yml`, and Linux + macOS `.github/workflows/ci.yml`.
+- Aligned workspace & CLI versions (`kvox --version`, `kvoxutl --version`) to `0.4.0`; added `LICENSE` (Apache-2.0), `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `scripts/bootstrap-tools.sh` (`make bootstrap`), multi-stage `Dockerfile` (`runtime` + `distroless`), `deploy/docker-compose.yml` + `deploy/prometheus.yml`, and Linux + macOS `.github/workflows/ci.yml`.

@@ -2,12 +2,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RETCD="$ROOT/target/release/retcd"
-RETCDUTL="$ROOT/target/release/retcdutl"
-RETCD_BENCH="$ROOT/target/release/retcd-bench"
+KVOX="$ROOT/target/release/kvox"
+KVOXUTL="$ROOT/target/release/kvoxutl"
+KVOX_BENCH="$ROOT/target/release/kvox-bench"
 ETCD="$ROOT/.tools/etcd/etcd"
 ETCDCTL="$ROOT/.tools/etcd/etcdctl"
-TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/retcd-compat.XXXXXX")"
+TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/kvox-compat.XXXXXX")"
 PIDS=()
 
 cleanup() {
@@ -18,9 +18,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -x "$RETCD" || ! -x "$RETCDUTL" || ! -x "$RETCD_BENCH" ]]; then
-  echo "Building retcd, retcdutl, and retcd-bench release binaries..."
-  cargo build --release --bin retcd --bin retcdutl --bin retcd-bench
+if [[ ! -x "$KVOX" || ! -x "$KVOXUTL" || ! -x "$KVOX_BENCH" ]]; then
+  echo "Building kvox, kvoxutl, and kvox-bench release binaries..."
+  cargo build --release --bin kvox --bin kvoxutl --bin kvox-bench
 fi
 if [[ ! -x "$ETCDCTL" || ! -x "$ETCD" ]]; then
   echo "ERROR: $ETCD or $ETCDCTL not found (run 'make bootstrap' first)" >&2
@@ -35,7 +35,7 @@ start_node() {
   local peer_port=$((24100 + id))
   local client_port=$((24200 + id))
   local metrics_port=$((24300 + id))
-  "$RETCD" \
+  "$KVOX" \
     --id "$id" \
     --listen-peer-addr "127.0.0.1:${peer_port}" \
     --listen-client-addr "127.0.0.1:${client_port}" \
@@ -47,7 +47,7 @@ start_node() {
   PIDS[$id]=$!
 }
 
-echo "=== Starting 3-node retcd cluster (wal-sync-mode=full) ==="
+echo "=== Starting 3-node kvox cluster (wal-sync-mode=full) ==="
 start_node 1
 start_node 2
 start_node 3
@@ -65,7 +65,7 @@ echo "=== 1. Endpoint Health, Status & Member List ==="
 "$ETCDCTL" --endpoints="$EPS" endpoint status --write-out=table
 "$ETCDCTL" --endpoints="$EPS" member list --write-out=table
 curl -sf http://127.0.0.1:24301/health | grep -q "true"
-curl -sf http://127.0.0.1:24301/metrics | grep -q "retcd_wal_fsync_total"
+curl -sf http://127.0.0.1:24301/metrics | grep -q "kvox_wal_fsync_total"
 
 echo "=== 2. KV Put / Range / Prefix / Limit / MVCC History / Serializable ==="
 # Write via node 1, read via node 2 & node 3 (exercises transparent follower forwarding + linearizable read)
@@ -197,8 +197,8 @@ RECOVERED=$("$ETCDCTL" --endpoints=127.0.0.1:24203 get durable/after-crash --con
 
 echo "=== 9. Large Object (>4 MiB) and Quota NOSPACE + Compact/Defrag Auto-Disarm ==="
 # Large 5 MiB value round-trip (verifies RFC 7540 HTTP/2 flow control + ColdLog across follower->leader->follower;
-# etcdctl client hardcodes a 2 MiB send cap, so we use tonic KvClient via retcd-bench with 64 MiB limit).
-"$RETCD_BENCH" --endpoints="$EPS" large-kv --size-bytes=5242880 --key="big/5m"
+# etcdctl client hardcodes a 2 MiB send cap, so we use tonic KvClient via kvox-bench with 64 MiB limit).
+"$KVOX_BENCH" --endpoints="$EPS" large-kv --size-bytes=5242880 --key="big/5m"
 
 # Verify --quota-backend-bytes triggers NOSPACE Alarm, rejects Puts, and Compact + Defrag auto-disarms!
 for p in "${PIDS[@]:-}"; do
@@ -210,7 +210,7 @@ PIDS=()
 Q_PEERS="1=127.0.0.1:24401|127.0.0.1:24501,2=127.0.0.1:24402|127.0.0.1:24502,3=127.0.0.1:24403|127.0.0.1:24503"
 Q_EPS="127.0.0.1:24501,127.0.0.1:24502,127.0.0.1:24503"
 for id in 1 2 3; do
-  "$RETCD" \
+  "$KVOX" \
     --id "$id" \
     --listen-peer-addr "127.0.0.1:$((24400 + id))" \
     --listen-client-addr "127.0.0.1:$((24500 + id))" \
@@ -267,13 +267,13 @@ subjectAltName=IP:127.0.0.1,DNS:localhost
 extendedKeyUsage=serverAuth,clientAuth
 EOF
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout "$CERT_DIR/ca.key" -out "$CERT_DIR/ca.crt" -days 1 -subj "/CN=retcd-compat-ca" 2>/dev/null
+  -keyout "$CERT_DIR/ca.key" -out "$CERT_DIR/ca.crt" -days 1 -subj "/CN=kvox-compat-ca" 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -keyout "$CERT_DIR/node.key" -out "$CERT_DIR/node.csr" -subj "/CN=127.0.0.1" 2>/dev/null
 openssl x509 -req -in "$CERT_DIR/node.csr" -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" \
   -CAcreateserial -out "$CERT_DIR/node.crt" -days 1 -extfile "$CERT_DIR/ext.cnf" 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout "$CERT_DIR/client.key" -out "$CERT_DIR/client.csr" -subj "/CN=retcd-client" 2>/dev/null
+  -keyout "$CERT_DIR/client.key" -out "$CERT_DIR/client.csr" -subj "/CN=kvox-client" 2>/dev/null
 openssl x509 -req -in "$CERT_DIR/client.csr" -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" \
   -CAcreateserial -out "$CERT_DIR/client.crt" -days 1 -extfile "$CERT_DIR/ext.cnf" 2>/dev/null
 
@@ -286,7 +286,7 @@ start_tls_node() {
   local name="$2"
   local peers_arg="$3"
   local state="${4:-new}"
-  "$RETCD" \
+  "$KVOX" \
     --id "$id" \
     --name "$name" \
     --listen-peer-addr "127.0.0.1:$((24600 + id))" \
@@ -390,13 +390,13 @@ done
 [[ "$("$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints=https://127.0.0.1:24704 get dr/k/80 --print-value-only)" == "val-80" ]]
 echo "    [mTLS] online member replacement (node${TLS_VICTIM} -> node4 via InstallSnapshot + promote) passed!"
 
-echo "=== 12. Offline Snapshot Disaster Recovery (etcdctl snapshot save -> destroy ALL 3 -> retcdutl restore) ==="
+echo "=== 12. Offline Snapshot Disaster Recovery (etcdctl snapshot save -> destroy ALL 3 -> kvoxutl restore) ==="
 DR_SNAP="$TMPDIR/dr-backup.snap"
 BEFORE_STATUS=$("$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints=https://127.0.0.1:24704 endpoint hashkv --write-out=json)
 read -r BEFORE_HASH BEFORE_REV <<<"$(python3 -c 'import sys,json; d=json.loads(sys.stdin.read())[0]["HashKV"]; print(d["hash"], d["header"]["revision"])' <<<"$BEFORE_STATUS")"
 
 "$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints=https://127.0.0.1:24704 snapshot save "$DR_SNAP" >/dev/null
-"$RETCDUTL" snapshot status "$DR_SNAP"
+"$KVOXUTL" snapshot status "$DR_SNAP"
 
 # TOTAL CATASTROPHE: kill & completely destroy ALL 3 nodes of the original cluster!
 for p in "${PIDS[@]:-}"; do
@@ -409,7 +409,7 @@ rm -rf "$TMPDIR"/tls-node*
 DR_PEERS="1=127.0.0.1:24801|127.0.0.1:24901,2=127.0.0.1:24802|127.0.0.1:24902,3=127.0.0.1:24803|127.0.0.1:24903"
 DR_EPS="127.0.0.1:24901,127.0.0.1:24902,127.0.0.1:24903"
 for id in 1 2 3; do
-  "$RETCDUTL" snapshot restore "$DR_SNAP" \
+  "$KVOXUTL" snapshot restore "$DR_SNAP" \
     --id "$id" \
     --name "dr-node${id}" \
     --data-dir "$TMPDIR/dr-node${id}" \
@@ -418,7 +418,7 @@ for id in 1 2 3; do
 done
 
 for id in 1 2 3; do
-  "$RETCD" \
+  "$KVOX" \
     --id "$id" \
     --name "dr-node${id}" \
     --listen-peer-addr "127.0.0.1:$((24800 + id))" \
@@ -462,12 +462,12 @@ data = bytearray(open(p, "rb").read())
 data[len(data) // 2] ^= 0x01
 open(p, "wb").write(data)
 PY
-if "$RETCD" \
+if "$KVOX" \
   --id 1 --name dr-node1 \
   --listen-peer-addr 127.0.0.1:24801 --listen-client-addr 127.0.0.1:24901 \
   --data-dir "$TMPDIR/dr-node1" --peers "$DR_PEERS" --wal-sync-mode full \
   >"$TMPDIR/bitrot.log" 2>&1; then
-  echo "FAIL: retcd started despite silent bit-rot in snapshot!" >&2
+  echo "FAIL: kvox started despite silent bit-rot in snapshot!" >&2
   exit 1
 fi
 echo "    [bit-rot] corrupted node properly refused startup!"
@@ -490,13 +490,13 @@ EOF
 gen_hr_pki() {
   local tag="$1"
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "$HR_DIR/${tag}-ca.key" -out "$HR_DIR/${tag}-ca.crt" -days 1 -subj "/CN=retcd-hr-ca-${tag}" 2>/dev/null
+    -keyout "$HR_DIR/${tag}-ca.key" -out "$HR_DIR/${tag}-ca.crt" -days 1 -subj "/CN=kvox-hr-ca-${tag}" 2>/dev/null
   openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -keyout "$HR_DIR/${tag}-node.key" -out "$HR_DIR/${tag}-node.csr" -subj "/CN=127.0.0.1" 2>/dev/null
   openssl x509 -req -in "$HR_DIR/${tag}-node.csr" -CA "$HR_DIR/${tag}-ca.crt" -CAkey "$HR_DIR/${tag}-ca.key" \
     -CAcreateserial -out "$HR_DIR/${tag}-node.crt" -days 1 -extfile "$HR_DIR/ext.cnf" 2>/dev/null
   openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-    -keyout "$HR_DIR/${tag}-client.key" -out "$HR_DIR/${tag}-client.csr" -subj "/CN=retcd-hr-client-${tag}" 2>/dev/null
+    -keyout "$HR_DIR/${tag}-client.key" -out "$HR_DIR/${tag}-client.csr" -subj "/CN=kvox-hr-client-${tag}" 2>/dev/null
   openssl x509 -req -in "$HR_DIR/${tag}-client.csr" -CA "$HR_DIR/${tag}-ca.crt" -CAkey "$HR_DIR/${tag}-ca.key" \
     -CAcreateserial -out "$HR_DIR/${tag}-client.crt" -days 1 -extfile "$HR_DIR/ext.cnf" 2>/dev/null
 }
@@ -517,7 +517,7 @@ cat "$HR_DIR/v1-ca.crt" "$HR_DIR/v2-ca.crt" >"$HR_DIR/both-ca.crt"
 HR_BOTH_V1_FLAGS=(--cacert="$HR_DIR/both-ca.crt" --cert="$HR_DIR/v1-client.crt" --key="$HR_DIR/v1-client.key")
 
 for id in 1 2 3; do
-  "$RETCD" \
+  "$KVOX" \
     --id "$id" \
     --name "hr-node${id}" \
     --listen-peer-addr "127.0.0.1:$((24910 + id))" \
@@ -596,12 +596,12 @@ fi
 "$ETCDCTL" "${HR_V2_FLAGS[@]}" --endpoints="$HR_EPS" put hr/post-rot-phase2 "after-ca-drop" >/dev/null
 sleep 0.3
 
-# Verify all 3 original node PIDs are STILL running (zero restart!) AND retcd_tls_reloads_total > 0!
+# Verify all 3 original node PIDs are STILL running (zero restart!) AND kvox_tls_reloads_total > 0!
 for id in 1 2 3; do
   kill -0 "${PIDS[$id]}" || { echo "FAIL: hr-node${id} exited during hot reload!" >&2; exit 1; }
 done
-RELOAD_CNT=$(curl -sf http://127.0.0.1:24931/metrics | awk '/^retcd_tls_reloads_total / {print $2}')
-[[ "${RELOAD_CNT:-0}" -ge 2 ]] || { echo "FAIL: expected retcd_tls_reloads_total >= 2, got ${RELOAD_CNT:-0}" >&2; exit 1; }
+RELOAD_CNT=$(curl -sf http://127.0.0.1:24931/metrics | awk '/^kvox_tls_reloads_total / {print $2}')
+[[ "${RELOAD_CNT:-0}" -ge 2 ]] || { echo "FAIL: expected kvox_tls_reloads_total >= 2, got ${RELOAD_CNT:-0}" >&2; exit 1; }
 
 # Verify pre-rotation Watch stream stayed ALIVE and received events written AFTER both rotations!
 kill -0 "$HR_WPID" || { echo "FAIL: pre-rotation Watch stream dropped during TLS hot reload!" >&2; exit 1; }
@@ -619,7 +619,7 @@ for p in "${PIDS[@]:-}"; do
 done
 PIDS=()
 
-echo "=== 15. Go etcd v3.7.4 -> retcdutl migrate -> retcdutl snapshot restore -> 3-Node retcd ==="
+echo "=== 15. Go etcd v3.7.4 -> kvoxutl migrate -> kvoxutl snapshot restore -> 3-Node kvox ==="
 GO_INIT="go1=http://127.0.0.1:25411,go2=http://127.0.0.1:25412,go3=http://127.0.0.1:25413"
 GO_EPS="http://127.0.0.1:25421,http://127.0.0.1:25422,http://127.0.0.1:25423"
 for id in 1 2 3; do
@@ -658,10 +658,10 @@ MIG_LEASE=$("$ETCDCTL" --endpoints="$GO_EPS" lease grant 300 | awk '{print $2}')
 # Dump canonical sorted key/value manifest from Go etcd
 "$ETCDCTL" --endpoints="$GO_EPS" get "" --from-key --write-out=json >"$TMPDIR/go-dump.json"
 
-# Run retcdutl migrate with small --page-size=35 to exercise multi-page consistent Range pagination!
-MIG_SNAP="$TMPDIR/from-go-etcd.rsdb"
-"$RETCDUTL" migrate --from-endpoints "$GO_EPS" --page-size 35 --out "$MIG_SNAP"
-"$RETCDUTL" snapshot status "$MIG_SNAP"
+# Run kvoxutl migrate with small --page-size=35 to exercise multi-page consistent Range pagination!
+MIG_SNAP="$TMPDIR/from-go-etcd.ksdb"
+"$KVOXUTL" migrate --from-endpoints "$GO_EPS" --page-size 35 --out "$MIG_SNAP"
+"$KVOXUTL" snapshot status "$MIG_SNAP"
 
 # Stop original Go etcd cluster
 for p in "${PIDS[@]:-}"; do
@@ -670,27 +670,27 @@ for p in "${PIDS[@]:-}"; do
 done
 PIDS=()
 
-# Restore RSDB snapshot into a brand-new 3-node retcd cluster!
+# Restore KSDB snapshot into a brand-new 3-node kvox cluster!
 MIG_PEERS="1=127.0.0.1:25511|127.0.0.1:25521,2=127.0.0.1:25512|127.0.0.1:25522,3=127.0.0.1:25513|127.0.0.1:25523"
 MIG_EPS="127.0.0.1:25521,127.0.0.1:25522,127.0.0.1:25523"
 for id in 1 2 3; do
-  "$RETCDUTL" snapshot restore "$MIG_SNAP" \
+  "$KVOXUTL" snapshot restore "$MIG_SNAP" \
     --id "$id" \
-    --name "mig-retcd${id}" \
-    --data-dir "$TMPDIR/mig-retcd${id}" \
+    --name "mig-kvox${id}" \
+    --data-dir "$TMPDIR/mig-kvox${id}" \
     --peers "$MIG_PEERS" \
     --wal-sync-mode full
 done
 for id in 1 2 3; do
-  "$RETCD" \
+  "$KVOX" \
     --id "$id" \
-    --name "mig-retcd${id}" \
+    --name "mig-kvox${id}" \
     --listen-peer-addr "127.0.0.1:$((25510 + id))" \
     --listen-client-addr "127.0.0.1:$((25520 + id))" \
-    --data-dir "$TMPDIR/mig-retcd${id}" \
+    --data-dir "$TMPDIR/mig-kvox${id}" \
     --peers "$MIG_PEERS" \
     --wal-sync-mode full \
-    >"$TMPDIR/mig-retcd${id}.log" 2>&1 &
+    >"$TMPDIR/mig-kvox${id}.log" 2>&1 &
   PIDS[$id]=$!
 done
 for _ in $(seq 1 60); do
@@ -700,9 +700,9 @@ for _ in $(seq 1 60); do
   sleep 0.2
 done
 
-"$ETCDCTL" --endpoints="$MIG_EPS" get "" --from-key --write-out=json >"$TMPDIR/retcd-dump.json"
+"$ETCDCTL" --endpoints="$MIG_EPS" get "" --from-key --write-out=json >"$TMPDIR/kvox-dump.json"
 
-python3 - "$TMPDIR/go-dump.json" "$TMPDIR/retcd-dump.json" <<'PY'
+python3 - "$TMPDIR/go-dump.json" "$TMPDIR/kvox-dump.json" <<'PY'
 import json, sys
 src = json.load(open(sys.argv[1]))
 dst = json.load(open(sys.argv[2]))
@@ -714,7 +714,7 @@ assert src_pairs == dst_pairs, "KV key/value bytes mismatch after migration!"
 print(f"    [migrate] 100% EXACT match across all {len(dst_pairs)} keys & values (including 12KiB cold blob + leased key)!")
 PY
 
-echo "=== 16. Auth / RBAC Core Subset (etcdctl user/role/auth across 3-Node retcd + Restart) ==="
+echo "=== 16. Auth / RBAC Core Subset (etcdctl user/role/auth across 3-Node kvox + Restart) ==="
 "$ETCDCTL" --endpoints="$MIG_EPS" user add root --new-user-password=rootpw >/dev/null
 "$ETCDCTL" --endpoints="$MIG_EPS" role add root >/dev/null
 "$ETCDCTL" --endpoints="$MIG_EPS" user grant-role root root >/dev/null
@@ -750,11 +750,11 @@ fi
 # Kill & restart node 3 -> verify Auth state persists cleanly via WAL/Snapshot!
 kill -9 "${PIDS[3]}" 2>/dev/null || true
 wait "${PIDS[3]}" 2>/dev/null || true
-"$RETCD" \
-  --id 3 --name mig-retcd3 \
+"$KVOX" \
+  --id 3 --name mig-kvox3 \
   --listen-peer-addr 127.0.0.1:25513 --listen-client-addr 127.0.0.1:25523 \
-  --data-dir "$TMPDIR/mig-retcd3" --peers "$MIG_PEERS" --wal-sync-mode full \
-  >"$TMPDIR/mig-retcd3.log" 2>&1 &
+  --data-dir "$TMPDIR/mig-kvox3" --peers "$MIG_PEERS" --wal-sync-mode full \
+  >"$TMPDIR/mig-kvox3.log" 2>&1 &
 PIDS[3]=$!
 for _ in $(seq 1 40); do
   if "$ETCDCTL" --endpoints=127.0.0.1:25523 --user=alice:alicepw get tenant-a/hello --consistency=s --print-value-only >/dev/null 2>&1; then
