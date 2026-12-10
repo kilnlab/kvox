@@ -213,16 +213,12 @@ where
             let payload = read_buf.split_to(frame_len);
 
             match ftype {
-                FRAME_SETTINGS => {
-                    if (flags & FLAG_ACK) == 0 {
-                        write_frame_hdr(&mut write_buf, 0, FRAME_SETTINGS, FLAG_ACK, 0);
-                    }
+                FRAME_SETTINGS if (flags & FLAG_ACK) == 0 => {
+                    write_frame_hdr(&mut write_buf, 0, FRAME_SETTINGS, FLAG_ACK, 0);
                 }
-                FRAME_PING => {
-                    if (flags & FLAG_ACK) == 0 && payload.len() == 8 {
-                        write_frame_hdr(&mut write_buf, 8, FRAME_PING, FLAG_ACK, 0);
-                        write_buf.put_slice(&payload);
-                    }
+                FRAME_PING if (flags & FLAG_ACK) == 0 && payload.len() == 8 => {
+                    write_frame_hdr(&mut write_buf, 8, FRAME_PING, FLAG_ACK, 0);
+                    write_buf.put_slice(&payload);
                 }
                 FRAME_DATA => {
                     recv_unacked = recv_unacked.saturating_add(frame_len as u32);
@@ -242,21 +238,19 @@ where
                         }
                     }
                 }
-                FRAME_HEADERS => {
-                    if (flags & FLAG_END_STREAM) != 0 {
-                        if let Some(pos) = inflight.iter().position(|(id, _)| *id == sid) {
-                            let (_, t0) = inflight.swap_remove(pos);
-                            if recording.load(Ordering::Relaxed) {
-                                // Check for non-zero grpc-status in trailers (rare error check)
-                                if payload.windows(12).any(|w| w == b"grpc-message") {
-                                    errors += 1;
-                                } else {
-                                    let us = t0.elapsed().as_micros().clamp(1, 60_000_000) as u64;
-                                    let _ = hist.record(us);
-                                }
+                FRAME_HEADERS if (flags & FLAG_END_STREAM) != 0 => {
+                    if let Some(pos) = inflight.iter().position(|(id, _)| *id == sid) {
+                        let (_, t0) = inflight.swap_remove(pos);
+                        if recording.load(Ordering::Relaxed) {
+                            // Check for non-zero grpc-status in trailers (rare error check)
+                            if payload.windows(12).any(|w| w == b"grpc-message") {
+                                errors += 1;
+                            } else {
+                                let us = t0.elapsed().as_micros().clamp(1, 60_000_000) as u64;
+                                let _ = hist.record(us);
                             }
-                            completed_this_read += 1;
                         }
+                        completed_this_read += 1;
                     }
                 }
                 FRAME_RST_STREAM => {

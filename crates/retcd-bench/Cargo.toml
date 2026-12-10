@@ -3,6 +3,7 @@ name = "retcd-bench"
 description = "Pipelined HTTP/2 gRPC benchmark, WAN CURP tester, and live chaos linearizability verifier"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true

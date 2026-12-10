@@ -3,6 +3,7 @@ name = "retcd-storage"
 description = "Preallocated Group-Commit WAL, Cold ValueLog, I/O pacer, and checksummed snapshots for retcd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true

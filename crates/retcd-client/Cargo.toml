@@ -3,6 +3,7 @@ name = "retcd-client"
 description = "Rust etcd v3 and CURP 1-RTT gRPC client library for retcd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true

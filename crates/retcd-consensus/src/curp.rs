@@ -175,9 +175,9 @@ mod tests {
             spans: smallvec::smallvec![k1.clone()],
         });
 
-        assert!(pool.conflicts_with(&[k1.clone()], None));
-        assert!(!pool.conflicts_with(&[k1.clone()], Some(id1)));
-        assert!(!pool.conflicts_with(&[k2.clone()], None));
+        assert!(pool.conflicts_with(std::slice::from_ref(&k1), None));
+        assert!(!pool.conflicts_with(std::slice::from_ref(&k1), Some(id1)));
+        assert!(!pool.conflicts_with(std::slice::from_ref(&k2), None));
 
         pool.insert(SpecEntry {
             id: id2,

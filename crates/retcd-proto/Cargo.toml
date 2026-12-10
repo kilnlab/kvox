@@ -3,6 +3,7 @@ name = "retcd-proto"
 description = "Wire-compatible etcd v3 and CURP protobuf definitions for retcd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true

@@ -583,52 +583,46 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     let payload = read_buf.split_to(frame_len);
 
                     match frame_type {
-                        FRAME_SETTINGS => {
-                            if (flags & FLAG_ACK) == 0 {
-                                let mut pos = 0;
-                                while pos + 6 <= payload.len() {
-                                    let id = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
-                                    let val = u32::from_be_bytes([
-                                        payload[pos + 2],
-                                        payload[pos + 3],
-                                        payload[pos + 4],
-                                        payload[pos + 5],
-                                    ]);
-                                    if id == 0x04 {
-                                        flow.on_peer_initial_window(val as i64);
-                                    } else if id == 0x05 && (16_384..=16_777_215).contains(&val) {
-                                        flow.peer_max_frame_size = val as usize;
-                                    }
-                                    pos += 6;
+                        FRAME_SETTINGS if (flags & FLAG_ACK) == 0 => {
+                            let mut pos = 0;
+                            while pos + 6 <= payload.len() {
+                                let id = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
+                                let val = u32::from_be_bytes([
+                                    payload[pos + 2],
+                                    payload[pos + 3],
+                                    payload[pos + 4],
+                                    payload[pos + 5],
+                                ]);
+                                if id == 0x04 {
+                                    flow.on_peer_initial_window(val as i64);
+                                } else if id == 0x05 && (16_384..=16_777_215).contains(&val) {
+                                    flow.peer_max_frame_size = val as usize;
                                 }
-                                write_settings_ack(&mut write_buf);
+                                pos += 6;
+                            }
+                            write_settings_ack(&mut write_buf);
+                            flow.flush_pending(&mut write_buf);
+                        }
+
+                        FRAME_PING if (flags & FLAG_ACK) == 0 && payload.len() == 8 => {
+                            write_frame_header(&mut write_buf, 8, FRAME_PING, FLAG_ACK, 0);
+                            write_buf.put_slice(&payload);
+                        }
+
+                        FRAME_WINDOW_UPDATE if payload.len() == 4 => {
+                            let inc = u32::from_be_bytes([
+                                payload[0] & 0x7f,
+                                payload[1],
+                                payload[2],
+                                payload[3],
+                            ]);
+                            if inc > 0 {
+                                flow.on_window_update(stream_id, inc);
                                 flow.flush_pending(&mut write_buf);
                             }
                         }
 
-                        FRAME_PING => {
-                            if (flags & FLAG_ACK) == 0 && payload.len() == 8 {
-                                write_frame_header(&mut write_buf, 8, FRAME_PING, FLAG_ACK, 0);
-                                write_buf.put_slice(&payload);
-                            }
-                        }
-
-                        FRAME_WINDOW_UPDATE => {
-                            if payload.len() == 4 {
-                                let inc = u32::from_be_bytes([
-                                    payload[0] & 0x7f,
-                                    payload[1],
-                                    payload[2],
-                                    payload[3],
-                                ]);
-                                if inc > 0 {
-                                    flow.on_window_update(stream_id, inc);
-                                    flow.flush_pending(&mut write_buf);
-                                }
-                            }
-                        }
-
-                        FRAME_PRIORITY => {}
+                        FRAME_SETTINGS | FRAME_PING | FRAME_WINDOW_UPDATE | FRAME_PRIORITY => {}
 
                         FRAME_GOAWAY => {
                             return Ok(());

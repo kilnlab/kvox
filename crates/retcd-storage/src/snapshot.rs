@@ -164,7 +164,7 @@ impl SnapshotStore {
     /// and returns an error refusing startup rather than silently losing committed state.
     pub fn load_latest_chain(&self) -> Result<Option<(Snapshot, Vec<Snapshot>)>> {
         let (mut fulls, deltas) = self.list_all_snapshots()?;
-        fulls.sort_by(|a, b| b.0.cmp(&a.0));
+        fulls.sort_by_key(|b| std::cmp::Reverse(b.0));
 
         let Some((_idx, path)) = fulls.into_iter().next() else {
             return Ok(None);
@@ -254,7 +254,7 @@ impl SnapshotStore {
 
     fn prune_old(&self) -> Result<()> {
         let (mut fulls, deltas) = self.list_all_snapshots()?;
-        fulls.sort_by(|a, b| b.0.cmp(&a.0));
+        fulls.sort_by_key(|b| std::cmp::Reverse(b.0));
         let mut kept_bases = rustc_hash::FxHashSet::default();
         for (idx, _) in fulls.iter().take(self.retain_full_count) {
             kept_bases.insert(*idx);

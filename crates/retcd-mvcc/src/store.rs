@@ -2925,7 +2925,7 @@ impl MvccStore {
 
         enum DeltaOp {
             Remove(Bytes),
-            Set(Bytes, KeyHistory),
+            Set(Bytes, Box<KeyHistory>),
         }
         let mut ops = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
@@ -2936,7 +2936,7 @@ impl MvccStore {
                 }
                 1 => {
                     let (key, hist, _, _) = decode_local_key_history(raw, &mut pos)?;
-                    ops.push(DeltaOp::Set(key, hist));
+                    ops.push(DeltaOp::Set(key, Box::new(hist)));
                 }
                 other => {
                     return Err(MvccError::InvalidSnapshot(format!(
@@ -2972,7 +2972,7 @@ impl MvccStore {
                             self.point_shards[Self::shard_index(&k)].write().remove(&k);
                         }
                     }
-                    inner.keys.insert(k, hist);
+                    inner.keys.insert(k, *hist);
                 }
             }
         }

@@ -99,6 +99,7 @@ pub struct CurpProposeReply {
     pub revision: i64,
 }
 
+#[allow(clippy::large_enum_variant)] // Hot write path: avoid extra heap allocation per Propose
 enum CurpReq {
     Propose {
         id: ProposeId,
@@ -1483,7 +1484,7 @@ impl RaftDriver {
                     .metrics
                     .raft_batches_total
                     .fetch_add(1, Ordering::Relaxed);
-                for (idx, req) in indices.into_iter().zip(reqs.into_iter()) {
+                for (idx, req) in indices.into_iter().zip(reqs) {
                     self.pending_proposals.insert(idx, req.reply);
                 }
             }
@@ -1895,7 +1896,7 @@ impl RaftDriver {
             }
             let mut out_iter = batch_outputs.into_iter();
 
-            for (entry, slot) in to_apply.into_iter().zip(decoded_slots.into_iter()) {
+            for (entry, slot) in to_apply.into_iter().zip(decoded_slots) {
                 if matches!(slot, DecodedSlot::ConfChange) {
                     self.applied_index = entry.index;
                     if let Some(waiter) = self.pending_conf_changes.remove(&entry.index) {

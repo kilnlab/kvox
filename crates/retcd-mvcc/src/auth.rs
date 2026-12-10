@@ -866,7 +866,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if (s.len() & 1) != 0 {
         return None;
     }
     let bytes = s.as_bytes();
