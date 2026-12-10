@@ -1,0 +1,10 @@
+/target
+/.tools
+/tmp
+*.wal
+*.snap
+*.db
+.DS_Store
+**/*.rs.bk
+perf.data*
+flamegraph.svg

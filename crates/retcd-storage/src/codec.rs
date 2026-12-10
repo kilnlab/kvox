@@ -1,0 +1,289 @@
+use bytes::Bytes;
+
+use crate::error::{Result, StorageError};
+
+pub const FRAME_MAGIC: [u8; 2] = [0x52, 0x57]; // "RW"
+pub const FRAME_HEADER_LEN: usize = 12; // magic(2) + kind(1) + flags(1) + len(4) + crc32c(4)
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    HardState = 1,
+    EntryBatch = 2,
+    Truncate = 3,
+    CurpSpecInsert = 4,
+    CurpSpecRemove = 5,
+    CompactPrefix = 6,
+}
+
+impl RecordKind {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::HardState),
+            2 => Some(Self::EntryBatch),
+            3 => Some(Self::Truncate),
+            4 => Some(Self::CurpSpecInsert),
+            5 => Some(Self::CurpSpecRemove),
+            6 => Some(Self::CompactPrefix),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalEntry {
+    pub index: u64,
+    pub term: u64,
+    pub data: Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalHardState {
+    pub term: u64,
+    pub voted_for: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalCurpSpec {
+    pub client_id: u64,
+    pub seq_num: u64,
+    pub term: u64,
+    pub data: Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalRecord {
+    HardState(WalHardState),
+    EntryBatch(Vec<WalEntry>),
+    Truncate { keep_through: u64 },
+    CurpSpecInsert(WalCurpSpec),
+    CurpSpecRemove { client_id: u64, seq_num: u64 },
+    CompactPrefix { first_index: u64 },
+}
+
+/// Encodes a single `WalRecord` frame into `dst`, computing hardware-accelerated CRC32C
+/// over `[kind, flags, len_bytes, payload]`.
+pub fn encode_record(record: &WalRecord, dst: &mut Vec<u8>) {
+    let start = dst.len();
+    // Reserve header space.
+    dst.extend_from_slice(&[0u8; FRAME_HEADER_LEN]);
+
+    let kind = match record {
+        WalRecord::HardState(hs) => {
+            dst.extend_from_slice(&hs.term.to_le_bytes());
+            match hs.voted_for {
+                Some(v) => {
+                    dst.push(1);
+                    dst.extend_from_slice(&v.to_le_bytes());
+                }
+                None => {
+                    dst.push(0);
+                    dst.extend_from_slice(&0u64.to_le_bytes());
+                }
+            }
+            RecordKind::HardState
+        }
+        WalRecord::EntryBatch(entries) => {
+            let count = entries.len() as u32;
+            dst.extend_from_slice(&count.to_le_bytes());
+            for e in entries {
+                dst.extend_from_slice(&e.index.to_le_bytes());
+                dst.extend_from_slice(&e.term.to_le_bytes());
+                let dlen = e.data.len() as u32;
+                dst.extend_from_slice(&dlen.to_le_bytes());
+                dst.extend_from_slice(&e.data);
+            }
+            RecordKind::EntryBatch
+        }
+        WalRecord::Truncate { keep_through } => {
+            dst.extend_from_slice(&keep_through.to_le_bytes());
+            RecordKind::Truncate
+        }
+        WalRecord::CurpSpecInsert(spec) => {
+            dst.extend_from_slice(&spec.client_id.to_le_bytes());
+            dst.extend_from_slice(&spec.seq_num.to_le_bytes());
+            dst.extend_from_slice(&spec.term.to_le_bytes());
+            let dlen = spec.data.len() as u32;
+            dst.extend_from_slice(&dlen.to_le_bytes());
+            dst.extend_from_slice(&spec.data);
+            RecordKind::CurpSpecInsert
+        }
+        WalRecord::CurpSpecRemove { client_id, seq_num } => {
+            dst.extend_from_slice(&client_id.to_le_bytes());
+            dst.extend_from_slice(&seq_num.to_le_bytes());
+            RecordKind::CurpSpecRemove
+        }
+        WalRecord::CompactPrefix { first_index } => {
+            dst.extend_from_slice(&first_index.to_le_bytes());
+            RecordKind::CompactPrefix
+        }
+    };
+
+    let payload_len = (dst.len() - start - FRAME_HEADER_LEN) as u32;
+    dst[start..start + 2].copy_from_slice(&FRAME_MAGIC);
+    dst[start + 2] = kind as u8;
+    dst[start + 3] = 0; // flags
+    dst[start + 4..start + 8].copy_from_slice(&payload_len.to_le_bytes());
+
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&dst[start + 2..start + 8]);
+    hasher.update(&dst[start + FRAME_HEADER_LEN..]);
+    let crc = hasher.finalize();
+    dst[start + 8..start + 12].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[derive(Debug)]
+pub enum DecodeOutcome {
+    Record {
+        record: WalRecord,
+        consumed: usize,
+    },
+    /// Clean end of written data in a preallocated zero-filled segment.
+    EofZero,
+    /// Torn tail frame (partial write or CRC mismatch at end of segment).
+    TornTail,
+}
+
+/// Decodes one WAL frame from `buf` starting at byte 0.
+pub fn decode_record(buf: &[u8], file_offset: u64) -> Result<DecodeOutcome> {
+    if buf.is_empty() {
+        return Ok(DecodeOutcome::EofZero);
+    }
+    if buf.len() >= 2 && buf[0] == 0 && buf[1] == 0 {
+        return Ok(DecodeOutcome::EofZero);
+    }
+    if buf.len() < FRAME_HEADER_LEN {
+        return Ok(DecodeOutcome::TornTail);
+    }
+    if buf[0..2] != FRAME_MAGIC {
+        return Err(StorageError::Corruption {
+            offset: file_offset,
+            reason: format!("bad frame magic: {:02x?}", &buf[0..2]),
+        });
+    }
+    let Some(kind) = RecordKind::from_u8(buf[2]) else {
+        return Err(StorageError::Corruption {
+            offset: file_offset,
+            reason: format!("unknown record kind: {}", buf[2]),
+        });
+    };
+    let payload_len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    let stored_crc = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+
+    let total_len = match FRAME_HEADER_LEN.checked_add(payload_len) {
+        Some(n) if n <= buf.len() => n,
+        _ => return Ok(DecodeOutcome::TornTail),
+    };
+
+    let payload = &buf[FRAME_HEADER_LEN..total_len];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&buf[2..8]);
+    hasher.update(payload);
+    let computed_crc = hasher.finalize();
+    if computed_crc != stored_crc {
+        return Ok(DecodeOutcome::TornTail);
+    }
+
+    let record = decode_payload(kind, payload, file_offset)?;
+    Ok(DecodeOutcome::Record {
+        record,
+        consumed: total_len,
+    })
+}
+
+fn read_u64(slice: &[u8], pos: &mut usize, offset: u64) -> Result<u64> {
+    if *pos + 8 > slice.len() {
+        return Err(StorageError::Corruption {
+            offset,
+            reason: "truncated u64 field".into(),
+        });
+    }
+    let val = u64::from_le_bytes(slice[*pos..*pos + 8].try_into().unwrap_or([0; 8]));
+    *pos += 8;
+    Ok(val)
+}
+
+fn read_u32(slice: &[u8], pos: &mut usize, offset: u64) -> Result<u32> {
+    if *pos + 4 > slice.len() {
+        return Err(StorageError::Corruption {
+            offset,
+            reason: "truncated u32 field".into(),
+        });
+    }
+    let val = u32::from_le_bytes(slice[*pos..*pos + 4].try_into().unwrap_or([0; 4]));
+    *pos += 4;
+    Ok(val)
+}
+
+fn decode_payload(kind: RecordKind, payload: &[u8], offset: u64) -> Result<WalRecord> {
+    let mut pos = 0usize;
+    match kind {
+        RecordKind::HardState => {
+            let term = read_u64(payload, &mut pos, offset)?;
+            if pos >= payload.len() {
+                return Err(StorageError::Corruption {
+                    offset,
+                    reason: "missing voted_for flag".into(),
+                });
+            }
+            let has_vote = payload[pos] != 0;
+            pos += 1;
+            let v = read_u64(payload, &mut pos, offset)?;
+            Ok(WalRecord::HardState(WalHardState {
+                term,
+                voted_for: if has_vote { Some(v) } else { None },
+            }))
+        }
+        RecordKind::EntryBatch => {
+            let count = read_u32(payload, &mut pos, offset)? as usize;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let index = read_u64(payload, &mut pos, offset)?;
+                let term = read_u64(payload, &mut pos, offset)?;
+                let dlen = read_u32(payload, &mut pos, offset)? as usize;
+                if pos + dlen > payload.len() {
+                    return Err(StorageError::Corruption {
+                        offset,
+                        reason: "truncated entry payload".into(),
+                    });
+                }
+                let data = Bytes::copy_from_slice(&payload[pos..pos + dlen]);
+                pos += dlen;
+                entries.push(WalEntry { index, term, data });
+            }
+            Ok(WalRecord::EntryBatch(entries))
+        }
+        RecordKind::Truncate => {
+            let keep_through = read_u64(payload, &mut pos, offset)?;
+            Ok(WalRecord::Truncate { keep_through })
+        }
+        RecordKind::CurpSpecInsert => {
+            let client_id = read_u64(payload, &mut pos, offset)?;
+            let seq_num = read_u64(payload, &mut pos, offset)?;
+            let term = read_u64(payload, &mut pos, offset)?;
+            let dlen = read_u32(payload, &mut pos, offset)? as usize;
+            if pos + dlen > payload.len() {
+                return Err(StorageError::Corruption {
+                    offset,
+                    reason: "truncated curp spec payload".into(),
+                });
+            }
+            let data = Bytes::copy_from_slice(&payload[pos..pos + dlen]);
+            Ok(WalRecord::CurpSpecInsert(WalCurpSpec {
+                client_id,
+                seq_num,
+                term,
+                data,
+            }))
+        }
+        RecordKind::CurpSpecRemove => {
+            let client_id = read_u64(payload, &mut pos, offset)?;
+            let seq_num = read_u64(payload, &mut pos, offset)?;
+            Ok(WalRecord::CurpSpecRemove { client_id, seq_num })
+        }
+        RecordKind::CompactPrefix => {
+            let first_index = read_u64(payload, &mut pos, offset)?;
+            Ok(WalRecord::CompactPrefix { first_index })
+        }
+    }
+}

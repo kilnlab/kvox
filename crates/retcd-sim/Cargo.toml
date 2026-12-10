@@ -1,0 +1,21 @@
+[package]
+name = "retcd-sim"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+rand.workspace = true
+retcd-consensus = { path = "../retcd-consensus" }
+retcd-mvcc = { path = "../retcd-mvcc" }
+retcd-proto = { path = "../retcd-proto" }
+rustc-hash.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

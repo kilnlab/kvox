@@ -1,0 +1,612 @@
+use bytes::{BufMut, Bytes, BytesMut};
+use retcd_proto::etcdserverpb;
+use smallvec::SmallVec;
+
+use crate::error::{MvccError, Result};
+use crate::key_range::KeyRange;
+use crate::store::{MvccEvent, StoredKv};
+
+/// Deterministic replicated state machine command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateMachineCommand {
+    Put(PutCmd),
+    DeleteRange(DeleteRangeCmd),
+    Txn(TxnCmd),
+    Compact { revision: i64 },
+    LeaseGrant { id: i64, ttl: i64 },
+    LeaseRevoke { id: i64 },
+    Noop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutCmd {
+    pub key: Bytes,
+    pub value: Bytes,
+    pub lease: i64,
+    pub prev_kv: bool,
+    pub ignore_value: bool,
+    pub ignore_lease: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteRangeCmd {
+    pub key: Bytes,
+    pub range_end: Bytes,
+    pub prev_kv: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeCmd {
+    pub key: Bytes,
+    pub range_end: Bytes,
+    pub limit: i64,
+    pub revision: i64,
+    pub sort_order: i32,
+    pub sort_target: i32,
+    pub keys_only: bool,
+    pub count_only: bool,
+    pub min_mod_revision: i64,
+    pub max_mod_revision: i64,
+    pub min_create_revision: i64,
+    pub max_create_revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompareTargetValue {
+    Version(i64),
+    CreateRevision(i64),
+    ModRevision(i64),
+    Value(Bytes),
+    Lease(i64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Equal = 0,
+    Greater = 1,
+    Less = 2,
+    NotEqual = 3,
+}
+
+impl CompareOp {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::Greater,
+            2 => Self::Less,
+            3 => Self::NotEqual,
+            _ => Self::Equal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareCmd {
+    pub op: CompareOp,
+    pub key: Bytes,
+    pub range_end: Bytes,
+    pub target: CompareTargetValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxnOp {
+    Range(RangeCmd),
+    Put(PutCmd),
+    DeleteRange(DeleteRangeCmd),
+    Txn(TxnCmd),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxnCmd {
+    pub compare: Vec<CompareCmd>,
+    pub success: Vec<TxnOp>,
+    pub failure: Vec<TxnOp>,
+}
+
+impl PutCmd {
+    pub fn from_proto(req: etcdserverpb::PutRequest) -> Self {
+        Self {
+            key: req.key,
+            value: req.value,
+            lease: req.lease,
+            prev_kv: req.prev_kv,
+            ignore_value: req.ignore_value,
+            ignore_lease: req.ignore_lease,
+        }
+    }
+}
+
+impl DeleteRangeCmd {
+    pub fn from_proto(req: etcdserverpb::DeleteRangeRequest) -> Self {
+        Self {
+            key: req.key,
+            range_end: req.range_end,
+            prev_kv: req.prev_kv,
+        }
+    }
+}
+
+impl RangeCmd {
+    pub fn from_proto(req: etcdserverpb::RangeRequest) -> Self {
+        Self {
+            key: req.key,
+            range_end: req.range_end,
+            limit: req.limit,
+            revision: req.revision,
+            sort_order: req.sort_order,
+            sort_target: req.sort_target,
+            keys_only: req.keys_only,
+            count_only: req.count_only,
+            min_mod_revision: req.min_mod_revision,
+            max_mod_revision: req.max_mod_revision,
+            min_create_revision: req.min_create_revision,
+            max_create_revision: req.max_create_revision,
+        }
+    }
+}
+
+impl TxnCmd {
+    pub fn from_proto(req: etcdserverpb::TxnRequest) -> Self {
+        let compare = req
+            .compare
+            .into_iter()
+            .map(|c| {
+                let target = match c.target_union {
+                    Some(etcdserverpb::compare::TargetUnion::Version(v)) => {
+                        CompareTargetValue::Version(v)
+                    }
+                    Some(etcdserverpb::compare::TargetUnion::CreateRevision(v)) => {
+                        CompareTargetValue::CreateRevision(v)
+                    }
+                    Some(etcdserverpb::compare::TargetUnion::ModRevision(v)) => {
+                        CompareTargetValue::ModRevision(v)
+                    }
+                    Some(etcdserverpb::compare::TargetUnion::Value(v)) => {
+                        CompareTargetValue::Value(v)
+                    }
+                    Some(etcdserverpb::compare::TargetUnion::Lease(v)) => {
+                        CompareTargetValue::Lease(v)
+                    }
+                    None => match c.target {
+                        0 => CompareTargetValue::Version(0),
+                        1 => CompareTargetValue::CreateRevision(0),
+                        2 => CompareTargetValue::ModRevision(0),
+                        3 => CompareTargetValue::Value(Bytes::new()),
+                        4 => CompareTargetValue::Lease(0),
+                        _ => CompareTargetValue::Version(0),
+                    },
+                };
+                CompareCmd {
+                    op: CompareOp::from_i32(c.result),
+                    key: c.key,
+                    range_end: c.range_end,
+                    target,
+                }
+            })
+            .collect();
+
+        let convert_ops = |ops: Vec<etcdserverpb::RequestOp>| -> Vec<TxnOp> {
+            ops.into_iter()
+                .filter_map(|op| match op.request? {
+                    etcdserverpb::request_op::Request::RequestRange(r) => {
+                        Some(TxnOp::Range(RangeCmd::from_proto(r)))
+                    }
+                    etcdserverpb::request_op::Request::RequestPut(p) => {
+                        Some(TxnOp::Put(PutCmd::from_proto(p)))
+                    }
+                    etcdserverpb::request_op::Request::RequestDeleteRange(d) => {
+                        Some(TxnOp::DeleteRange(DeleteRangeCmd::from_proto(d)))
+                    }
+                    etcdserverpb::request_op::Request::RequestTxn(t) => {
+                        Some(TxnOp::Txn(TxnCmd::from_proto(t)))
+                    }
+                })
+                .collect()
+        };
+
+        Self {
+            compare,
+            success: convert_ops(req.success),
+            failure: convert_ops(req.failure),
+        }
+    }
+}
+
+impl StateMachineCommand {
+    /// Returns the key ranges touched by this command for CURP conflict detection.
+    pub fn key_ranges(&self) -> SmallVec<[KeyRange; 2]> {
+        let mut out = SmallVec::new();
+        match self {
+            Self::Put(p) => out.push(KeyRange::single(p.key.clone())),
+            Self::DeleteRange(d) => {
+                out.push(KeyRange::from_etcd(d.key.clone(), d.range_end.clone()));
+            }
+            Self::Txn(t) => collect_txn_ranges(t, &mut out),
+            Self::Compact { .. } | Self::LeaseGrant { .. } | Self::LeaseRevoke { .. } => {
+                out.push(KeyRange::all());
+            }
+            Self::Noop => {}
+        }
+        out
+    }
+
+    /// Compact binary encoding optimized for Raft log & WAL frames (zero protobuf overhead).
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(64);
+        self.encode_into(&mut buf);
+        buf.freeze()
+    }
+
+    pub fn encode_into(&self, buf: &mut BytesMut) {
+        match self {
+            Self::Noop => buf.put_u8(0),
+            Self::Put(p) => {
+                buf.put_u8(1);
+                encode_put(p, buf);
+            }
+            Self::DeleteRange(d) => {
+                buf.put_u8(2);
+                encode_del(d, buf);
+            }
+            Self::Txn(t) => {
+                buf.put_u8(3);
+                encode_txn(t, buf);
+            }
+            Self::Compact { revision } => {
+                buf.put_u8(4);
+                buf.put_i64_le(*revision);
+            }
+            Self::LeaseGrant { id, ttl } => {
+                buf.put_u8(5);
+                buf.put_i64_le(*id);
+                buf.put_i64_le(*ttl);
+            }
+            Self::LeaseRevoke { id } => {
+                buf.put_u8(6);
+                buf.put_i64_le(*id);
+            }
+        }
+    }
+
+    pub fn decode(data: Bytes) -> Result<Self> {
+        let mut cur = Cursor::new(data);
+        let tag = cur.get_u8()?;
+        match tag {
+            0 => Ok(Self::Noop),
+            1 => Ok(Self::Put(decode_put(&mut cur)?)),
+            2 => Ok(Self::DeleteRange(decode_del(&mut cur)?)),
+            3 => Ok(Self::Txn(decode_txn(&mut cur)?)),
+            4 => Ok(Self::Compact {
+                revision: cur.get_i64()?,
+            }),
+            5 => Ok(Self::LeaseGrant {
+                id: cur.get_i64()?,
+                ttl: cur.get_i64()?,
+            }),
+            6 => Ok(Self::LeaseRevoke { id: cur.get_i64()? }),
+            other => Err(MvccError::Codec(format!("unknown command tag {other}"))),
+        }
+    }
+}
+
+fn collect_txn_ranges(t: &TxnCmd, out: &mut SmallVec<[KeyRange; 2]>) {
+    for c in &t.compare {
+        out.push(KeyRange::from_etcd(c.key.clone(), c.range_end.clone()));
+    }
+    for op in t.success.iter().chain(t.failure.iter()) {
+        match op {
+            TxnOp::Range(r) => out.push(KeyRange::from_etcd(r.key.clone(), r.range_end.clone())),
+            TxnOp::Put(p) => out.push(KeyRange::single(p.key.clone())),
+            TxnOp::DeleteRange(d) => {
+                out.push(KeyRange::from_etcd(d.key.clone(), d.range_end.clone()));
+            }
+            TxnOp::Txn(nested) => collect_txn_ranges(nested, out),
+        }
+    }
+}
+
+fn put_bytes(b: &[u8], buf: &mut BytesMut) {
+    buf.put_u32_le(b.len() as u32);
+    buf.put_slice(b);
+}
+
+fn encode_put(p: &PutCmd, buf: &mut BytesMut) {
+    put_bytes(&p.key, buf);
+    put_bytes(&p.value, buf);
+    buf.put_i64_le(p.lease);
+    let flags = (p.prev_kv as u8) | ((p.ignore_value as u8) << 1) | ((p.ignore_lease as u8) << 2);
+    buf.put_u8(flags);
+}
+
+fn encode_del(d: &DeleteRangeCmd, buf: &mut BytesMut) {
+    put_bytes(&d.key, buf);
+    put_bytes(&d.range_end, buf);
+    buf.put_u8(d.prev_kv as u8);
+}
+
+fn encode_range(r: &RangeCmd, buf: &mut BytesMut) {
+    put_bytes(&r.key, buf);
+    put_bytes(&r.range_end, buf);
+    buf.put_i64_le(r.limit);
+    buf.put_i64_le(r.revision);
+    buf.put_i32_le(r.sort_order);
+    buf.put_i32_le(r.sort_target);
+    let flags = (r.keys_only as u8) | ((r.count_only as u8) << 1);
+    buf.put_u8(flags);
+    buf.put_i64_le(r.min_mod_revision);
+    buf.put_i64_le(r.max_mod_revision);
+    buf.put_i64_le(r.min_create_revision);
+    buf.put_i64_le(r.max_create_revision);
+}
+
+fn encode_txn(t: &TxnCmd, buf: &mut BytesMut) {
+    buf.put_u32_le(t.compare.len() as u32);
+    for c in &t.compare {
+        buf.put_u8(c.op as u8);
+        put_bytes(&c.key, buf);
+        put_bytes(&c.range_end, buf);
+        match &c.target {
+            CompareTargetValue::Version(v) => {
+                buf.put_u8(0);
+                buf.put_i64_le(*v);
+            }
+            CompareTargetValue::CreateRevision(v) => {
+                buf.put_u8(1);
+                buf.put_i64_le(*v);
+            }
+            CompareTargetValue::ModRevision(v) => {
+                buf.put_u8(2);
+                buf.put_i64_le(*v);
+            }
+            CompareTargetValue::Value(v) => {
+                buf.put_u8(3);
+                put_bytes(v, buf);
+            }
+            CompareTargetValue::Lease(v) => {
+                buf.put_u8(4);
+                buf.put_i64_le(*v);
+            }
+        }
+    }
+    encode_txn_ops(&t.success, buf);
+    encode_txn_ops(&t.failure, buf);
+}
+
+fn encode_txn_ops(ops: &[TxnOp], buf: &mut BytesMut) {
+    buf.put_u32_le(ops.len() as u32);
+    for op in ops {
+        match op {
+            TxnOp::Range(r) => {
+                buf.put_u8(0);
+                encode_range(r, buf);
+            }
+            TxnOp::Put(p) => {
+                buf.put_u8(1);
+                encode_put(p, buf);
+            }
+            TxnOp::DeleteRange(d) => {
+                buf.put_u8(2);
+                encode_del(d, buf);
+            }
+            TxnOp::Txn(nested) => {
+                buf.put_u8(3);
+                encode_txn(nested, buf);
+            }
+        }
+    }
+}
+
+struct Cursor {
+    data: Bytes,
+    pos: usize,
+}
+
+impl Cursor {
+    fn new(data: Bytes) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn get_u8(&mut self) -> Result<u8> {
+        if self.pos >= self.data.len() {
+            return Err(MvccError::Codec("unexpected eof reading u8".into()));
+        }
+        let v = self.data[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+
+    fn get_u32(&mut self) -> Result<u32> {
+        if self.pos + 4 > self.data.len() {
+            return Err(MvccError::Codec("unexpected eof reading u32".into()));
+        }
+        let v = u32::from_le_bytes(
+            self.data[self.pos..self.pos + 4]
+                .try_into()
+                .unwrap_or([0; 4]),
+        );
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn get_i32(&mut self) -> Result<i32> {
+        Ok(self.get_u32()? as i32)
+    }
+
+    fn get_i64(&mut self) -> Result<i64> {
+        if self.pos + 8 > self.data.len() {
+            return Err(MvccError::Codec("unexpected eof reading i64".into()));
+        }
+        let v = i64::from_le_bytes(
+            self.data[self.pos..self.pos + 8]
+                .try_into()
+                .unwrap_or([0; 8]),
+        );
+        self.pos += 8;
+        Ok(v)
+    }
+
+    /// Zero-copy slice out of the backing `Bytes`!
+    fn get_bytes(&mut self) -> Result<Bytes> {
+        let len = self.get_u32()? as usize;
+        if self.pos + len > self.data.len() {
+            return Err(MvccError::Codec("unexpected eof reading bytes".into()));
+        }
+        let slice = self.data.slice(self.pos..self.pos + len);
+        self.pos += len;
+        Ok(slice)
+    }
+}
+
+fn decode_put(cur: &mut Cursor) -> Result<PutCmd> {
+    let key = cur.get_bytes()?;
+    let value = cur.get_bytes()?;
+    let lease = cur.get_i64()?;
+    let flags = cur.get_u8()?;
+    Ok(PutCmd {
+        key,
+        value,
+        lease,
+        prev_kv: (flags & 1) != 0,
+        ignore_value: (flags & 2) != 0,
+        ignore_lease: (flags & 4) != 0,
+    })
+}
+
+fn decode_del(cur: &mut Cursor) -> Result<DeleteRangeCmd> {
+    let key = cur.get_bytes()?;
+    let range_end = cur.get_bytes()?;
+    let prev_kv = cur.get_u8()? != 0;
+    Ok(DeleteRangeCmd {
+        key,
+        range_end,
+        prev_kv,
+    })
+}
+
+fn decode_range(cur: &mut Cursor) -> Result<RangeCmd> {
+    let key = cur.get_bytes()?;
+    let range_end = cur.get_bytes()?;
+    let limit = cur.get_i64()?;
+    let revision = cur.get_i64()?;
+    let sort_order = cur.get_i32()?;
+    let sort_target = cur.get_i32()?;
+    let flags = cur.get_u8()?;
+    let min_mod_revision = cur.get_i64()?;
+    let max_mod_revision = cur.get_i64()?;
+    let min_create_revision = cur.get_i64()?;
+    let max_create_revision = cur.get_i64()?;
+    Ok(RangeCmd {
+        key,
+        range_end,
+        limit,
+        revision,
+        sort_order,
+        sort_target,
+        keys_only: (flags & 1) != 0,
+        count_only: (flags & 2) != 0,
+        min_mod_revision,
+        max_mod_revision,
+        min_create_revision,
+        max_create_revision,
+    })
+}
+
+fn decode_txn(cur: &mut Cursor) -> Result<TxnCmd> {
+    let cmp_len = cur.get_u32()? as usize;
+    let mut compare = Vec::with_capacity(cmp_len);
+    for _ in 0..cmp_len {
+        let op = CompareOp::from_i32(cur.get_u8()? as i32);
+        let key = cur.get_bytes()?;
+        let range_end = cur.get_bytes()?;
+        let target = match cur.get_u8()? {
+            0 => CompareTargetValue::Version(cur.get_i64()?),
+            1 => CompareTargetValue::CreateRevision(cur.get_i64()?),
+            2 => CompareTargetValue::ModRevision(cur.get_i64()?),
+            3 => CompareTargetValue::Value(cur.get_bytes()?),
+            4 => CompareTargetValue::Lease(cur.get_i64()?),
+            t => return Err(MvccError::Codec(format!("unknown compare target {t}"))),
+        };
+        compare.push(CompareCmd {
+            op,
+            key,
+            range_end,
+            target,
+        });
+    }
+    let success = decode_txn_ops(cur)?;
+    let failure = decode_txn_ops(cur)?;
+    Ok(TxnCmd {
+        compare,
+        success,
+        failure,
+    })
+}
+
+fn decode_txn_ops(cur: &mut Cursor) -> Result<Vec<TxnOp>> {
+    let n = cur.get_u32()? as usize;
+    let mut ops = Vec::with_capacity(n);
+    for _ in 0..n {
+        match cur.get_u8()? {
+            0 => ops.push(TxnOp::Range(decode_range(cur)?)),
+            1 => ops.push(TxnOp::Put(decode_put(cur)?)),
+            2 => ops.push(TxnOp::DeleteRange(decode_del(cur)?)),
+            3 => ops.push(TxnOp::Txn(decode_txn(cur)?)),
+            t => return Err(MvccError::Codec(format!("unknown txn op tag {t}"))),
+        }
+    }
+    Ok(ops)
+}
+
+/// Output of a `Range` query.
+#[derive(Debug, Clone)]
+pub struct RangeOutput {
+    pub revision: i64,
+    pub kvs: Vec<StoredKv>,
+    pub more: bool,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PutOutput {
+    pub revision: i64,
+    pub prev_kv: Option<StoredKv>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeleteRangeOutput {
+    pub revision: i64,
+    pub deleted: i64,
+    pub prev_kvs: Vec<StoredKv>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TxnOpResult {
+    Range(RangeOutput),
+    Put(PutOutput),
+    DeleteRange(DeleteRangeOutput),
+    Txn(TxnOutput),
+}
+
+#[derive(Debug, Clone)]
+pub struct TxnOutput {
+    pub revision: i64,
+    pub succeeded: bool,
+    pub responses: Vec<TxnOpResult>,
+}
+
+#[derive(Debug, Clone)]
+pub enum CommandResult {
+    Put(PutOutput),
+    DeleteRange(DeleteRangeOutput),
+    Txn(TxnOutput),
+    Compact { revision: i64 },
+    LeaseGrant { id: i64, ttl: i64, revision: i64 },
+    LeaseRevoke { revision: i64 },
+    Noop { revision: i64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyOutput {
+    pub revision: i64,
+    pub result: CommandResult,
+    pub events: SmallVec<[MvccEvent; 2]>,
+}

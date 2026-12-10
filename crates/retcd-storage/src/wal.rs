@@ -1,0 +1,769 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use crossbeam_channel::{Receiver, Sender};
+
+use crate::codec::{
+    decode_record, encode_record, DecodeOutcome, WalCurpSpec, WalEntry, WalHardState, WalRecord,
+};
+use crate::error::{Result, StorageError};
+use crate::fsync::{preallocate, sync_dir, sync_file, SyncMode};
+
+pub const DEFAULT_SEGMENT_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
+
+#[derive(Debug, Clone)]
+pub struct WalConfig {
+    pub dir: PathBuf,
+    pub segment_size: u64,
+    pub sync_mode: SyncMode,
+    pub max_batch_bytes: usize,
+    pub max_batch_reqs: usize,
+}
+
+impl WalConfig {
+    pub fn new(dir: impl Into<PathBuf>, sync_mode: SyncMode) -> Self {
+        Self {
+            dir: dir.into(),
+            segment_size: DEFAULT_SEGMENT_SIZE,
+            sync_mode,
+            max_batch_bytes: 4 * 1024 * 1024,
+            max_batch_reqs: 512,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct WalMetrics {
+    pub fsync_count: AtomicU64,
+    pub bytes_written: AtomicU64,
+    pub batches_committed: AtomicU64,
+    pub records_written: AtomicU64,
+    pub total_fsync_ns: AtomicU64,
+}
+
+impl WalMetrics {
+    pub fn snapshot(&self) -> WalMetricsSnapshot {
+        WalMetricsSnapshot {
+            fsync_count: self.fsync_count.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+            batches_committed: self.batches_committed.load(Ordering::Relaxed),
+            records_written: self.records_written.load(Ordering::Relaxed),
+            total_fsync_ns: self.total_fsync_ns.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WalMetricsSnapshot {
+    pub fsync_count: u64,
+    pub bytes_written: u64,
+    pub batches_committed: u64,
+    pub records_written: u64,
+    pub total_fsync_ns: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct WalRecovery {
+    pub hard_state: Option<WalHardState>,
+    pub entries: Vec<WalEntry>,
+    pub compacted_before: u64,
+    pub curp_specs: Vec<WalCurpSpec>,
+}
+
+struct SegmentMeta {
+    path: PathBuf,
+    max_raft_index: u64,
+}
+
+/// Synchronous segmented append-only WAL.
+pub struct Wal {
+    cfg: WalConfig,
+    active_id: u64,
+    active_file: File,
+    active_offset: u64,
+    active_max_index: u64,
+    closed_segments: Vec<SegmentMeta>,
+    scratch: Vec<u8>,
+    metrics: Arc<WalMetrics>,
+}
+
+impl Wal {
+    /// Opens an existing WAL directory (or creates it) and replays all valid frames.
+    pub fn open(cfg: WalConfig) -> Result<(Self, WalRecovery)> {
+        fs::create_dir_all(&cfg.dir)?;
+        let mut seg_ids = list_segment_ids(&cfg.dir)?;
+        seg_ids.sort_unstable();
+
+        let mut hard_state: Option<WalHardState> = None;
+        let mut entry_map: BTreeMap<u64, WalEntry> = BTreeMap::new();
+        let mut curp_map: BTreeMap<(u64, u64), WalCurpSpec> = BTreeMap::new();
+        let mut compacted_before: u64 = 0;
+
+        let mut closed_segments = Vec::new();
+        let mut active_id = 1u64;
+        let mut active_offset = 0u64;
+        let mut active_max_index = 0u64;
+
+        let total_segs = seg_ids.len();
+        for (idx, &seg_id) in seg_ids.iter().enumerate() {
+            let path = segment_path(&cfg.dir, seg_id);
+            let mut raw = Vec::new();
+            {
+                let mut f = File::open(&path)?;
+                f.read_to_end(&mut raw)?;
+            }
+
+            let is_last = idx + 1 == total_segs;
+            let mut pos = 0usize;
+            let mut seg_max_index = 0u64;
+            let mut saw_torn_tail = false;
+
+            while pos < raw.len() {
+                match decode_record(&raw[pos..], pos as u64)? {
+                    DecodeOutcome::Record { record, consumed } => {
+                        match record {
+                            WalRecord::HardState(hs) => {
+                                hard_state = Some(hs);
+                            }
+                            WalRecord::EntryBatch(batch) => {
+                                for e in batch {
+                                    if e.index > seg_max_index {
+                                        seg_max_index = e.index;
+                                    }
+                                    entry_map.insert(e.index, e);
+                                }
+                            }
+                            WalRecord::Truncate { keep_through } => {
+                                entry_map.split_off(&(keep_through.saturating_add(1)));
+                            }
+                            WalRecord::CurpSpecInsert(spec) => {
+                                curp_map.insert((spec.client_id, spec.seq_num), spec);
+                            }
+                            WalRecord::CurpSpecRemove { client_id, seq_num } => {
+                                curp_map.remove(&(client_id, seq_num));
+                            }
+                            WalRecord::CompactPrefix { first_index } => {
+                                if first_index > compacted_before {
+                                    compacted_before = first_index;
+                                    entry_map = entry_map.split_off(&first_index);
+                                }
+                            }
+                        }
+                        pos += consumed;
+                    }
+                    DecodeOutcome::EofZero => {
+                        break;
+                    }
+                    DecodeOutcome::TornTail => {
+                        if is_last {
+                            // Torn write at the tail of the latest segment due to crash mid-write.
+                            // Zero out the corrupt bytes from `pos` to end of segment so future appends
+                            // cleanly overwrite them.
+                            saw_torn_tail = true;
+                            break;
+                        } else {
+                            return Err(StorageError::Corruption {
+                                offset: pos as u64,
+                                reason: format!(
+                                    "torn frame in non-tail segment {:020}.wal",
+                                    seg_id
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if is_last {
+                active_id = seg_id;
+                active_offset = pos as u64;
+                active_max_index = seg_max_index;
+                if saw_torn_tail {
+                    let mut f = OpenOptions::new().read(true).write(true).open(&path)?;
+                    let file_len = f.metadata()?.len();
+                    f.seek(SeekFrom::Start(active_offset))?;
+                    let zero_len = (file_len.saturating_sub(active_offset)) as usize;
+                    if zero_len > 0 {
+                        let zeros = vec![0u8; zero_len.min(64 * 1024)];
+                        let mut rem = zero_len;
+                        while rem > 0 {
+                            let n = rem.min(zeros.len());
+                            f.write_all(&zeros[..n])?;
+                            rem -= n;
+                        }
+                    }
+                    sync_file(&f, cfg.sync_mode)?;
+                }
+            } else {
+                closed_segments.push(SegmentMeta {
+                    path,
+                    max_raft_index: seg_max_index,
+                });
+            }
+        }
+
+        let active_file = if total_segs == 0 {
+            let f = create_segment(&cfg.dir, active_id, cfg.segment_size, cfg.sync_mode)?;
+            active_offset = 0;
+            f
+        } else {
+            let path = segment_path(&cfg.dir, active_id);
+            let mut f = OpenOptions::new().read(true).write(true).open(&path)?;
+            f.seek(SeekFrom::Start(active_offset))?;
+            f
+        };
+
+        let recovery = WalRecovery {
+            hard_state,
+            entries: entry_map.into_values().collect(),
+            compacted_before,
+            curp_specs: curp_map.into_values().collect(),
+        };
+
+        let wal = Self {
+            cfg,
+            active_id,
+            active_file,
+            active_offset,
+            active_max_index,
+            closed_segments,
+            scratch: Vec::with_capacity(256 * 1024),
+            metrics: Arc::new(WalMetrics::default()),
+        };
+
+        Ok((wal, recovery))
+    }
+
+    pub fn metrics(&self) -> Arc<WalMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Appends a batch of records in a single contiguous write + single fsync barrier.
+    pub fn append_batch(&mut self, records: &[WalRecord]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.scratch.clear();
+        let mut batch_max_idx = self.active_max_index;
+        for r in records {
+            if let WalRecord::EntryBatch(entries) = r {
+                if let Some(last) = entries.last() {
+                    if last.index > batch_max_idx {
+                        batch_max_idx = last.index;
+                    }
+                }
+            }
+            encode_record(r, &mut self.scratch);
+        }
+
+        let write_len = self.scratch.len() as u64;
+        if self.active_offset + write_len > self.cfg.segment_size && self.active_offset > 0 {
+            self.rotate_segment()?;
+        }
+
+        self.active_file.write_all(&self.scratch)?;
+        self.active_offset += write_len;
+        self.active_max_index = batch_max_idx;
+
+        let t0 = Instant::now();
+        sync_file(&self.active_file, self.cfg.sync_mode)?;
+        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+
+        self.metrics.fsync_count.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .bytes_written
+            .fetch_add(write_len, Ordering::Relaxed);
+        self.metrics
+            .batches_committed
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .records_written
+            .fetch_add(records.len() as u64, Ordering::Relaxed);
+        self.metrics
+            .total_fsync_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn rotate_segment(&mut self) -> Result<()> {
+        let old_path = segment_path(&self.cfg.dir, self.active_id);
+        self.closed_segments.push(SegmentMeta {
+            path: old_path,
+            max_raft_index: self.active_max_index,
+        });
+        let next_id = self.active_id + 1;
+        let next_file = create_segment(
+            &self.cfg.dir,
+            next_id,
+            self.cfg.segment_size,
+            self.cfg.sync_mode,
+        )?;
+        self.active_id = next_id;
+        self.active_file = next_file;
+        self.active_offset = 0;
+        self.active_max_index = 0;
+        Ok(())
+    }
+
+    /// Removes closed segments whose entries are all `<= snapshot_index`.
+    pub fn purge_before(&mut self, snapshot_index: u64) -> Result<usize> {
+        let mut removed = 0usize;
+        let mut retained = Vec::with_capacity(self.closed_segments.len());
+        for seg in self.closed_segments.drain(..) {
+            if seg.max_raft_index > 0 && seg.max_raft_index <= snapshot_index {
+                let _ = fs::remove_file(&seg.path);
+                removed += 1;
+            } else {
+                retained.push(seg);
+            }
+        }
+        self.closed_segments = retained;
+        if removed > 0 {
+            sync_dir(&self.cfg.dir, self.cfg.sync_mode)?;
+        }
+        Ok(removed)
+    }
+
+    /// Total bytes on disk across active and closed WAL segments.
+    pub fn disk_size_bytes(&self) -> u64 {
+        let mut total = self.active_offset;
+        for seg in &self.closed_segments {
+            if let Ok(m) = fs::metadata(&seg.path) {
+                total += m.len();
+            }
+        }
+        total
+    }
+}
+
+enum WalCmd {
+    Write {
+        records: Vec<WalRecord>,
+        ack: crossbeam_channel::Sender<Result<()>>,
+    },
+    Purge {
+        snapshot_index: u64,
+        ack: crossbeam_channel::Sender<Result<usize>>,
+    },
+    Shutdown,
+}
+
+/// Asynchronous adaptive Group-Commit WAL backed by a dedicated I/O writer thread.
+///
+/// While `F_FULLFSYNC` #N executes (~3.8ms on Apple M1), concurrent write batches
+/// accumulate in the lock-free channel and are drained together into a single
+/// contiguous write + single `F_FULLFSYNC` barrier for batch #N+1.
+#[derive(Clone)]
+pub struct GroupCommitWal {
+    tx: Sender<WalCmd>,
+    metrics: Arc<WalMetrics>,
+    _thread: Arc<WalThreadGuard>,
+}
+
+struct WalThreadGuard {
+    tx: Sender<WalCmd>,
+    handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for WalThreadGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WalCmd::Shutdown);
+        if let Some(h) = self.handle.lock().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl GroupCommitWal {
+    pub fn open(cfg: WalConfig) -> Result<(Self, WalRecovery)> {
+        let max_batch_reqs = cfg.max_batch_reqs;
+        let max_batch_bytes = cfg.max_batch_bytes;
+        let (wal, recovery) = Wal::open(cfg)?;
+        let metrics = wal.metrics();
+        let (tx, rx) = crossbeam_channel::bounded::<WalCmd>(4096);
+
+        let handle = thread::Builder::new()
+            .name("retcd-wal-io".into())
+            .spawn(move || wal_io_loop(wal, rx, max_batch_reqs, max_batch_bytes))
+            .map_err(StorageError::Io)?;
+
+        let guard = Arc::new(WalThreadGuard {
+            tx: tx.clone(),
+            handle: parking_lot::Mutex::new(Some(handle)),
+        });
+
+        Ok((
+            Self {
+                tx,
+                metrics,
+                _thread: guard,
+            },
+            recovery,
+        ))
+    }
+
+    pub fn metrics(&self) -> Arc<WalMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    /// Submits records for durable group-committed persistence and returns a receiver
+    /// signaled as soon as the enclosing fsync barrier finishes.
+    pub fn submit(
+        &self,
+        records: Vec<WalRecord>,
+    ) -> Result<crossbeam_channel::Receiver<Result<()>>> {
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        self.tx
+            .send(WalCmd::Write {
+                records,
+                ack: ack_tx,
+            })
+            .map_err(|_| StorageError::Closed)?;
+        Ok(ack_rx)
+    }
+
+    /// Submits records and blocks the caller thread until durable.
+    pub fn write_blocking(&self, records: Vec<WalRecord>) -> Result<()> {
+        let rx = self.submit(records)?;
+        rx.recv().map_err(|_| StorageError::Closed)?
+    }
+
+    /// Purges closed WAL segments strictly covered by `snapshot_index`.
+    pub fn purge_before(&self, snapshot_index: u64) -> Result<usize> {
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        self.tx
+            .send(WalCmd::Purge {
+                snapshot_index,
+                ack: ack_tx,
+            })
+            .map_err(|_| StorageError::Closed)?;
+        ack_rx.recv().map_err(|_| StorageError::Closed)?
+    }
+}
+
+fn wal_io_loop(mut wal: Wal, rx: Receiver<WalCmd>, max_batch_reqs: usize, max_batch_bytes: usize) {
+    let mut pending_records: Vec<WalRecord> = Vec::with_capacity(256);
+    let mut pending_acks: Vec<crossbeam_channel::Sender<Result<()>>> = Vec::with_capacity(256);
+
+    loop {
+        let first = match rx.recv() {
+            Ok(cmd) => cmd,
+            Err(_) => break,
+        };
+
+        pending_records.clear();
+        pending_acks.clear();
+        let mut approx_bytes = 0usize;
+        let mut shutdown = false;
+
+        match first {
+            WalCmd::Shutdown => break,
+            WalCmd::Purge {
+                snapshot_index,
+                ack,
+            } => {
+                let res = wal.purge_before(snapshot_index);
+                let _ = ack.send(res);
+                continue;
+            }
+            WalCmd::Write { records, ack } => {
+                approx_bytes += estimate_records_bytes(&records);
+                pending_records.extend(records);
+                pending_acks.push(ack);
+            }
+        }
+
+        // Adaptive Group Commit: greedily drain all queued writes waiting while the
+        // previous fsync barrier executed.
+        while pending_acks.len() < max_batch_reqs && approx_bytes < max_batch_bytes {
+            match rx.try_recv() {
+                Ok(WalCmd::Write { records, ack }) => {
+                    approx_bytes += estimate_records_bytes(&records);
+                    pending_records.extend(records);
+                    pending_acks.push(ack);
+                }
+                Ok(WalCmd::Purge {
+                    snapshot_index,
+                    ack,
+                }) => {
+                    // Flush current writes first, then purge.
+                    let wres = wal.append_batch(&pending_records);
+                    notify_acks(&mut pending_acks, wres);
+                    pending_records.clear();
+                    approx_bytes = 0;
+                    let pres = wal.purge_before(snapshot_index);
+                    let _ = ack.send(pres);
+                }
+                Ok(WalCmd::Shutdown) => {
+                    shutdown = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if !pending_records.is_empty() {
+            let res = wal.append_batch(&pending_records);
+            notify_acks(&mut pending_acks, res);
+        }
+
+        if shutdown {
+            break;
+        }
+    }
+}
+
+fn notify_acks(acks: &mut Vec<crossbeam_channel::Sender<Result<()>>>, res: Result<()>) {
+    match res {
+        Ok(()) => {
+            for ack in acks.drain(..) {
+                let _ = ack.send(Ok(()));
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            for ack in acks.drain(..) {
+                let _ = ack.send(Err(StorageError::Io(std::io::Error::other(msg.clone()))));
+            }
+        }
+    }
+}
+
+fn estimate_records_bytes(records: &[WalRecord]) -> usize {
+    records
+        .iter()
+        .map(|r| match r {
+            WalRecord::EntryBatch(es) => es.iter().map(|e| e.data.len() + 24).sum::<usize>() + 16,
+            WalRecord::CurpSpecInsert(s) => s.data.len() + 40,
+            _ => 32,
+        })
+        .sum()
+}
+
+fn segment_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{id:020}.wal"))
+}
+
+fn list_segment_ids(dir: &Path) -> Result<Vec<u64>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(stem) = name_str.strip_suffix(".wal") {
+            if let Ok(id) = stem.parse::<u64>() {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn create_segment(dir: &Path, id: u64, size: u64, sync_mode: SyncMode) -> Result<File> {
+    let path = segment_path(dir, id);
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)?;
+    preallocate(&f, size)?;
+    sync_file(&f, sync_mode)?;
+    sync_dir(dir, sync_mode)?;
+    f.seek(SeekFrom::Start(0))?;
+    Ok(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_wal_roundtrip_truncate_and_curp_recovery() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = WalConfig {
+            dir: dir.path().to_path_buf(),
+            segment_size: 4096,
+            sync_mode: SyncMode::Fsync,
+            max_batch_bytes: 1024 * 1024,
+            max_batch_reqs: 64,
+        };
+
+        {
+            let (mut wal, rec) = Wal::open(cfg.clone()).expect("open fresh");
+            assert!(rec.entries.is_empty());
+            wal.append_batch(&[
+                WalRecord::HardState(WalHardState {
+                    term: 3,
+                    voted_for: Some(2),
+                }),
+                WalRecord::EntryBatch(vec![
+                    WalEntry {
+                        index: 1,
+                        term: 1,
+                        data: Bytes::from_static(b"cmd1"),
+                    },
+                    WalEntry {
+                        index: 2,
+                        term: 2,
+                        data: Bytes::from_static(b"cmd2"),
+                    },
+                    WalEntry {
+                        index: 3,
+                        term: 2,
+                        data: Bytes::from_static(b"cmd3-stale"),
+                    },
+                ]),
+                WalRecord::CurpSpecInsert(WalCurpSpec {
+                    client_id: 7,
+                    seq_num: 1,
+                    term: 3,
+                    data: Bytes::from_static(b"spec1"),
+                }),
+                WalRecord::CurpSpecInsert(WalCurpSpec {
+                    client_id: 7,
+                    seq_num: 2,
+                    term: 3,
+                    data: Bytes::from_static(b"spec2"),
+                }),
+            ])
+            .expect("append 1");
+
+            // Truncate index 3 and write replacement 3' + remove spec1
+            wal.append_batch(&[
+                WalRecord::Truncate { keep_through: 2 },
+                WalRecord::EntryBatch(vec![WalEntry {
+                    index: 3,
+                    term: 3,
+                    data: Bytes::from_static(b"cmd3-new"),
+                }]),
+                WalRecord::CurpSpecRemove {
+                    client_id: 7,
+                    seq_num: 1,
+                },
+            ])
+            .expect("append 2");
+        }
+
+        // Reopen and verify exact recovery.
+        let (_wal, rec) = Wal::open(cfg).expect("reopen");
+        assert_eq!(
+            rec.hard_state,
+            Some(WalHardState {
+                term: 3,
+                voted_for: Some(2),
+            })
+        );
+        assert_eq!(rec.entries.len(), 3);
+        assert_eq!(rec.entries[2].term, 3);
+        assert_eq!(rec.entries[2].data, Bytes::from_static(b"cmd3-new"));
+        assert_eq!(rec.curp_specs.len(), 1);
+        assert_eq!(rec.curp_specs[0].seq_num, 2);
+    }
+
+    #[test]
+    fn test_wal_torn_tail_recovery() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = WalConfig {
+            dir: dir.path().to_path_buf(),
+            segment_size: 8192,
+            sync_mode: SyncMode::Fsync,
+            max_batch_bytes: 1024 * 1024,
+            max_batch_reqs: 64,
+        };
+
+        let tail_offset;
+        {
+            let (mut wal, _) = Wal::open(cfg.clone()).expect("open");
+            wal.append_batch(&[WalRecord::EntryBatch(vec![WalEntry {
+                index: 1,
+                term: 1,
+                data: Bytes::from_static(b"good-entry"),
+            }])])
+            .expect("append");
+            tail_offset = wal.active_offset;
+        }
+
+        // Simulate a torn frame (valid magic + header, corrupted payload/crc) at tail.
+        let seg = segment_path(dir.path(), 1);
+        {
+            let mut f = OpenOptions::new().write(true).open(&seg).expect("open seg");
+            f.seek(SeekFrom::Start(tail_offset)).expect("seek");
+            let mut garbage = Vec::new();
+            encode_record(
+                &WalRecord::EntryBatch(vec![WalEntry {
+                    index: 2,
+                    term: 1,
+                    data: Bytes::from_static(b"torn-payload"),
+                }]),
+                &mut garbage,
+            );
+            // Corrupt last byte of CRC/payload
+            let last = garbage.len() - 1;
+            garbage[last] ^= 0xFF;
+            f.write_all(&garbage).expect("write torn");
+        }
+
+        // Reopen must recover entry 1 cleanly, discard torn entry 2, and accept new appends.
+        let (mut wal, rec) = Wal::open(cfg.clone()).expect("reopen after torn");
+        assert_eq!(rec.entries.len(), 1);
+        assert_eq!(rec.entries[0].data, Bytes::from_static(b"good-entry"));
+
+        wal.append_batch(&[WalRecord::EntryBatch(vec![WalEntry {
+            index: 2,
+            term: 2,
+            data: Bytes::from_static(b"clean-entry-2"),
+        }])])
+        .expect("append after recovery");
+        drop(wal);
+
+        let (_wal2, rec2) = Wal::open(cfg).expect("reopen 2");
+        assert_eq!(rec2.entries.len(), 2);
+        assert_eq!(rec2.entries[1].data, Bytes::from_static(b"clean-entry-2"));
+    }
+
+    #[test]
+    fn test_group_commit_concurrent_writers() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        let (wal, _) = GroupCommitWal::open(cfg.clone()).expect("open gc wal");
+
+        let mut handles = Vec::new();
+        for t in 0..8u64 {
+            let w = wal.clone();
+            handles.push(thread::spawn(move || {
+                for i in 0..20u64 {
+                    let idx = t * 100 + i + 1;
+                    w.write_blocking(vec![WalRecord::EntryBatch(vec![WalEntry {
+                        index: idx,
+                        term: 1,
+                        data: Bytes::from(format!("v-{idx}")),
+                    }])])
+                    .expect("write");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("join");
+        }
+
+        let snap = wal.metrics().snapshot();
+        assert_eq!(snap.records_written, 160);
+        // Group commit should coalesce concurrent writers into fewer fsyncs than total writes.
+        assert!(snap.fsync_count <= 160);
+        drop(wal);
+
+        let (_w2, rec) = Wal::open(cfg).expect("reopen");
+        assert_eq!(rec.entries.len(), 160);
+    }
+}

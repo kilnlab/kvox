@@ -1,0 +1,29 @@
+[package]
+name = "retcd-bench"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "retcd-bench"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures.workspace = true
+hdrhistogram.workspace = true
+prost.workspace = true
+rand.workspace = true
+retcd-client = { path = "../retcd-client" }
+retcd-proto = { path = "../retcd-proto" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

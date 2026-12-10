@@ -1,0 +1,734 @@
+mod fast_h2;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use clap::{Parser, Subcommand};
+use fast_h2::{run_pipelined_h2_conn, PreEncodedHeaders};
+use hdrhistogram::Histogram;
+use prost::Message;
+use rand::rngs::SmallRng;
+use rand::{Rng, SeedableRng};
+use retcd_client::RetcdClient;
+use retcd_proto::etcdserverpb;
+use retcd_proto::etcdserverpb::kv_client::KvClient;
+use retcd_proto::etcdserverpb::maintenance_client::MaintenanceClient;
+use retcd_proto::etcdserverpb::watch_client::WatchClient;
+use serde::Serialize;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
+use tonic::transport::{Channel, Endpoint};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "retcd-bench",
+    about = "Unified etcd v3 / retcd CURP benchmark harness"
+)]
+struct Cli {
+    /// Comma-separated gRPC endpoints (e.g. 127.0.0.1:2379,127.0.0.1:22379,127.0.0.1:32379)
+    #[arg(long, default_value = "127.0.0.1:2379")]
+    endpoints: String,
+
+    /// Number of HTTP/2 TCP connections in pool.
+    #[arg(long, default_value_t = 16)]
+    conns: usize,
+
+    /// Total concurrent async client workers (streams in flight).
+    #[arg(long, default_value_t = 128)]
+    clients: usize,
+
+    /// Warm-up duration in seconds (excluded from reported metrics).
+    #[arg(long, default_value_t = 2)]
+    warmup_secs: u64,
+
+    /// Steady-state measurement duration in seconds.
+    #[arg(long, default_value_t = 5)]
+    duration_secs: u64,
+
+    /// Output JSON summary line in addition to human summary.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+
+    #[command(subcommand)]
+    cmd: BenchCmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum BenchCmd {
+    /// Linearizable (or serializable) Range read benchmark.
+    Range {
+        #[arg(long, default_value_t = 1000)]
+        key_space: u64,
+        #[arg(long, default_value_t = 64)]
+        val_size: usize,
+        #[arg(long, default_value_t = false)]
+        serializable: bool,
+    },
+    /// High-concurrency Put write benchmark.
+    Put {
+        #[arg(long, default_value_t = 1000)]
+        key_space: u64,
+        #[arg(long, default_value_t = 64)]
+        val_size: usize,
+    },
+    /// Mixed 80% Linearizable Range / 20% Put benchmark.
+    Mixed {
+        #[arg(long, default_value_t = 1000)]
+        key_space: u64,
+        #[arg(long, default_value_t = 64)]
+        val_size: usize,
+        #[arg(long, default_value_t = 20)]
+        write_pct: u32,
+    },
+    /// Concurrent Txn Compare-And-Swap benchmark.
+    TxnCas {
+        #[arg(long, default_value_t = 128)]
+        key_space: u64,
+        #[arg(long, default_value_t = 64)]
+        val_size: usize,
+    },
+    /// High-fanout Watch delivery latency & throughput benchmark.
+    WatchFanout {
+        #[arg(long, default_value_t = 200)]
+        watchers: usize,
+        #[arg(long, default_value_t = 200)]
+        puts: usize,
+    },
+    /// WAN (30-50ms RTT) non-conflicting write benchmark: 2-RTT Raft vs 1-RTT CURP.
+    WanWrite {
+        /// One-way WAN latency in ms between regions (e.g. 20ms one-way = 40ms RTT).
+        #[arg(long, default_value_t = 20)]
+        one_way_ms: u64,
+        /// Mode: `curp` (1-RTT fast path) or `raft` (standard etcd v3 Put from remote region).
+        #[arg(long, default_value = "curp")]
+        mode: String,
+        /// Number of sequential/low-concurrency operations per worker.
+        #[arg(long, default_value_t = 40)]
+        ops_per_client: usize,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct BenchSummary {
+    workload: String,
+    ops: u64,
+    errors: u64,
+    duration_secs: f64,
+    qps: f64,
+    avg_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    p999_ms: f64,
+    fast_path_pct: Option<f64>,
+}
+
+fn parse_endpoints(s: &str) -> Vec<String> {
+    s.split(',')
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+async fn connect_pool(endpoints: &[String], conns: usize) -> anyhow::Result<Vec<Channel>> {
+    let mut pool = Vec::with_capacity(conns);
+    for i in 0..conns {
+        let ep = &endpoints[i % endpoints.len()];
+        let uri = if ep.starts_with("http://") || ep.starts_with("https://") {
+            ep.clone()
+        } else {
+            format!("http://{ep}")
+        };
+        let ch = Endpoint::from_shared(uri)?
+            .tcp_nodelay(true)
+            .initial_connection_window_size(16 * 1024 * 1024)
+            .initial_stream_window_size(4 * 1024 * 1024)
+            .connect()
+            .await?;
+        pool.push(ch);
+    }
+    Ok(pool)
+}
+
+async fn seed_keys(ch: Channel, key_space: u64, val_size: usize) -> anyhow::Result<()> {
+    let val = Bytes::from(vec![b'x'; val_size]);
+    let mut futs = Vec::new();
+    let batch_size = 64usize;
+    for k in 0..key_space {
+        let mut kv = KvClient::new(ch.clone());
+        let key = Bytes::from(format!("bench/key/{k:08}"));
+        let v = val.clone();
+        futs.push(tokio::spawn(async move {
+            kv.put(etcdserverpb::PutRequest {
+                key,
+                value: v,
+                ..Default::default()
+            })
+            .await
+        }));
+        if futs.len() >= batch_size {
+            for f in futs.drain(..) {
+                f.await??;
+            }
+        }
+    }
+    for f in futs {
+        f.await??;
+    }
+    Ok(())
+}
+
+fn build_summary(
+    workload: &str,
+    hist: &Histogram<u64>,
+    errors: u64,
+    elapsed: Duration,
+    fast_path_pct: Option<f64>,
+) -> BenchSummary {
+    let ops = hist.len();
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    BenchSummary {
+        workload: workload.to_string(),
+        ops,
+        errors,
+        duration_secs: secs,
+        qps: (ops as f64) / secs,
+        avg_ms: hist.mean() / 1000.0,
+        p50_ms: hist.value_at_quantile(0.50) as f64 / 1000.0,
+        p95_ms: hist.value_at_quantile(0.95) as f64 / 1000.0,
+        p99_ms: hist.value_at_quantile(0.99) as f64 / 1000.0,
+        p999_ms: hist.value_at_quantile(0.999) as f64 / 1000.0,
+        fast_path_pct,
+    }
+}
+
+fn print_summary(s: &BenchSummary, as_json: bool) {
+    if as_json {
+        if let Ok(line) = serde_json::to_string(s) {
+            println!("{line}");
+        }
+        return;
+    }
+    println!(
+        "[{}] ops={} err={} dur={:.2}s QPS={:.1} avg={:.3}ms p50={:.3}ms p95={:.3}ms p99={:.3}ms p999={:.3}ms{}",
+        s.workload,
+        s.ops,
+        s.errors,
+        s.duration_secs,
+        s.qps,
+        s.avg_ms,
+        s.p50_ms,
+        s.p95_ms,
+        s.p99_ms,
+        s.p999_ms,
+        s.fast_path_pct
+            .map(|p| format!(" fast_path={p:.1}%"))
+            .unwrap_or_default()
+    );
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let endpoints = parse_endpoints(&cli.endpoints);
+
+    match cli.cmd {
+        BenchCmd::Range {
+            key_space,
+            val_size,
+            serializable,
+        } => {
+            let pool = connect_pool(&endpoints, 1).await?;
+            seed_keys(pool[0].clone(), key_space, val_size).await?;
+
+            let recording = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let payloads: Arc<Vec<Bytes>> = Arc::new(
+                (0..key_space.max(1))
+                    .map(|k| {
+                        let req = etcdserverpb::RangeRequest {
+                            key: Bytes::from(format!("bench/key/{k:08}")),
+                            serializable,
+                            ..Default::default()
+                        };
+                        Bytes::from(req.encode_to_vec())
+                    })
+                    .collect(),
+            );
+
+            let inflight_per_conn = (cli.clients / cli.conns.max(1)).max(1);
+            let mut handles = Vec::with_capacity(cli.conns);
+            for c in 0..cli.conns {
+                let ep = endpoints[c % endpoints.len()].clone();
+                let auth = ep
+                    .strip_prefix("http://")
+                    .or_else(|| ep.strip_prefix("https://"))
+                    .unwrap_or(&ep)
+                    .to_string();
+                let hdrs = Arc::new(vec![PreEncodedHeaders::new(
+                    &auth,
+                    "/etcdserverpb.KV/Range",
+                )]);
+                let rec = Arc::clone(&recording);
+                let stp = Arc::clone(&stop);
+                let ps = Arc::clone(&payloads);
+                handles.push(tokio::spawn(async move {
+                    let mut idx = (c * 17) % ps.len();
+                    run_pipelined_h2_conn(ep, hdrs, inflight_per_conn, rec, stp, move || {
+                        let p = ps[idx].clone();
+                        idx = (idx + 1) % ps.len();
+                        (0, p)
+                    })
+                    .await
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_secs(cli.warmup_secs)).await;
+            recording.store(true, Ordering::Release);
+            let t_start = Instant::now();
+            tokio::time::sleep(Duration::from_secs(cli.duration_secs)).await;
+            let elapsed = t_start.elapsed();
+            stop.store(true, Ordering::Release);
+
+            let mut total = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+            let mut err_total = 0u64;
+            for h in handles {
+                let (h1, e1) = h.await??;
+                total.add(&h1)?;
+                err_total += e1;
+            }
+            let name = if serializable {
+                "range-serializable"
+            } else {
+                "range-linearizable"
+            };
+            let s = build_summary(name, &total, err_total, elapsed, None);
+            print_summary(&s, cli.json);
+        }
+
+        BenchCmd::Put {
+            key_space,
+            val_size,
+        } => {
+            let recording = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let val = Bytes::from(vec![b'v'; val_size]);
+            let payloads: Arc<Vec<Bytes>> = Arc::new(
+                (0..key_space.max(1))
+                    .map(|k| {
+                        let req = etcdserverpb::PutRequest {
+                            key: Bytes::from(format!("bench/put/{k:08}")),
+                            value: val.clone(),
+                            ..Default::default()
+                        };
+                        Bytes::from(req.encode_to_vec())
+                    })
+                    .collect(),
+            );
+
+            let inflight_per_conn = (cli.clients / cli.conns.max(1)).max(1);
+            let mut handles = Vec::with_capacity(cli.conns);
+            for c in 0..cli.conns {
+                let ep = endpoints[c % endpoints.len()].clone();
+                let auth = ep
+                    .strip_prefix("http://")
+                    .or_else(|| ep.strip_prefix("https://"))
+                    .unwrap_or(&ep)
+                    .to_string();
+                let hdrs = Arc::new(vec![PreEncodedHeaders::new(&auth, "/etcdserverpb.KV/Put")]);
+                let rec = Arc::clone(&recording);
+                let stp = Arc::clone(&stop);
+                let ps = Arc::clone(&payloads);
+                handles.push(tokio::spawn(async move {
+                    let mut idx = (c * 17) % ps.len();
+                    run_pipelined_h2_conn(ep, hdrs, inflight_per_conn, rec, stp, move || {
+                        let p = ps[idx].clone();
+                        idx = (idx + 1) % ps.len();
+                        (0, p)
+                    })
+                    .await
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_secs(cli.warmup_secs)).await;
+            recording.store(true, Ordering::Release);
+            let t_start = Instant::now();
+            tokio::time::sleep(Duration::from_secs(cli.duration_secs)).await;
+            let elapsed = t_start.elapsed();
+            stop.store(true, Ordering::Release);
+
+            let mut total = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+            let mut err_total = 0u64;
+            for h in handles {
+                let (h1, e1) = h.await??;
+                total.add(&h1)?;
+                err_total += e1;
+            }
+            let s = build_summary("put", &total, err_total, elapsed, None);
+            print_summary(&s, cli.json);
+        }
+
+        BenchCmd::Mixed {
+            key_space,
+            val_size,
+            write_pct,
+        } => {
+            let pool = connect_pool(&endpoints, 1).await?;
+            seed_keys(pool[0].clone(), key_space, val_size).await?;
+
+            let recording = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let val = Bytes::from(vec![b'm'; val_size]);
+            let range_payloads: Arc<Vec<Bytes>> = Arc::new(
+                (0..key_space.max(1))
+                    .map(|k| {
+                        let req = etcdserverpb::RangeRequest {
+                            key: Bytes::from(format!("bench/key/{k:08}")),
+                            serializable: false,
+                            ..Default::default()
+                        };
+                        Bytes::from(req.encode_to_vec())
+                    })
+                    .collect(),
+            );
+            let put_payloads: Arc<Vec<Bytes>> = Arc::new(
+                (0..key_space.max(1))
+                    .map(|k| {
+                        let req = etcdserverpb::PutRequest {
+                            key: Bytes::from(format!("bench/key/{k:08}")),
+                            value: val.clone(),
+                            ..Default::default()
+                        };
+                        Bytes::from(req.encode_to_vec())
+                    })
+                    .collect(),
+            );
+
+            let inflight_per_conn = (cli.clients / cli.conns.max(1)).max(1);
+            let mut handles = Vec::with_capacity(cli.conns);
+            for c in 0..cli.conns {
+                let ep = endpoints[c % endpoints.len()].clone();
+                let auth = ep
+                    .strip_prefix("http://")
+                    .or_else(|| ep.strip_prefix("https://"))
+                    .unwrap_or(&ep)
+                    .to_string();
+                let hdrs = Arc::new(vec![
+                    PreEncodedHeaders::new(&auth, "/etcdserverpb.KV/Range"),
+                    PreEncodedHeaders::new(&auth, "/etcdserverpb.KV/Put"),
+                ]);
+                let rec = Arc::clone(&recording);
+                let stp = Arc::clone(&stop);
+                let rp = Arc::clone(&range_payloads);
+                let pp = Arc::clone(&put_payloads);
+                handles.push(tokio::spawn(async move {
+                    let mut rng = SmallRng::seed_from_u64(c as u64 + 1337);
+                    run_pipelined_h2_conn(ep, hdrs, inflight_per_conn, rec, stp, move || {
+                        let idx = rng.gen_range(0..rp.len());
+                        if rng.gen_range(0..100) < write_pct {
+                            (1, pp[idx].clone())
+                        } else {
+                            (0, rp[idx].clone())
+                        }
+                    })
+                    .await
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_secs(cli.warmup_secs)).await;
+            recording.store(true, Ordering::Release);
+            let t_start = Instant::now();
+            tokio::time::sleep(Duration::from_secs(cli.duration_secs)).await;
+            let elapsed = t_start.elapsed();
+            stop.store(true, Ordering::Release);
+
+            let mut total = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+            let mut err_total = 0u64;
+            for h in handles {
+                let (h1, e1) = h.await??;
+                total.add(&h1)?;
+                err_total += e1;
+            }
+            let s = build_summary("mixed-80r20w", &total, err_total, elapsed, None);
+            print_summary(&s, cli.json);
+        }
+
+        BenchCmd::TxnCas {
+            key_space,
+            val_size,
+        } => {
+            let pool = connect_pool(&endpoints, 1).await?;
+            seed_keys(pool[0].clone(), key_space, val_size).await?;
+
+            let recording = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let val = Bytes::from(vec![b't'; val_size]);
+            let payloads: Arc<Vec<Bytes>> = Arc::new(
+                (0..key_space.max(1))
+                    .map(|k| {
+                        let key = Bytes::from(format!("bench/key/{k:08}"));
+                        let req = etcdserverpb::TxnRequest {
+                            compare: vec![etcdserverpb::Compare {
+                                result: etcdserverpb::compare::CompareResult::Greater as i32,
+                                target: etcdserverpb::compare::CompareTarget::Mod as i32,
+                                key: key.clone(),
+                                target_union: Some(
+                                    etcdserverpb::compare::TargetUnion::ModRevision(0),
+                                ),
+                                range_end: Bytes::new(),
+                            }],
+                            success: vec![etcdserverpb::RequestOp {
+                                request: Some(etcdserverpb::request_op::Request::RequestPut(
+                                    etcdserverpb::PutRequest {
+                                        key: key.clone(),
+                                        value: val.clone(),
+                                        ..Default::default()
+                                    },
+                                )),
+                            }],
+                            failure: vec![etcdserverpb::RequestOp {
+                                request: Some(etcdserverpb::request_op::Request::RequestPut(
+                                    etcdserverpb::PutRequest {
+                                        key,
+                                        value: val.clone(),
+                                        ..Default::default()
+                                    },
+                                )),
+                            }],
+                        };
+                        Bytes::from(req.encode_to_vec())
+                    })
+                    .collect(),
+            );
+
+            let inflight_per_conn = (cli.clients / cli.conns.max(1)).max(1);
+            let mut handles = Vec::with_capacity(cli.conns);
+            for c in 0..cli.conns {
+                let ep = endpoints[c % endpoints.len()].clone();
+                let auth = ep
+                    .strip_prefix("http://")
+                    .or_else(|| ep.strip_prefix("https://"))
+                    .unwrap_or(&ep)
+                    .to_string();
+                let hdrs = Arc::new(vec![PreEncodedHeaders::new(&auth, "/etcdserverpb.KV/Txn")]);
+                let rec = Arc::clone(&recording);
+                let stp = Arc::clone(&stop);
+                let ps = Arc::clone(&payloads);
+                handles.push(tokio::spawn(async move {
+                    let mut idx = (c * 13) % ps.len();
+                    run_pipelined_h2_conn(ep, hdrs, inflight_per_conn, rec, stp, move || {
+                        let p = ps[idx].clone();
+                        idx = (idx + 1) % ps.len();
+                        (0, p)
+                    })
+                    .await
+                }));
+            }
+
+            tokio::time::sleep(Duration::from_secs(cli.warmup_secs)).await;
+            recording.store(true, Ordering::Release);
+            let t_start = Instant::now();
+            tokio::time::sleep(Duration::from_secs(cli.duration_secs)).await;
+            let elapsed = t_start.elapsed();
+            stop.store(true, Ordering::Release);
+
+            let mut total = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+            let mut err_total = 0u64;
+            for h in handles {
+                let (h1, e1) = h.await??;
+                total.add(&h1)?;
+                err_total += e1;
+            }
+            let s = build_summary("txn-cas", &total, err_total, elapsed, None);
+            print_summary(&s, cli.json);
+        }
+
+        BenchCmd::WatchFanout { watchers, puts } => {
+            let pool = connect_pool(&endpoints, cli.conns.max(8)).await?;
+            let watch_key = Bytes::from_static(b"bench/watch/hot");
+
+            let mut ready_count = 0usize;
+            let mut w_handles = Vec::with_capacity(watchers);
+            let (created_tx, mut created_rx) = mpsc::channel::<()>(watchers);
+
+            for i in 0..watchers {
+                let ch = pool[i % pool.len()].clone();
+                let key = watch_key.clone();
+                let c_tx = created_tx.clone();
+                w_handles.push(tokio::spawn(async move {
+                    let mut wc = WatchClient::new(ch);
+                    let (req_tx, req_rx) = mpsc::channel(4);
+                    let _ = req_tx
+                        .send(etcdserverpb::WatchRequest {
+                            request_union: Some(
+                                etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                                    etcdserverpb::WatchCreateRequest {
+                                        key,
+                                        ..Default::default()
+                                    },
+                                ),
+                            ),
+                        })
+                        .await;
+                    let mut stream = wc.watch(ReceiverStream::new(req_rx)).await?.into_inner();
+                    let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+                    let mut received = 0usize;
+                    while let Some(Ok(resp)) = stream.next().await {
+                        if resp.created {
+                            let _ = c_tx.send(()).await;
+                        }
+                        for ev in &resp.events {
+                            if let Some(ref kv) = ev.kv {
+                                if kv.value.len() >= 8 {
+                                    let sent_ns = u64::from_le_bytes(
+                                        kv.value[0..8].try_into().unwrap_or([0; 8]),
+                                    );
+                                    let now_ns = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_nanos()
+                                        as u64;
+                                    let lat_us = now_ns.saturating_sub(sent_ns) / 1000;
+                                    let _ = hist.record(lat_us.clamp(1, 60_000_000));
+                                }
+                                received += 1;
+                            }
+                        }
+                        if received >= puts {
+                            break;
+                        }
+                    }
+                    drop(req_tx);
+                    anyhow::Ok(hist)
+                }));
+            }
+
+            while ready_count < watchers {
+                if created_rx.recv().await.is_some() {
+                    ready_count += 1;
+                }
+            }
+
+            let mut kv = KvClient::new(pool[0].clone());
+            let t_start = Instant::now();
+            for p in 0..puts {
+                let now_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+                let mut v = Vec::with_capacity(32);
+                v.extend_from_slice(&now_ns.to_le_bytes());
+                v.extend_from_slice(&(p as u64).to_le_bytes());
+                kv.put(etcdserverpb::PutRequest {
+                    key: watch_key.clone(),
+                    value: Bytes::from(v),
+                    ..Default::default()
+                })
+                .await?;
+            }
+
+            let mut total = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+            for h in w_handles {
+                total.add(&h.await??)?;
+            }
+            let elapsed = t_start.elapsed();
+            let s = build_summary("watch-fanout", &total, 0, elapsed, None);
+            print_summary(&s, cli.json);
+        }
+
+        BenchCmd::WanWrite {
+            one_way_ms,
+            mode,
+            ops_per_client,
+        } => {
+            let pool = connect_pool(&endpoints, endpoints.len()).await?;
+            let mut leader_ep_idx = 0usize;
+            for (i, ch) in pool.iter().enumerate() {
+                let mut m = MaintenanceClient::new(ch.clone());
+                if let Ok(resp) = m.status(etcdserverpb::StatusRequest {}).await {
+                    let st = resp.into_inner();
+                    let mid = st.header.map_or(0, |h| h.member_id);
+                    if st.leader != 0 && st.leader == mid {
+                        leader_ep_idx = i;
+                        break;
+                    }
+                }
+            }
+            let local_ep = (leader_ep_idx + 1) % endpoints.len();
+            let delays: Vec<u64> = (0..endpoints.len())
+                .map(|i| if i == local_ep { 0 } else { one_way_ms })
+                .collect();
+
+            let mut handles = Vec::with_capacity(cli.clients);
+            let errors = Arc::new(AtomicU64::new(0));
+            let fast_hits = Arc::new(AtomicU64::new(0));
+            let total_curp = Arc::new(AtomicU64::new(0));
+            let t_start = Instant::now();
+
+            for w in 0..cli.clients {
+                let eps = endpoints.clone();
+                let d = delays.clone();
+                let m = mode.clone();
+                let err = Arc::clone(&errors);
+                let fh = Arc::clone(&fast_hits);
+                let tc = Arc::clone(&total_curp);
+                handles.push(tokio::spawn(async move {
+                    let client = RetcdClient::connect_with_wan_delays(eps, (w as u64) + 100, d)
+                        .await
+                        .expect("connect wan client");
+                    let mut hist =
+                        Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).expect("histogram");
+                    for i in 0..ops_per_client {
+                        let key = Bytes::from(format!("wan/k/{w}/{i}"));
+                        let val = Bytes::from(vec![b'w'; 64]);
+                        let t0 = Instant::now();
+                        let res = if m == "curp" {
+                            match client.curp_put(key, val).await {
+                                Ok((fast, _)) => {
+                                    tc.fetch_add(1, Ordering::Relaxed);
+                                    if fast {
+                                        fh.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            client.put_on(leader_ep_idx, key, val).await.map(|_| ())
+                        };
+                        let us = t0.elapsed().as_micros().clamp(1, 60_000_000) as u64;
+                        match res {
+                            Ok(()) => {
+                                let _ = hist.record(us);
+                            }
+                            Err(_) => {
+                                err.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    hist
+                }));
+            }
+
+            let mut total = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+            for h in handles {
+                total.add(&h.await?)?;
+            }
+            let elapsed = t_start.elapsed();
+            let tc = total_curp.load(Ordering::Relaxed);
+            let fp = if tc > 0 {
+                Some((fast_hits.load(Ordering::Relaxed) as f64) * 100.0 / (tc as f64))
+            } else {
+                None
+            };
+            let label = format!("wan-{mode}-{}ms-rtt", one_way_ms * 2);
+            let s = build_summary(&label, &total, errors.load(Ordering::Relaxed), elapsed, fp);
+            print_summary(&s, cli.json);
+        }
+    }
+
+    Ok(())
+}
