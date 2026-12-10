@@ -166,3 +166,45 @@ After v0.1 proved ~1M QPS linearizable reads and 3x+ write throughput under stri
 - Audited `.tools/etcd-src` (`v3.7.4`) and aligned all `kube-apiserver` dependencies: exact `rpctypes` gRPC status codes and error messages, HTTP/1.1 `/health`/`/livez`/`/readyz`/`/version`/`/metrics` demuxing on the client port, full RFC 7540 outbound/inbound HTTP/2 flow control (`H2FlowState` with continuous drain loop and per-stream `WINDOW_UPDATE` supporting >4 MiB objects), `Watch` (`ProgressNotify`, `Compacted` with unique `watch_id`, `PrevKV`, `Filters`, `Fragment`), `Range` pagination (`limit`+`more`+`count`), `Txn` (`Compare_VALUE` on missing key = `false`, nested pre-txn compare evaluation, 0-RTT read-only `Txn` fast path), `Maintenance.Defragment`, and `Alarm`.
 - Expanded `retcd-sim` DST to **340 random seeds** (320 fault-injection cold-tier + snapshot-chain + historical-MVCC-read seeds + 20 `NOSPACE` quota/compact/defrag recovery seeds, plus permanent regression tests for Seed 16 cold-chunk compact boundary ordering and Seed 1009 crash-atomic defrag snapshot pinning) — 0 violations.
 - Added `scripts/test-k8s-apiserver.sh` (`make k8s`) verifying real `kube-apiserver v1.37.0` E2E functionality and head-to-head K8s API performance against 3-node stock `etcd v3.7.4`.
+
+---
+
+## 8. v0.3 Production Operations, Security & Chaos Resilience
+
+v0.3 closes the remaining production-deployment blockers for edge, multi-region, and test/staging Kubernetes control planes: dynamic online Raft membership & fault replacement, zero-OpenSSL full-link TLS/mTLS, offline disaster-recovery snapshots, silent bit-rot startup refusal, and 1,070-seed chaos DST + live multi-process chaos linearizability verification.
+
+### 8.1 Safe Single-Step Raft Membership & Smooth Leadership Transfer (`MoveLeader`)
+1. **Raft §4.1 Single-Step Membership (`retcd-consensus/src/raft.rs`, `types.rs`, `wire.rs`)**:
+   - Added `EntryType::ConfChange`, `ClusterConfig`, `MemberInfo`, and `ConfChange::{AddNode, RemoveNode, PromoteLearner, UpdatePeer, UpdateMemberAttrs}`.
+   - Enforces the strict single-step safety barrier (`pending_conf_index <= commit_index`) and Raft §8 leader-term barrier (`commit_index >= term_start_index`) before accepting any new membership mutation, preventing overlapping quorum changes.
+   - Non-voting `Learner` nodes receive log replication and `InstallSnapshotReq` without counting toward election or commit quorums, and `MemberPromote` enforces etcd's catch-up readiness threshold (`check_learner_ready`) before promoting to a voting member.
+   - **DST Seed 2007 Livelock Fix**: Randomized mid-ConfChange crash DST caught a classic Raft §4.1 livelock where a newly promoted learner whose local committed config still lagged behind its own `PromoteLearner` refused `PreVote`/`RequestVote` after the old leader removed itself. Fixed by permitting any node to grant `PreVote`/`RequestVote` (subject to persisted single-vote-per-term `voted_for`, `is_up_to_date`, and `!within_leader_lease`), while candidates strictly tally votes only from `cluster_config.is_voter(from)` and learners never initiate elections.
+   - Persists committed `ClusterConfig` in both WAL (`RecordKind::ClusterConfig = 7`) and `RCS2` v2 snapshot envelopes (`encode_snapshot_envelope_v2`), dynamically synchronizing `PeerTransport` connections and `MemberList` / `Status.is_learner` / `Curp.FetchCluster`.
+2. **Smooth Leadership Transfer (`Maintenance.MoveLeader` + `LeaseRead` Safety Proof)**:
+   - Added `RaftMessage::TimeoutNow` and `RequestVoteReq.is_leader_transfer` (allowing an explicit transferee to bypass follower `within_leader_lease`).
+   - **Three-Layer `LeaseRead` Safety Barrier**:
+     1. `RaftCore::transfer_leadership` immediately sets `lease_valid_until_ms = 0` AND `term_lease_disabled = true` for the remainder of `current_term` so even an arbitrarily delayed `TimeoutNow` can never overlap a renewed leader lease.
+     2. `RetcdNode` clears `shared.lease_valid_until_ms = 0` (`Release`) **before** `TimeoutNow` hits the peer socket.
+     3. Both `try_inline_fast_get` and `range()` execute a post-read atomic Seqlock barrier (`fence(Acquire)` + re-verify `is_leader && term == term_before && now_ms < lease_valid_until_ms`) after reading `MvccStore`, closing OS thread-preemption windows during `MoveLeader` with ~1 ns overhead.
+
+### 8.2 Full-Link Pure-`rustls` TLS / mTLS (Zero OpenSSL)
+- Built `retcd-server/src/tls.rs` strictly on `rustls 0.23` + `tokio-rustls 0.26` + `ring` (zero OpenSSL / C-library runtime dependency), supporting standard etcd flags (`--cert-file`, `--key-file`, `--trusted-ca-file`, `--client-cert-auth`, and `--peer-*` equivalents).
+- Monomorphized `h2grpc.rs` (`handle_connection<S: AsyncRead + AsyncWrite + Unpin>`) over `TcpStream` (plaintext) and `TlsStream<TcpStream>` (TLS/mTLS with ALPN `["h2", "http/1.1"]`, supporting both HTTP/1.1 and HTTP/2 `/health`, `/livez`, `/readyz`, `/version`, `/metrics` probes).
+- Upgraded binary `PeerTransport` (`peer.rs`) for inbound `TlsAcceptor` + outbound `TlsConnector` (ALPN `retcd-peer/1`, `ServerName::IpAddress` SAN verification) and follower-to-leader `tonic` forwarding over `https://` + `ClientTlsConfig`.
+- Empirically measured **-13.1% overhead at 816k QPS** linearizable `Range` (**29.1× faster than mTLS `etcd`**) and **-6.0% overhead on `Put c=256`** (**3.16× faster than mTLS `etcd`**) under identical ECDSA P-256 full-link Client+Peer mTLS + `F_FULLFSYNC`.
+
+### 8.3 Offline Disaster Recovery (`Maintenance.Snapshot` & `retcdutl`)
+- Implemented `RSDB` v1 offline snapshot container (`retcd-server/src/snapshot_io.rs`): 64-byte metadata header + portable `MVCP` state + zero padding to a 512-byte boundary + trailing 32-byte SHA-256 digest (`total_size % 512 == 32`).
+- `Maintenance.Snapshot` (both `h2grpc.rs` and `grpc.rs`) streams 32 KiB chunks with exact `remaining_bytes` followed by the trailing SHA-256 chunk — 100% wire-compatible with unmodified `etcdctl snapshot save`.
+- Added `retcdutl` binary (`snapshot status` and `snapshot restore`) which validates SHA-256 integrity, refuses to overwrite non-empty data directories, restores full KV + uncompacted history + leases + exact `revision`/`compact_revision` into fresh `DiskColdLog` + `SnapshotStore` (`RCS2` at index 1, term 1) + `Wal` (`HardState` + new `ClusterConfig`).
+
+### 8.4 Silent Bit-Rot Refusal, Clock-Jump Hardening & 1,070-Seed Chaos DST
+- **Storage Bit-Rot Refusal**:
+  - `Wal::open`: distinguishes crash torn tails from mid-segment bit-rot via `DecodeOutcome::CrcMismatch` + `has_valid_subsequent_frame()` (caught by randomized DST seed 5048 when bit-rot corrupted a mid-segment frame's `payload_len` header!). Refuses startup with `StorageError::Corruption` on non-tail segment corruption, mid-segment CRC mismatch, corrupted `payload_len` before valid frames, or non-zero bytes after `EofZero`. Rewinds seek position on write/`ENOSPC` failure.
+  - `SnapshotStore::load_latest_chain`: refuses startup with `StorageError::InvalidSnapshot` on any CRC32C/header corruption in finalized `snap-*.bin` or `delta-*.bin` files.
+  - `DiskColdLog::open`: validates all closed `.vlog` segments on startup (`validate_closed_segment`) and refuses mid-segment bit-rot.
+- **Clock Jump Hardening**: `RaftCore::tick` detects both abnormal forward pauses (`> 3 × heartbeat_interval_ms`) and backward clock jumps (`now_ms < last_tick_ms`), immediately revoking leader leases (`lease_valid_until_ms = 0`) and re-anchoring election/heartbeat timers to prevent deadlocks.
+- **1,070-Seed Chaos DST & Multi-Process Chaos Script**:
+  - Expanded `retcd-sim` to **1,070 randomized seeds** (500 general fault+cold-tier+CURP + 250 dynamic membership/MoveLeader/mid-ConfChange crash + 150 `ENOSPC`/quota + 120 leader clock-jump & extreme `0.5x..2.0x` drift + 50 real-disk bit-rot checksum refusal) + 5 permanent regression tests — 0 violations, 0 deadlocks, 0 split-brain.
+  - Enhanced `linearizability.rs` with mathematically exact Indeterminate Overwrite Pruning (forbidding redundant `Indeterminate Put/Delete` chains without losing completeness, while retaining `Indeterminate -> Indeterminate CAS` chains) and target-state prioritization, collapsing failover-burst verification from >500k states to ~40ms.
+  - Added `retcd-bench chaos-verify` and `scripts/test-chaos-lifecycle.sh` (`make chaos`) proving both zero-error/zero-violation online node replacement and full multi-process chaos linearizability.

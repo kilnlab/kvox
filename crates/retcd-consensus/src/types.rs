@@ -1,4 +1,6 @@
-use bytes::Bytes;
+use std::collections::BTreeMap;
+
+use bytes::{BufMut, Bytes, BytesMut};
 use smallvec::SmallVec;
 use thiserror::Error;
 
@@ -79,12 +81,454 @@ pub struct HardState {
     pub voted_for: Option<NodeId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum EntryType {
+    #[default]
+    Normal = 0,
+    ConfChange = 1,
+}
+
+impl EntryType {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ConfChange,
+            _ => Self::Normal,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
     pub index: LogIndex,
     pub term: Term,
+    pub entry_type: EntryType,
     pub propose_id: Option<ProposeId>,
     pub data: Bytes,
+}
+
+/// Metadata for a single cluster member (voting or non-voting learner).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberInfo {
+    pub id: NodeId,
+    pub name: String,
+    pub peer_urls: Vec<String>,
+    pub client_urls: Vec<String>,
+    pub is_learner: bool,
+}
+
+/// Authoritative Raft cluster membership configuration persisted in WAL & snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClusterConfig {
+    pub members: BTreeMap<NodeId, MemberInfo>,
+    pub next_member_id: NodeId,
+}
+
+impl ClusterConfig {
+    pub fn from_voters(voters: &[NodeId]) -> Self {
+        let mut members = BTreeMap::new();
+        let mut max_id = 0u64;
+        for &id in voters {
+            if id > max_id {
+                max_id = id;
+            }
+            members.insert(
+                id,
+                MemberInfo {
+                    id,
+                    name: format!("retcd-{id}"),
+                    peer_urls: Vec::new(),
+                    client_urls: Vec::new(),
+                    is_learner: false,
+                },
+            );
+        }
+        Self {
+            members,
+            next_member_id: max_id.saturating_add(1).max(1),
+        }
+    }
+
+    pub fn from_members(list: Vec<MemberInfo>) -> Self {
+        let mut members = BTreeMap::new();
+        let mut max_id = 0u64;
+        for m in list {
+            if m.id > max_id {
+                max_id = m.id;
+            }
+            members.insert(m.id, m);
+        }
+        Self {
+            members,
+            next_member_id: max_id.saturating_add(1).max(1),
+        }
+    }
+
+    #[inline]
+    pub fn voters(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.members
+            .values()
+            .filter(|m| !m.is_learner)
+            .map(|m| m.id)
+    }
+
+    #[inline]
+    pub fn learners(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.members.values().filter(|m| m.is_learner).map(|m| m.id)
+    }
+
+    #[inline]
+    pub fn voter_count(&self) -> usize {
+        self.members.values().filter(|m| !m.is_learner).count()
+    }
+
+    #[inline]
+    pub fn learner_count(&self) -> usize {
+        self.members.values().filter(|m| m.is_learner).count()
+    }
+
+    #[inline]
+    pub fn quorum(&self) -> usize {
+        self.voter_count() / 2 + 1
+    }
+
+    #[inline]
+    pub fn is_voter(&self, id: NodeId) -> bool {
+        self.members.get(&id).is_some_and(|m| !m.is_learner)
+    }
+
+    #[inline]
+    pub fn is_learner(&self, id: NodeId) -> bool {
+        self.members.get(&id).is_some_and(|m| m.is_learner)
+    }
+
+    #[inline]
+    pub fn contains(&self, id: NodeId) -> bool {
+        self.members.contains_key(&id)
+    }
+
+    pub fn all_peer_ids(&self) -> Vec<NodeId> {
+        self.members.keys().copied().collect()
+    }
+
+    pub fn alloc_next_member_id(&self) -> NodeId {
+        let max_existing = self.members.keys().copied().max().unwrap_or(0);
+        self.next_member_id
+            .max(max_existing.saturating_add(1))
+            .max(1)
+    }
+
+    pub fn has_peer_url_conflict(
+        &self,
+        urls: &[String],
+        ignore_id: Option<NodeId>,
+    ) -> Option<String> {
+        for m in self.members.values() {
+            if Some(m.id) == ignore_id {
+                continue;
+            }
+            for existing in &m.peer_urls {
+                let norm_e = normalize_peer_url(existing);
+                for cand in urls {
+                    if normalize_peer_url(cand) == norm_e {
+                        return Some(cand.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn apply_conf_change(&mut self, cc: &ConfChange) {
+        match cc {
+            ConfChange::AddNode {
+                id,
+                name,
+                peer_urls,
+                client_urls,
+                is_learner,
+            } => {
+                self.members.insert(
+                    *id,
+                    MemberInfo {
+                        id: *id,
+                        name: name.clone(),
+                        peer_urls: peer_urls.clone(),
+                        client_urls: client_urls.clone(),
+                        is_learner: *is_learner,
+                    },
+                );
+                if *id >= self.next_member_id {
+                    self.next_member_id = id.saturating_add(1);
+                }
+            }
+            ConfChange::RemoveNode { id } => {
+                self.members.remove(id);
+                if *id >= self.next_member_id {
+                    self.next_member_id = id.saturating_add(1);
+                }
+            }
+            ConfChange::PromoteLearner { id } => {
+                if let Some(m) = self.members.get_mut(id) {
+                    m.is_learner = false;
+                }
+            }
+            ConfChange::UpdatePeer { id, peer_urls } => {
+                if let Some(m) = self.members.get_mut(id) {
+                    m.peer_urls = peer_urls.clone();
+                }
+            }
+            ConfChange::UpdateMemberAttrs {
+                id,
+                name,
+                client_urls,
+            } => {
+                if let Some(m) = self.members.get_mut(id) {
+                    if !name.is_empty() {
+                        m.name = name.clone();
+                    }
+                    if !client_urls.is_empty() {
+                        m.client_urls = client_urls.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(128);
+        buf.put_u32_le(1); // format version
+        buf.put_u64_le(self.next_member_id);
+        buf.put_u32_le(self.members.len() as u32);
+        for m in self.members.values() {
+            buf.put_u64_le(m.id);
+            buf.put_u8(u8::from(m.is_learner));
+            put_str(&mut buf, &m.name);
+            put_str_vec(&mut buf, &m.peer_urls);
+            put_str_vec(&mut buf, &m.client_urls);
+        }
+        buf.freeze()
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, ConsensusError> {
+        let mut pos = 0usize;
+        let ver = read_u32_slice(raw, &mut pos)?;
+        if ver != 1 {
+            return Err(ConsensusError::Wire(format!(
+                "unsupported cluster config version {ver}"
+            )));
+        }
+        let next_member_id = read_u64_slice(raw, &mut pos)?;
+        let count = read_u32_slice(raw, &mut pos)? as usize;
+        let mut members = BTreeMap::new();
+        for _ in 0..count {
+            let id = read_u64_slice(raw, &mut pos)?;
+            let is_learner = read_u8_slice(raw, &mut pos)? != 0;
+            let name = read_str_slice(raw, &mut pos)?;
+            let peer_urls = read_str_vec_slice(raw, &mut pos)?;
+            let client_urls = read_str_vec_slice(raw, &mut pos)?;
+            members.insert(
+                id,
+                MemberInfo {
+                    id,
+                    name,
+                    peer_urls,
+                    client_urls,
+                    is_learner,
+                },
+            );
+        }
+        Ok(Self {
+            members,
+            next_member_id,
+        })
+    }
+}
+
+fn normalize_peer_url(u: &str) -> String {
+    let trimmed = u.trim().trim_end_matches('/');
+    trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase()
+}
+
+/// Safe single-step Raft membership change entry payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfChange {
+    AddNode {
+        id: NodeId,
+        name: String,
+        peer_urls: Vec<String>,
+        client_urls: Vec<String>,
+        is_learner: bool,
+    },
+    RemoveNode {
+        id: NodeId,
+    },
+    PromoteLearner {
+        id: NodeId,
+    },
+    UpdatePeer {
+        id: NodeId,
+        peer_urls: Vec<String>,
+    },
+    UpdateMemberAttrs {
+        id: NodeId,
+        name: String,
+        client_urls: Vec<String>,
+    },
+}
+
+impl ConfChange {
+    pub fn encode(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(64);
+        match self {
+            Self::AddNode {
+                id,
+                name,
+                peer_urls,
+                client_urls,
+                is_learner,
+            } => {
+                buf.put_u8(1);
+                buf.put_u64_le(*id);
+                buf.put_u8(u8::from(*is_learner));
+                put_str(&mut buf, name);
+                put_str_vec(&mut buf, peer_urls);
+                put_str_vec(&mut buf, client_urls);
+            }
+            Self::RemoveNode { id } => {
+                buf.put_u8(2);
+                buf.put_u64_le(*id);
+            }
+            Self::PromoteLearner { id } => {
+                buf.put_u8(3);
+                buf.put_u64_le(*id);
+            }
+            Self::UpdatePeer { id, peer_urls } => {
+                buf.put_u8(4);
+                buf.put_u64_le(*id);
+                put_str_vec(&mut buf, peer_urls);
+            }
+            Self::UpdateMemberAttrs {
+                id,
+                name,
+                client_urls,
+            } => {
+                buf.put_u8(5);
+                buf.put_u64_le(*id);
+                put_str(&mut buf, name);
+                put_str_vec(&mut buf, client_urls);
+            }
+        }
+        buf.freeze()
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, ConsensusError> {
+        let mut pos = 0usize;
+        let tag = read_u8_slice(raw, &mut pos)?;
+        match tag {
+            1 => {
+                let id = read_u64_slice(raw, &mut pos)?;
+                let is_learner = read_u8_slice(raw, &mut pos)? != 0;
+                let name = read_str_slice(raw, &mut pos)?;
+                let peer_urls = read_str_vec_slice(raw, &mut pos)?;
+                let client_urls = read_str_vec_slice(raw, &mut pos)?;
+                Ok(Self::AddNode {
+                    id,
+                    name,
+                    peer_urls,
+                    client_urls,
+                    is_learner,
+                })
+            }
+            2 => Ok(Self::RemoveNode {
+                id: read_u64_slice(raw, &mut pos)?,
+            }),
+            3 => Ok(Self::PromoteLearner {
+                id: read_u64_slice(raw, &mut pos)?,
+            }),
+            4 => {
+                let id = read_u64_slice(raw, &mut pos)?;
+                let peer_urls = read_str_vec_slice(raw, &mut pos)?;
+                Ok(Self::UpdatePeer { id, peer_urls })
+            }
+            5 => {
+                let id = read_u64_slice(raw, &mut pos)?;
+                let name = read_str_slice(raw, &mut pos)?;
+                let client_urls = read_str_vec_slice(raw, &mut pos)?;
+                Ok(Self::UpdateMemberAttrs {
+                    id,
+                    name,
+                    client_urls,
+                })
+            }
+            other => Err(ConsensusError::Wire(format!(
+                "unknown conf change tag {other}"
+            ))),
+        }
+    }
+}
+
+fn put_str(dst: &mut BytesMut, s: &str) {
+    dst.put_u32_le(s.len() as u32);
+    dst.put_slice(s.as_bytes());
+}
+
+fn put_str_vec(dst: &mut BytesMut, v: &[String]) {
+    dst.put_u32_le(v.len() as u32);
+    for s in v {
+        put_str(dst, s);
+    }
+}
+
+fn read_u8_slice(raw: &[u8], pos: &mut usize) -> Result<u8, ConsensusError> {
+    if *pos >= raw.len() {
+        return Err(ConsensusError::Wire("eof u8".into()));
+    }
+    let v = raw[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn read_u32_slice(raw: &[u8], pos: &mut usize) -> Result<u32, ConsensusError> {
+    if *pos + 4 > raw.len() {
+        return Err(ConsensusError::Wire("eof u32".into()));
+    }
+    let v = u32::from_le_bytes(raw[*pos..*pos + 4].try_into().unwrap_or([0; 4]));
+    *pos += 4;
+    Ok(v)
+}
+
+fn read_u64_slice(raw: &[u8], pos: &mut usize) -> Result<u64, ConsensusError> {
+    if *pos + 8 > raw.len() {
+        return Err(ConsensusError::Wire("eof u64".into()));
+    }
+    let v = u64::from_le_bytes(raw[*pos..*pos + 8].try_into().unwrap_or([0; 8]));
+    *pos += 8;
+    Ok(v)
+}
+
+fn read_str_slice(raw: &[u8], pos: &mut usize) -> Result<String, ConsensusError> {
+    let len = read_u32_slice(raw, pos)? as usize;
+    if *pos + len > raw.len() {
+        return Err(ConsensusError::Wire("eof str".into()));
+    }
+    let s = String::from_utf8(raw[*pos..*pos + len].to_vec())
+        .map_err(|e| ConsensusError::Wire(format!("invalid utf8: {e}")))?;
+    *pos += len;
+    Ok(s)
+}
+
+fn read_str_vec_slice(raw: &[u8], pos: &mut usize) -> Result<Vec<String>, ConsensusError> {
+    let n = read_u32_slice(raw, pos)? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(read_str_slice(raw, pos)?);
+    }
+    Ok(out)
 }
 
 /// Entry held in a replica's CURP speculative pool prior to Raft `after_sync` commit.
@@ -100,6 +544,8 @@ pub struct SpecEntry {
 pub struct RaftConfig {
     pub node_id: NodeId,
     pub peers: Vec<NodeId>,
+    pub initial_cluster: Option<ClusterConfig>,
+    pub start_as_learner: bool,
     pub election_timeout_min_ms: u64,
     pub election_timeout_max_ms: u64,
     pub heartbeat_interval_ms: u64,
@@ -116,6 +562,8 @@ impl RaftConfig {
         Self {
             node_id,
             peers,
+            initial_cluster: None,
+            start_as_learner: false,
             election_timeout_min_ms: 300,
             election_timeout_max_ms: 600,
             heartbeat_interval_ms: 50,
@@ -159,6 +607,7 @@ pub enum RaftMessage {
         candidate_id: NodeId,
         last_log_index: LogIndex,
         last_log_term: Term,
+        is_leader_transfer: bool,
     },
     RequestVoteResp {
         term: Term,
@@ -201,6 +650,15 @@ pub enum RaftMessage {
         match_index: LogIndex,
         echo_send_ms: u64,
     },
+    TimeoutNow {
+        term: Term,
+        leader_id: NodeId,
+    },
+    MemberAttrsAnnounce {
+        from: NodeId,
+        name: String,
+        client_urls: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +676,7 @@ pub struct PersistBatch {
     pub curp_inserts: Vec<SpecEntry>,
     pub curp_removes: Vec<ProposeId>,
     pub snapshot: Option<(LogIndex, Term, Bytes)>,
+    pub cluster_config: Option<(LogIndex, Bytes)>,
 }
 
 impl PersistBatch {
@@ -228,6 +687,7 @@ impl PersistBatch {
             && self.curp_inserts.is_empty()
             && self.curp_removes.is_empty()
             && self.snapshot.is_none()
+            && self.cluster_config.is_none()
     }
 }
 
@@ -279,6 +739,8 @@ pub struct Ready {
     pub installed_snapshot: Option<(LogIndex, Term, Bytes)>,
     pub ready_reads: Vec<(u64, LogIndex)>,
     pub curp_fast_acks: Vec<CurpFastAck>,
+    pub conf_changed: Option<ClusterConfig>,
+    pub attr_announces: Vec<(NodeId, String, Vec<String>)>,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -291,15 +753,54 @@ pub enum ConsensusError {
 
     #[error("wire codec error: {0}")]
     Wire(String),
+
+    #[error("membership change already in progress")]
+    ConfChangeInProgress,
+
+    #[error("member ID {0} already exists")]
+    MemberAlreadyExists(NodeId),
+
+    #[error("peer URL '{0}' already exists")]
+    PeerUrlAlreadyExists(String),
+
+    #[error("member {0} not found")]
+    MemberNotFound(NodeId),
+
+    #[error("member {0} is not a learner")]
+    MemberNotLearner(NodeId),
+
+    #[error(
+        "learner {id} not ready for promotion (match={match_index}, leader_commit={leader_commit})"
+    )]
+    LearnerNotReady {
+        id: NodeId,
+        match_index: LogIndex,
+        leader_commit: LogIndex,
+    },
+
+    #[error("too many learner members in cluster")]
+    TooManyLearners,
+
+    #[error("cannot remove last voting member")]
+    CannotRemoveLastVoter,
+
+    #[error("bad leader transferee {0}")]
+    BadLeaderTransferee(NodeId),
+
+    #[error("rpc not supported for learner")]
+    NotSupportedForLearner,
+
+    #[error("leadership transfer in progress")]
+    TransferInProgress,
 }
 
 const SNAP_ENV_MAGIC: [u8; 4] = *b"RCSN";
+const SNAP_ENV_V2_MAGIC: [u8; 4] = *b"RCS2";
 
 /// Wraps application snapshot bytes with the consensus-layer CURP dedup IDs committed
 /// in `snapshot_term` so snapshot compaction/restarts never resurrect already-committed
 /// CURP commands.
 pub fn encode_snapshot_envelope(committed_curp: &[ProposeId], app_data: &Bytes) -> Bytes {
-    use bytes::{BufMut, BytesMut};
     let mut buf = BytesMut::with_capacity(8 + committed_curp.len() * 16 + app_data.len());
     buf.put_slice(&SNAP_ENV_MAGIC);
     buf.put_u32_le(committed_curp.len() as u32);
@@ -311,9 +812,73 @@ pub fn encode_snapshot_envelope(committed_curp: &[ProposeId], app_data: &Bytes) 
     buf.freeze()
 }
 
+/// Wraps application snapshot bytes with BOTH CURP dedup IDs and authoritative `ClusterConfig`
+/// (`RCS2` v2 envelope), enabling empty learner nodes to adopt cluster membership atomically
+/// upon receiving `InstallSnapshot`.
+pub fn encode_snapshot_envelope_v2(
+    committed_curp: &[ProposeId],
+    cluster_config: Option<&ClusterConfig>,
+    app_data: &Bytes,
+) -> Bytes {
+    let cc_bytes = cluster_config
+        .map(ClusterConfig::encode)
+        .unwrap_or_default();
+    let mut buf =
+        BytesMut::with_capacity(12 + committed_curp.len() * 16 + cc_bytes.len() + app_data.len());
+    buf.put_slice(&SNAP_ENV_V2_MAGIC);
+    buf.put_u32_le(committed_curp.len() as u32);
+    for pid in committed_curp {
+        buf.put_u64_le(pid.client_id);
+        buf.put_u64_le(pid.seq_num);
+    }
+    buf.put_u32_le(cc_bytes.len() as u32);
+    buf.put_slice(&cc_bytes);
+    buf.put_slice(app_data);
+    buf.freeze()
+}
+
+/// Decodes a v1 (`RCSN`), v2 (`RCS2`), or raw snapshot envelope into
+/// `(committed_curp_ids, optional_cluster_config, app_data)`.
+pub fn decode_snapshot_envelope_v2(raw: &Bytes) -> (Vec<ProposeId>, Option<ClusterConfig>, Bytes) {
+    if raw.len() >= 12 && raw[0..4] == SNAP_ENV_V2_MAGIC {
+        let count = u32::from_le_bytes(raw[4..8].try_into().unwrap_or([0; 4])) as usize;
+        let curp_end = match 8usize.checked_add(count.saturating_mul(16)) {
+            Some(e) if e + 4 <= raw.len() => e,
+            _ => return (Vec::new(), None, raw.clone()),
+        };
+        let mut ids = Vec::with_capacity(count);
+        let mut pos = 8usize;
+        for _ in 0..count {
+            let client_id = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap_or([0; 8]));
+            let seq_num = u64::from_le_bytes(raw[pos + 8..pos + 16].try_into().unwrap_or([0; 8]));
+            pos += 16;
+            ids.push(ProposeId { client_id, seq_num });
+        }
+        let cc_len =
+            u32::from_le_bytes(raw[curp_end..curp_end + 4].try_into().unwrap_or([0; 4])) as usize;
+        let cc_start = curp_end + 4;
+        let cc_end = match cc_start.checked_add(cc_len) {
+            Some(e) if e <= raw.len() => e,
+            _ => return (Vec::new(), None, raw.clone()),
+        };
+        let cc = if cc_len > 0 {
+            ClusterConfig::decode(&raw[cc_start..cc_end]).ok()
+        } else {
+            None
+        };
+        return (ids, cc, raw.slice(cc_end..));
+    }
+    let (ids, app) = decode_snapshot_envelope(raw);
+    (ids, None, app)
+}
+
 /// Decodes a snapshot envelope back into `(committed_curp_ids, app_data)`.
-/// Tolerates raw un-enveloped bytes gracefully for backwards compatibility.
+/// Tolerates v2 (`RCS2`), v1 (`RCSN`), and raw un-enveloped bytes gracefully.
 pub fn decode_snapshot_envelope(raw: &Bytes) -> (Vec<ProposeId>, Bytes) {
+    if raw.len() >= 12 && raw[0..4] == SNAP_ENV_V2_MAGIC {
+        let (ids, _cc, app) = decode_snapshot_envelope_v2(raw);
+        return (ids, app);
+    }
     if raw.len() < 8 || raw[0..4] != SNAP_ENV_MAGIC {
         return (Vec::new(), raw.clone());
     }

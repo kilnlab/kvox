@@ -1,4 +1,4 @@
-.PHONY: check fmt clippy test sim compat k8s bench build-release clean
+.PHONY: check fmt clippy test sim compat chaos k8s bench build-release clean
 
 check: fmt clippy test
 
@@ -19,6 +19,9 @@ sim:
 
 compat: build-release
 	bash scripts/test-etcdctl-compat.sh
+
+chaos: build-release
+	bash scripts/test-chaos-lifecycle.sh
 
 k8s: build-release
 	bash scripts/test-k8s-apiserver.sh

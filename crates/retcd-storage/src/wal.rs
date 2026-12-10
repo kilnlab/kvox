@@ -78,6 +78,7 @@ pub struct WalRecovery {
     pub entries: Vec<WalEntry>,
     pub compacted_before: u64,
     pub curp_specs: Vec<WalCurpSpec>,
+    pub cluster_config: Option<(u64, bytes::Bytes)>,
 }
 
 struct SegmentMeta {
@@ -117,6 +118,7 @@ impl Wal {
         let mut entry_map: BTreeMap<u64, WalEntry> = BTreeMap::new();
         let mut curp_map: BTreeMap<(u64, u64), WalCurpSpec> = BTreeMap::new();
         let mut compacted_before: u64 = 0;
+        let mut cluster_config: Option<(u64, bytes::Bytes)> = None;
 
         let mut closed_segments = Vec::new();
         let mut active_id = 1u64;
@@ -167,28 +169,62 @@ impl Wal {
                                     entry_map = entry_map.split_off(&first_index);
                                 }
                             }
+                            WalRecord::ClusterConfig { commit_index, data } => {
+                                if cluster_config
+                                    .as_ref()
+                                    .is_none_or(|(ci, _)| commit_index >= *ci)
+                                {
+                                    cluster_config = Some((commit_index, data));
+                                }
+                            }
                         }
                         pos += consumed;
                     }
                     DecodeOutcome::EofZero => {
-                        break;
-                    }
-                    DecodeOutcome::TornTail => {
-                        if is_last {
-                            // Torn write at the tail of the latest segment due to crash mid-write.
-                            // Zero out the corrupt bytes from `pos` to end of segment so future appends
-                            // cleanly overwrite them.
-                            saw_torn_tail = true;
-                            break;
-                        } else {
+                        // In a preallocated zero-filled segment, all bytes after EofZero must be 0.
+                        // Non-zero bytes after EofZero indicate bit-rot of a frame header magic!
+                        if raw[pos..].iter().any(|&b| b != 0) {
                             return Err(StorageError::Corruption {
                                 offset: pos as u64,
                                 reason: format!(
-                                    "torn frame in non-tail segment {:020}.wal",
+                                    "silent bit-rot: non-zero data after zero header in {:020}.wal",
                                     seg_id
                                 ),
                             });
                         }
+                        break;
+                    }
+                    DecodeOutcome::TornTail => {
+                        if !is_last || has_valid_subsequent_frame(&raw, pos + 12) {
+                            return Err(StorageError::Corruption {
+                                offset: pos as u64,
+                                reason: format!(
+                                    "corrupted frame length / header bit-rot in {:020}.wal at offset {pos}",
+                                    seg_id
+                                ),
+                            });
+                        }
+                        // Torn write at the tail of the latest segment due to crash mid-write.
+                        // Zero out the corrupt bytes from `pos` to end of segment so future appends
+                        // cleanly overwrite them.
+                        saw_torn_tail = true;
+                        break;
+                    }
+                    DecodeOutcome::CrcMismatch { frame_len } => {
+                        let tail_has_more = raw[pos + frame_len..].iter().any(|&b| b != 0);
+                        if !is_last || tail_has_more || has_valid_subsequent_frame(&raw, pos + 12) {
+                            return Err(StorageError::Corruption {
+                                offset: pos as u64,
+                                reason: format!(
+                                    "CRC32C bit-rot detected in {:020}.wal at offset {pos}",
+                                    seg_id
+                                ),
+                            });
+                        }
+                        // CRC mismatch on the very last frame of the active segment (followed
+                        // strictly by zero-filled preallocated tail): treat as crash torn tail.
+                        saw_torn_tail = true;
+                        break;
                     }
                 }
             }
@@ -237,6 +273,7 @@ impl Wal {
             entries: entry_map.into_values().collect(),
             compacted_before,
             curp_specs: curp_map.into_values().collect(),
+            cluster_config,
         };
 
         let wal = Self {
@@ -294,7 +331,15 @@ impl Wal {
             Ok(t0.elapsed().as_nanos() as u64)
         })();
         self.cfg.pacer.end_wal_sync();
-        let elapsed_ns = write_res?;
+        let elapsed_ns = match write_res {
+            Ok(ns) => ns,
+            Err(e) => {
+                // Rewind file position on write/ENOSPC failure so a subsequent retry never
+                // appends past partially written garbage bytes.
+                let _ = self.active_file.seek(SeekFrom::Start(self.active_offset));
+                return Err(e);
+            }
+        };
         if elapsed_ns >= 25_000_000 {
             tracing::debug!(
                 elapsed_ms = elapsed_ns / 1_000_000,
@@ -692,6 +737,7 @@ fn estimate_records_bytes(records: &[WalRecord]) -> usize {
         .map(|r| match r {
             WalRecord::EntryBatch(es) => es.iter().map(|e| e.data.len() + 24).sum::<usize>() + 16,
             WalRecord::CurpSpecInsert(s) => s.data.len() + 40,
+            WalRecord::ClusterConfig { data, .. } => data.len() + 24,
             _ => 32,
         })
         .sum()
@@ -711,6 +757,30 @@ fn cleanup_stale_prep_files(dir: &Path) {
 
 fn segment_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:020}.wal"))
+}
+
+/// Scans `raw[start..]` for any subsequent CRC32C-verified WAL frame (`RW` magic).
+/// If one exists, a preceding `TornTail` or `CrcMismatch` is provably mid-segment bit-rot
+/// (e.g., corrupted `payload_len` header field) rather than an EOF crash torn tail.
+fn has_valid_subsequent_frame(raw: &[u8], start: usize) -> bool {
+    if start + 12 > raw.len() {
+        return false;
+    }
+    let mut i = start;
+    let end = raw.len() - 12;
+    while i <= end {
+        if raw[i] == b'R'
+            && raw[i + 1] == b'W'
+            && matches!(
+                decode_record(&raw[i..], i as u64),
+                Ok(DecodeOutcome::Record { .. })
+            )
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn list_segment_ids(dir: &Path) -> Result<Vec<u64>> {
@@ -922,5 +992,55 @@ mod tests {
 
         let (_w2, rec) = Wal::open(cfg).expect("reopen");
         assert_eq!(rec.entries.len(), 160);
+    }
+
+    #[test]
+    fn test_wal_cluster_config_and_bitrot_refusal() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_size = 8192;
+
+        {
+            let (mut wal, _) = Wal::open(cfg.clone()).expect("open");
+            wal.append_batch(&[
+                WalRecord::EntryBatch(vec![WalEntry {
+                    index: 1,
+                    term: 1,
+                    data: Bytes::from_static(b"entry-one-payload"),
+                }]),
+                WalRecord::ClusterConfig {
+                    commit_index: 1,
+                    data: Bytes::from_static(b"cluster-cfg-v1"),
+                },
+                WalRecord::EntryBatch(vec![WalEntry {
+                    index: 2,
+                    term: 1,
+                    data: Bytes::from_static(b"entry-two-payload"),
+                }]),
+            ])
+            .expect("append");
+        }
+
+        // Clean reopen verifies ClusterConfig recovery.
+        {
+            let (_wal, rec) = Wal::open(cfg.clone()).expect("reopen clean");
+            assert_eq!(
+                rec.cluster_config,
+                Some((1, Bytes::from_static(b"cluster-cfg-v1")))
+            );
+            assert_eq!(rec.entries.len(), 2);
+        }
+
+        // Flip a single bit in the FIRST frame (followed by subsequent valid frames -> bit-rot!).
+        let seg = segment_path(dir.path(), 1);
+        let mut raw = fs::read(&seg).expect("read wal");
+        raw[16] ^= 0x04;
+        fs::write(&seg, raw).expect("write bitrot");
+
+        let res = Wal::open(cfg);
+        assert!(
+            matches!(res, Err(StorageError::Corruption { .. })),
+            "mid-segment WAL bit-rot must refuse startup with StorageError::Corruption"
+        );
     }
 }

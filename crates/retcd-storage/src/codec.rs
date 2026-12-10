@@ -14,6 +14,7 @@ pub enum RecordKind {
     CurpSpecInsert = 4,
     CurpSpecRemove = 5,
     CompactPrefix = 6,
+    ClusterConfig = 7,
 }
 
 impl RecordKind {
@@ -25,6 +26,7 @@ impl RecordKind {
             4 => Some(Self::CurpSpecInsert),
             5 => Some(Self::CurpSpecRemove),
             6 => Some(Self::CompactPrefix),
+            7 => Some(Self::ClusterConfig),
             _ => None,
         }
     }
@@ -59,6 +61,7 @@ pub enum WalRecord {
     CurpSpecInsert(WalCurpSpec),
     CurpSpecRemove { client_id: u64, seq_num: u64 },
     CompactPrefix { first_index: u64 },
+    ClusterConfig { commit_index: u64, data: Bytes },
 }
 
 /// Encodes a single `WalRecord` frame into `dst`, computing hardware-accelerated CRC32C
@@ -117,6 +120,13 @@ pub fn encode_record(record: &WalRecord, dst: &mut Vec<u8>) {
             dst.extend_from_slice(&first_index.to_le_bytes());
             RecordKind::CompactPrefix
         }
+        WalRecord::ClusterConfig { commit_index, data } => {
+            dst.extend_from_slice(&commit_index.to_le_bytes());
+            let dlen = data.len() as u32;
+            dst.extend_from_slice(&dlen.to_le_bytes());
+            dst.extend_from_slice(data);
+            RecordKind::ClusterConfig
+        }
     };
 
     let payload_len = (dst.len() - start - FRAME_HEADER_LEN) as u32;
@@ -140,8 +150,13 @@ pub enum DecodeOutcome {
     },
     /// Clean end of written data in a preallocated zero-filled segment.
     EofZero,
-    /// Torn tail frame (partial write or CRC mismatch at end of segment).
+    /// Incomplete frame header/body at EOF (crash mid-write).
     TornTail,
+    /// Full frame present in buffer, but CRC32C mismatch (bit-rot if followed by more data
+    /// or in a non-tail segment; torn tail only if at the exact end of the active segment).
+    CrcMismatch {
+        frame_len: usize,
+    },
 }
 
 /// Decodes one WAL frame from `buf` starting at byte 0.
@@ -181,7 +196,9 @@ pub fn decode_record(buf: &[u8], file_offset: u64) -> Result<DecodeOutcome> {
     hasher.update(payload);
     let computed_crc = hasher.finalize();
     if computed_crc != stored_crc {
-        return Ok(DecodeOutcome::TornTail);
+        return Ok(DecodeOutcome::CrcMismatch {
+            frame_len: total_len,
+        });
     }
 
     let record = decode_payload(kind, payload, file_offset)?;
@@ -284,6 +301,18 @@ fn decode_payload(kind: RecordKind, payload: &[u8], offset: u64) -> Result<WalRe
         RecordKind::CompactPrefix => {
             let first_index = read_u64(payload, &mut pos, offset)?;
             Ok(WalRecord::CompactPrefix { first_index })
+        }
+        RecordKind::ClusterConfig => {
+            let commit_index = read_u64(payload, &mut pos, offset)?;
+            let dlen = read_u32(payload, &mut pos, offset)? as usize;
+            if pos + dlen > payload.len() {
+                return Err(StorageError::Corruption {
+                    offset,
+                    reason: "truncated cluster config payload".into(),
+                });
+            }
+            let data = Bytes::copy_from_slice(&payload[pos..pos + dlen]);
+            Ok(WalRecord::ClusterConfig { commit_index, data })
         }
     }
 }

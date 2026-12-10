@@ -8,10 +8,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::curp::SpecPool;
 use crate::log::RaftLog;
 use crate::types::{
-    decode_snapshot_envelope, encode_snapshot_envelope, ConsensusError, CurpFastAck,
-    CurpProposeOutcome, HardState, KeySpan, LinearizableReadDecision, LogEntry, LogIndex, NodeId,
-    OutboundMessage, PersistBatch, ProposeId, RaftConfig, RaftMessage, Ready, Role, SpecEntry,
-    Term,
+    decode_snapshot_envelope_v2, encode_snapshot_envelope_v2, ClusterConfig, ConfChange,
+    ConsensusError, CurpFastAck, CurpProposeOutcome, EntryType, HardState, KeySpan,
+    LinearizableReadDecision, LogEntry, LogIndex, NodeId, OutboundMessage, PersistBatch, ProposeId,
+    RaftConfig, RaftMessage, Ready, Role, SpecEntry, Term,
 };
 
 #[derive(Debug, Clone)]
@@ -44,6 +44,10 @@ struct PendingPersistEntry {
 /// Pure sans-IO deterministic Pipelined Raft + LeaseRead + CURP consensus core.
 pub struct RaftCore {
     cfg: RaftConfig,
+    cluster_config: ClusterConfig,
+    conf_applied_index: LogIndex,
+    pending_conf_index: LogIndex,
+
     role: Role,
     current_term: Term,
     voted_for: Option<NodeId>,
@@ -70,13 +74,19 @@ pub struct RaftCore {
     last_leader_contact_ms: u64,
     next_heartbeat_ms: u64,
     next_check_quorum_ms: u64,
+    last_tick_ms: u64,
     pre_votes_granted: FxHashSet<NodeId>,
     votes_granted: FxHashSet<NodeId>,
     recovered_spec_entries: Vec<SpecEntry>,
 
-    // Leader replication state
+    // Leader replication & transfer state
     progress: FxHashMap<NodeId, PeerProgress>,
     lease_valid_until_ms: u64,
+    /// Disabled for the remainder of `current_term` once `TimeoutNow` is sent to guarantee
+    /// zero stale LeaseReads even if `TimeoutNow` is arbitrarily delayed on the network.
+    term_lease_disabled: bool,
+    lead_transferee: Option<NodeId>,
+    transfer_started_ms: u64,
     next_read_id: u64,
     current_read_round: u64,
     pending_reads: VecDeque<PendingRead>,
@@ -87,6 +97,7 @@ pub struct RaftCore {
     // Staging buffers for Ready
     next_batch_id: u64,
     dirty_hard_state: bool,
+    dirty_cluster_config: Option<(LogIndex, ClusterConfig)>,
     pending_truncate_to: Option<LogIndex>,
     pending_entries: Vec<LogEntry>,
     pending_curp_inserts: Vec<SpecEntry>,
@@ -102,6 +113,8 @@ pub struct RaftCore {
     out_installed_snapshot: Option<(LogIndex, Term, Bytes)>,
     out_ready_reads: Vec<(u64, LogIndex)>,
     out_curp_fast_acks: Vec<CurpFastAck>,
+    out_conf_changed: Option<ClusterConfig>,
+    out_attr_announces: Vec<(NodeId, String, Vec<String>)>,
 }
 
 impl RaftCore {
@@ -113,6 +126,28 @@ impl RaftCore {
         snapshot: Option<(LogIndex, Term, Bytes)>,
         entries: Vec<LogEntry>,
         recovered_curp: Vec<SpecEntry>,
+    ) -> Self {
+        Self::new_with_cluster(
+            cfg,
+            now_ms,
+            hard_state,
+            snapshot,
+            entries,
+            recovered_curp,
+            None,
+        )
+    }
+
+    /// Creates a new `RaftCore`, optionally recovering prior WAL/Snapshot state and a
+    /// persisted committed `ClusterConfig` from WAL.
+    pub fn new_with_cluster(
+        mut cfg: RaftConfig,
+        now_ms: u64,
+        hard_state: Option<HardState>,
+        snapshot: Option<(LogIndex, Term, Bytes)>,
+        entries: Vec<LogEntry>,
+        recovered_curp: Vec<SpecEntry>,
+        recovered_cluster: Option<(LogIndex, ClusterConfig)>,
     ) -> Self {
         let mut rng = SmallRng::seed_from_u64(cfg.rng_seed);
         let timeout = Self::random_timeout(&cfg, &mut rng);
@@ -126,11 +161,15 @@ impl RaftCore {
         let hs = hard_state.unwrap_or_default();
         let mut spec_pool = SpecPool::new();
         let mut committed_curp_in_term = Vec::new();
+        let mut snap_cluster: Option<(LogIndex, ClusterConfig)> = None;
         if let Some((_, _, ref snap_blob)) = snapshot {
-            let (snap_pids, _) = decode_snapshot_envelope(snap_blob);
+            let (snap_pids, snap_cc, _) = decode_snapshot_envelope_v2(snap_blob);
             for pid in snap_pids {
                 spec_pool.mark_committed(pid);
                 committed_curp_in_term.push(pid);
+            }
+            if let Some(cc) = snap_cc {
+                snap_cluster = Some((snap_idx, cc));
             }
         }
         for s in recovered_curp {
@@ -139,8 +178,46 @@ impl RaftCore {
             }
         }
 
+        let (cluster_config, conf_applied_index) = match (snap_cluster, recovered_cluster) {
+            (Some((si, scc)), Some((wi, wcc))) => {
+                if wi >= si {
+                    (wcc, wi)
+                } else {
+                    (scc, si)
+                }
+            }
+            (Some((si, scc)), None) => (scc, si),
+            (None, Some((wi, wcc))) => (wcc, wi),
+            (None, None) => {
+                let mut cc = cfg
+                    .initial_cluster
+                    .clone()
+                    .unwrap_or_else(|| ClusterConfig::from_voters(&cfg.peers));
+                if cfg.start_as_learner {
+                    cc.members
+                        .entry(cfg.node_id)
+                        .and_modify(|m| m.is_learner = true)
+                        .or_insert_with(|| crate::types::MemberInfo {
+                            id: cfg.node_id,
+                            name: format!("retcd-{}", cfg.node_id),
+                            peer_urls: Vec::new(),
+                            client_urls: Vec::new(),
+                            is_learner: true,
+                        });
+                    if cfg.node_id >= cc.next_member_id {
+                        cc.next_member_id = cfg.node_id.saturating_add(1);
+                    }
+                }
+                (cc, 0)
+            }
+        };
+        cfg.peers = cluster_config.all_peer_ids();
+
         let mut core = Self {
             cfg,
+            cluster_config,
+            conf_applied_index,
+            pending_conf_index: 0,
             role: Role::Follower,
             current_term: hs.term,
             voted_for: hs.voted_for,
@@ -159,17 +236,22 @@ impl RaftCore {
             last_leader_contact_ms: 0,
             next_heartbeat_ms: 0,
             next_check_quorum_ms: 0,
+            last_tick_ms: now_ms,
             pre_votes_granted: FxHashSet::default(),
             votes_granted: FxHashSet::default(),
             recovered_spec_entries: Vec::new(),
             progress: FxHashMap::default(),
             lease_valid_until_ms: 0,
+            term_lease_disabled: false,
+            lead_transferee: None,
+            transfer_started_ms: 0,
             next_read_id: 1,
             current_read_round: 0,
             pending_reads: VecDeque::new(),
             spec_pool,
             next_batch_id: 1,
             dirty_hard_state: false,
+            dirty_cluster_config: None,
             pending_truncate_to: None,
             pending_entries: Vec::new(),
             pending_curp_inserts: Vec::new(),
@@ -182,10 +264,13 @@ impl RaftCore {
             out_installed_snapshot: None,
             out_ready_reads: Vec::new(),
             out_curp_fast_acks: Vec::new(),
+            out_conf_changed: None,
+            out_attr_announces: Vec::new(),
         };
 
-        // Single-node cluster can elect itself cleanly on first tick.
-        if core.cfg.peers.len() == 1 {
+        // Single-voter cluster can elect itself cleanly on first tick.
+        if core.cluster_config.voter_count() == 1 && core.cluster_config.is_voter(core.cfg.node_id)
+        {
             core.election_deadline_ms = now_ms;
         }
         core
@@ -252,9 +337,107 @@ impl RaftCore {
     pub fn has_valid_lease(&self, now_ms: u64) -> bool {
         self.role == Role::Leader
             && self.cfg.lease_read_enabled
+            && !self.term_lease_disabled
+            && self.lead_transferee.is_none()
             && self.commit_index >= self.term_start_index
             && self.term_start_index > 0
-            && (self.cfg.peers.len() == 1 || now_ms < self.lease_valid_until_ms)
+            && (self.cluster_config.voter_count() == 1 || now_ms < self.lease_valid_until_ms)
+    }
+
+    #[inline]
+    pub fn cluster_config(&self) -> &ClusterConfig {
+        &self.cluster_config
+    }
+
+    #[inline]
+    pub fn is_learner(&self) -> bool {
+        self.cluster_config.is_learner(self.cfg.node_id)
+    }
+
+    #[inline]
+    pub fn is_voter(&self) -> bool {
+        self.cluster_config.is_voter(self.cfg.node_id)
+    }
+
+    #[inline]
+    pub fn voter_quorum(&self) -> usize {
+        self.cluster_config.quorum()
+    }
+
+    #[inline]
+    pub fn term_at(&self, index: LogIndex) -> Option<Term> {
+        self.log.term_at(index)
+    }
+
+    #[inline]
+    pub fn snapshot_term(&self) -> Term {
+        self.log.snapshot_term()
+    }
+
+    #[inline]
+    pub fn lead_transferee(&self) -> Option<NodeId> {
+        self.lead_transferee
+    }
+
+    pub fn peer_match_index(&self, id: NodeId) -> Option<LogIndex> {
+        self.progress.get(&id).map(|p| p.match_index)
+    }
+
+    pub fn has_inflight_snapshots(&self) -> bool {
+        self.progress.values().any(|p| p.snapshot_inflight)
+    }
+
+    /// Checks whether a learner member has caught up sufficiently to be promoted safely to voter.
+    pub fn check_learner_ready(&self, id: NodeId) -> Result<(), ConsensusError> {
+        if self.role != Role::Leader {
+            return Err(ConsensusError::NotLeader {
+                leader_id: self.leader_id,
+            });
+        }
+        if !self.cluster_config.contains(id) {
+            return Err(ConsensusError::MemberNotFound(id));
+        }
+        if !self.cluster_config.is_learner(id) {
+            return Err(ConsensusError::MemberNotLearner(id));
+        }
+        let match_index = self.progress.get(&id).map_or(0, |p| p.match_index);
+        let leader_commit = self.commit_index;
+        let ready = if leader_commit == 0 {
+            true
+        } else {
+            match_index > 0
+                && match_index >= self.log.snapshot_index()
+                && (match_index.saturating_mul(10) >= leader_commit.saturating_mul(9)
+                    || leader_commit.saturating_sub(match_index) <= 100)
+        };
+        if !ready {
+            return Err(ConsensusError::LearnerNotReady {
+                id,
+                match_index,
+                leader_commit,
+            });
+        }
+        Ok(())
+    }
+
+    /// Queues a peer announcement of this member's human-readable `name` and `client_urls`
+    /// to the current leader so newly joined learners publish their metadata cleanly.
+    pub fn announce_attrs_to_leader(&mut self, name: String, client_urls: Vec<String>) {
+        if self.role == Role::Leader {
+            return;
+        }
+        if let Some(lid) = self.leader_id {
+            if lid != self.cfg.node_id {
+                self.out_messages.push(OutboundMessage {
+                    to: lid,
+                    msg: RaftMessage::MemberAttrsAnnounce {
+                        from: self.cfg.node_id,
+                        name,
+                        client_urls,
+                    },
+                });
+            }
+        }
     }
 
     #[inline]
@@ -306,11 +489,57 @@ impl RaftCore {
 
     // ---- Core driving methods ----
 
-    /// Advances timers (elections, heartbeats, CheckQuorum).
+    /// Advances timers (elections, heartbeats, CheckQuorum, leadership transfer).
     pub fn tick(&mut self, now_ms: u64) {
+        // Monotonic clock stall / jump detector: if local tick jumps abnormally forward
+        // (e.g. VM pause / process freeze) OR backwards (non-monotonic clock skew), revoke
+        // leader lease immediately and re-anchor timers so reads fall back to quorum ReadIndex
+        // and elections/heartbeats can never deadlock.
+        if self.last_tick_ms > 0 {
+            if now_ms < self.last_tick_ms {
+                self.lease_valid_until_ms = 0;
+                self.next_heartbeat_ms = now_ms;
+                self.next_check_quorum_ms = now_ms.saturating_add(self.cfg.election_timeout_min_ms);
+                self.last_leader_contact_ms = self.last_leader_contact_ms.min(now_ms);
+                self.transfer_started_ms = self.transfer_started_ms.min(now_ms);
+                self.reset_election_deadline(now_ms);
+                for p in self.progress.values_mut() {
+                    p.last_active_ms = p.last_active_ms.min(now_ms);
+                    p.last_ack_send_ms = p.last_ack_send_ms.min(now_ms);
+                }
+            } else if now_ms.saturating_sub(self.last_tick_ms)
+                > self.cfg.heartbeat_interval_ms.saturating_mul(3)
+            {
+                self.lease_valid_until_ms = 0;
+            }
+        }
+        self.last_tick_ms = now_ms;
+
         match self.role {
             Role::Leader => {
-                if self.cfg.peers.len() > 1 && now_ms >= self.next_check_quorum_ms {
+                if let Some(target) = self.lead_transferee {
+                    if now_ms.saturating_sub(self.transfer_started_ms)
+                        > self.cfg.election_timeout_max_ms
+                    {
+                        self.lead_transferee = None;
+                    } else if now_ms >= self.next_heartbeat_ms {
+                        // Retry TimeoutNow if transferee is already caught up (guards against packet drop).
+                        if self
+                            .progress
+                            .get(&target)
+                            .is_some_and(|p| p.match_index >= self.log.last_index())
+                        {
+                            self.out_messages.push(OutboundMessage {
+                                to: target,
+                                msg: RaftMessage::TimeoutNow {
+                                    term: self.current_term,
+                                    leader_id: self.cfg.node_id,
+                                },
+                            });
+                        }
+                    }
+                }
+                if self.cluster_config.voter_count() > 1 && now_ms >= self.next_check_quorum_ms {
                     self.next_check_quorum_ms = now_ms + self.cfg.election_timeout_min_ms;
                     if !self.check_quorum(now_ms) {
                         self.become_follower(self.current_term, None, now_ms);
@@ -323,9 +552,13 @@ impl RaftCore {
                 }
             }
             Role::Follower | Role::PreCandidate | Role::Candidate => {
+                // Learners and removed members NEVER start elections!
+                if !self.cluster_config.is_voter(self.cfg.node_id) {
+                    return;
+                }
                 if now_ms >= self.election_deadline_ms {
-                    if self.cfg.peers.len() == 1 {
-                        self.start_election(now_ms);
+                    if self.cluster_config.voter_count() == 1 {
+                        self.start_election_inner(now_ms, false);
                     } else {
                         self.start_pre_vote(now_ms);
                     }
@@ -345,12 +578,16 @@ impl RaftCore {
                 leader_id: self.leader_id,
             });
         }
+        if self.lead_transferee.is_some() {
+            return Err(ConsensusError::TransferInProgress);
+        }
         let mut indices = Vec::with_capacity(payloads.len());
         for (propose_id, data) in payloads {
             let idx = self.log.last_index() + 1;
             let entry = LogEntry {
                 index: idx,
                 term: self.current_term,
+                entry_type: EntryType::Normal,
                 propose_id,
                 data,
             };
@@ -361,6 +598,142 @@ impl RaftCore {
         // Immediately pipeline AppendEntries to followers IN PARALLEL with local WAL sync!
         self.broadcast_append(now_ms, false);
         Ok(indices)
+    }
+
+    /// Proposes a safe single-step Raft membership change (Raft Dissertation §4.1).
+    ///
+    /// Enforces that at most ONE uncommitted membership change is ever in flight
+    /// (`commit_index >= pending_conf_index`) and that the leader has committed an entry
+    /// in its current term (`commit_index >= term_start_index`).
+    pub fn propose_conf_change(
+        &mut self,
+        cc: ConfChange,
+        now_ms: u64,
+    ) -> Result<LogIndex, ConsensusError> {
+        if self.role != Role::Leader {
+            return Err(ConsensusError::NotLeader {
+                leader_id: self.leader_id,
+            });
+        }
+        if self.lead_transferee.is_some() {
+            return Err(ConsensusError::TransferInProgress);
+        }
+        if self.term_start_index == 0 || self.commit_index < self.term_start_index {
+            return Err(ConsensusError::LeaderNotReady);
+        }
+        if self.pending_conf_index > self.commit_index {
+            return Err(ConsensusError::ConfChangeInProgress);
+        }
+
+        match &cc {
+            ConfChange::AddNode {
+                id,
+                peer_urls,
+                is_learner,
+                ..
+            } => {
+                if self.cluster_config.contains(*id) {
+                    return Err(ConsensusError::MemberAlreadyExists(*id));
+                }
+                if let Some(dup) = self.cluster_config.has_peer_url_conflict(peer_urls, None) {
+                    return Err(ConsensusError::PeerUrlAlreadyExists(dup));
+                }
+                if *is_learner
+                    && self.cluster_config.learner_count()
+                        >= self.cluster_config.voter_count().max(1)
+                {
+                    return Err(ConsensusError::TooManyLearners);
+                }
+            }
+            ConfChange::RemoveNode { id } => {
+                if !self.cluster_config.contains(*id) {
+                    return Err(ConsensusError::MemberNotFound(*id));
+                }
+                if self.cluster_config.is_voter(*id) && self.cluster_config.voter_count() <= 1 {
+                    return Err(ConsensusError::CannotRemoveLastVoter);
+                }
+            }
+            ConfChange::PromoteLearner { id } => {
+                self.check_learner_ready(*id)?;
+            }
+            ConfChange::UpdatePeer { id, peer_urls } => {
+                if !self.cluster_config.contains(*id) {
+                    return Err(ConsensusError::MemberNotFound(*id));
+                }
+                if let Some(dup) = self
+                    .cluster_config
+                    .has_peer_url_conflict(peer_urls, Some(*id))
+                {
+                    return Err(ConsensusError::PeerUrlAlreadyExists(dup));
+                }
+            }
+            ConfChange::UpdateMemberAttrs { id, .. } => {
+                if !self.cluster_config.contains(*id) {
+                    return Err(ConsensusError::MemberNotFound(*id));
+                }
+            }
+        }
+
+        let idx = self.log.last_index() + 1;
+        let entry = LogEntry {
+            index: idx,
+            term: self.current_term,
+            entry_type: EntryType::ConfChange,
+            propose_id: None,
+            data: cc.encode(),
+        };
+        self.log.append(entry.clone());
+        self.pending_entries.push(entry);
+        self.pending_conf_index = idx;
+        self.broadcast_append(now_ms, false);
+        Ok(idx)
+    }
+
+    /// Initiates smooth Raft leadership transfer (`Maintenance.MoveLeader`, Raft §3.10).
+    ///
+    /// Immediately revokes and disables `LeaseRead` for the remainder of `current_term`
+    /// before transmitting `TimeoutNow`, guaranteeing zero stale reads even under arbitrary
+    /// network packet delays.
+    pub fn transfer_leadership(
+        &mut self,
+        target_id: NodeId,
+        now_ms: u64,
+    ) -> Result<(), ConsensusError> {
+        if self.role != Role::Leader {
+            return Err(ConsensusError::NotLeader {
+                leader_id: self.leader_id,
+            });
+        }
+        if target_id == self.cfg.node_id {
+            return Ok(());
+        }
+        if !self.cluster_config.is_voter(target_id) {
+            return Err(ConsensusError::BadLeaderTransferee(target_id));
+        }
+
+        self.lead_transferee = Some(target_id);
+        self.transfer_started_ms = now_ms;
+        // Safety invariant: revoke LeaseRead immediately and disable for rest of this term
+        // so a delayed TimeoutNow can never overlap with a renewed lease in `current_term`.
+        self.lease_valid_until_ms = 0;
+        self.term_lease_disabled = true;
+
+        let caught_up = self
+            .progress
+            .get(&target_id)
+            .is_some_and(|p| p.match_index >= self.log.last_index());
+        if caught_up {
+            self.out_messages.push(OutboundMessage {
+                to: target_id,
+                msg: RaftMessage::TimeoutNow {
+                    term: self.current_term,
+                    leader_id: self.cfg.node_id,
+                },
+            });
+        } else {
+            self.send_append_to(target_id, now_ms, false);
+        }
+        Ok(())
     }
 
     /// Handles a CURP 1-RTT Fast Path proposal on ANY replica (Leader or Witness).
@@ -377,6 +750,15 @@ impl RaftCore {
             };
         }
 
+        // Non-voting learners or leaders mid-transfer cannot act as CURP fast witnesses.
+        if !self.cluster_config.is_voter(self.cfg.node_id) || self.lead_transferee.is_some() {
+            return CurpProposeOutcome::Conflict {
+                term: self.current_term,
+                is_leader: self.role == Role::Leader,
+                log_index: None,
+            };
+        }
+
         let is_leader = self.role == Role::Leader;
         let has_conflict = self.spec_pool.conflicts_with(&spans, Some(id));
 
@@ -387,6 +769,7 @@ impl RaftCore {
                 let entry = LogEntry {
                     index: idx,
                     term: self.current_term,
+                    entry_type: EntryType::Normal,
                     propose_id: Some(id),
                     data,
                 };
@@ -421,6 +804,7 @@ impl RaftCore {
             let entry = LogEntry {
                 index: idx,
                 term: self.current_term,
+                entry_type: EntryType::Normal,
                 propose_id: Some(id),
                 data,
             };
@@ -524,11 +908,13 @@ impl RaftCore {
                 candidate_id,
                 last_log_index,
                 last_log_term,
+                is_leader_transfer,
             } => self.handle_request_vote_req(
                 term,
                 candidate_id,
                 last_log_index,
                 last_log_term,
+                is_leader_transfer,
                 now_ms,
             ),
             RaftMessage::RequestVoteResp {
@@ -607,6 +993,18 @@ impl RaftCore {
                 echo_send_ms,
                 now_ms,
             ),
+            RaftMessage::TimeoutNow { term, leader_id } => {
+                self.handle_timeout_now(term, leader_id, now_ms);
+            }
+            RaftMessage::MemberAttrsAnnounce {
+                from,
+                name,
+                client_urls,
+            } => {
+                if self.role == Role::Leader && self.cluster_config.contains(from) {
+                    self.out_attr_announces.push((from, name, client_urls));
+                }
+            }
         }
     }
 
@@ -634,14 +1032,14 @@ impl RaftCore {
                 p.last_ack_send_ms = now_ms;
             }
             let old_commit = self.commit_index;
-            self.maybe_advance_commit_index();
+            self.maybe_advance_commit_index(now_ms);
             self.recompute_lease();
             self.resolve_pending_reads();
-            if self.commit_index > old_commit {
+            if self.commit_index > old_commit && self.role == Role::Leader {
                 self.notify_commit_to_idle_peers(now_ms);
             }
         } else {
-            self.advance_follower_commit();
+            self.advance_follower_commit(now_ms);
         }
     }
 
@@ -689,9 +1087,33 @@ impl RaftCore {
             .collect()
     }
 
+    /// Immediately dispatches `InstallSnapshotReq` to any lagging peers once `latest_snapshot`
+    /// has been lazily populated via [`Self::set_snapshot_blob`].
+    pub fn send_pending_snapshots(&mut self, now_ms: u64) {
+        if self.role != Role::Leader || self.latest_snapshot.is_none() {
+            return;
+        }
+        let snap_idx = self.log.snapshot_index();
+        let targets: Vec<NodeId> = self
+            .progress
+            .iter()
+            .filter_map(|(&id, p)| {
+                if id != self.cfg.node_id && p.next_index <= snap_idx && !p.snapshot_inflight {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for peer in targets {
+            self.send_append_to(peer, now_ms, false);
+        }
+    }
+
     /// Records a newly created local MVCC snapshot so the Raft log prefix can be compacted
     /// and lagging followers can be caught up via `InstallSnapshotReq`.
-    /// Returns the consensus-enveloped snapshot bytes to persist to disk.
+    /// Returns the consensus-enveloped snapshot bytes (`RCS2`, including `ClusterConfig`)
+    /// to persist to disk.
     pub fn install_local_snapshot(
         &mut self,
         last_index: LogIndex,
@@ -714,17 +1136,19 @@ impl RaftCore {
                 }
             }
         }
-        let enveloped = encode_snapshot_envelope(&curp_ids, &app_data);
+        let enveloped =
+            encode_snapshot_envelope_v2(&curp_ids, Some(&self.cluster_config), &app_data);
         self.log.compact_to(last_index);
         self.latest_snapshot = Some((last_index, last_term, enveloped.clone()));
         Some(enveloped)
     }
 
     /// Extracts all pending persistence batches, outbound messages, committed entries,
-    /// ready ReadIndex handles, and CURP fast acks.
+    /// ready ReadIndex handles, CURP fast acks, and applied cluster config changes.
     pub fn take_ready(&mut self) -> Ready {
         let mut persist = None;
         let has_persist = self.dirty_hard_state
+            || self.dirty_cluster_config.is_some()
             || self.pending_truncate_to.is_some()
             || !self.pending_entries.is_empty()
             || !self.pending_curp_inserts.is_empty()
@@ -750,6 +1174,10 @@ impl RaftCore {
                 curp_inserts: std::mem::take(&mut self.pending_curp_inserts),
                 curp_removes: std::mem::take(&mut self.pending_curp_removes),
                 snapshot: self.pending_snapshot_persist.take(),
+                cluster_config: self
+                    .dirty_cluster_config
+                    .take()
+                    .map(|(idx, cc)| (idx, cc.encode())),
             };
             let persisted_log_index = self.log.last_index();
             self.inflight_persists.push_back(PendingPersistEntry {
@@ -798,6 +1226,8 @@ impl RaftCore {
             installed_snapshot: self.out_installed_snapshot.take(),
             ready_reads: std::mem::take(&mut self.out_ready_reads),
             curp_fast_acks: std::mem::take(&mut self.out_curp_fast_acks),
+            conf_changed: self.out_conf_changed.take(),
+            attr_announces: std::mem::take(&mut self.out_attr_announces),
         }
     }
 
@@ -826,10 +1256,12 @@ impl RaftCore {
             self.current_term = term;
             self.voted_for = None;
             self.dirty_hard_state = true;
+            self.term_lease_disabled = false;
         }
         self.role = Role::Follower;
         self.leader_id = leader_id;
         self.lease_valid_until_ms = 0;
+        self.lead_transferee = None;
         self.term_start_index = 0;
         self.pre_votes_granted.clear();
         self.votes_granted.clear();
@@ -839,6 +1271,9 @@ impl RaftCore {
     }
 
     fn start_pre_vote(&mut self, now_ms: u64) {
+        if !self.cluster_config.is_voter(self.cfg.node_id) {
+            return;
+        }
         self.role = Role::PreCandidate;
         self.leader_id = None;
         self.pre_votes_granted.clear();
@@ -849,10 +1284,12 @@ impl RaftCore {
         let last_log_index = self.log.last_index();
         let last_log_term = self.log.last_term();
 
-        for &peer in &self.cfg.peers {
-            if peer == self.cfg.node_id {
-                continue;
-            }
+        let voters: Vec<NodeId> = self
+            .cluster_config
+            .voters()
+            .filter(|&p| p != self.cfg.node_id)
+            .collect();
+        for peer in voters {
             self.out_messages.push(OutboundMessage {
                 to: peer,
                 msg: RaftMessage::PreVoteReq {
@@ -865,18 +1302,23 @@ impl RaftCore {
         }
     }
 
-    fn start_election(&mut self, now_ms: u64) {
+    fn start_election_inner(&mut self, now_ms: u64, is_leader_transfer: bool) {
+        if !self.cluster_config.is_voter(self.cfg.node_id) {
+            return;
+        }
         self.role = Role::Candidate;
         self.current_term += 1;
         self.voted_for = Some(self.cfg.node_id);
         self.dirty_hard_state = true;
+        self.term_lease_disabled = false;
+        self.lead_transferee = None;
         self.leader_id = None;
         self.votes_granted.clear();
         self.votes_granted.insert(self.cfg.node_id);
         self.recovered_spec_entries = self.spec_pool.snapshot();
         self.reset_election_deadline(now_ms);
 
-        if self.votes_granted.len() >= self.cfg.quorum() {
+        if self.votes_granted.len() >= self.voter_quorum() {
             self.become_leader(now_ms);
             return;
         }
@@ -884,10 +1326,12 @@ impl RaftCore {
         let term = self.current_term;
         let last_log_index = self.log.last_index();
         let last_log_term = self.log.last_term();
-        for &peer in &self.cfg.peers {
-            if peer == self.cfg.node_id {
-                continue;
-            }
+        let voters: Vec<NodeId> = self
+            .cluster_config
+            .voters()
+            .filter(|&p| p != self.cfg.node_id)
+            .collect();
+        for peer in voters {
             // Defer RequestVoteReq until HardState (term + self-vote) is durable!
             self.pending_deferred_msgs.push(OutboundMessage {
                 to: peer,
@@ -896,6 +1340,7 @@ impl RaftCore {
                     candidate_id: self.cfg.node_id,
                     last_log_index,
                     last_log_term,
+                    is_leader_transfer,
                 },
             });
         }
@@ -905,8 +1350,20 @@ impl RaftCore {
         self.role = Role::Leader;
         self.leader_id = Some(self.cfg.node_id);
         self.lease_valid_until_ms = 0;
+        self.term_lease_disabled = false;
+        self.lead_transferee = None;
         self.next_heartbeat_ms = now_ms + self.cfg.heartbeat_interval_ms;
         self.next_check_quorum_ms = now_ms + self.cfg.election_timeout_min_ms;
+
+        // Scan uncommitted log suffix for any in-flight ConfChange entry (single-step §4.1 guard!).
+        self.pending_conf_index = 0;
+        for idx in (self.commit_index + 1)..=self.log.last_index() {
+            if let Some(e) = self.log.entry_at(idx) {
+                if e.entry_type == EntryType::ConfChange {
+                    self.pending_conf_index = idx;
+                }
+            }
+        }
 
         // Recover any uncommitted CURP fast-path commands collected from vote quorum.
         // Deduplicate by ProposeId (highest term wins) and exclude already-logged/committed IDs.
@@ -949,6 +1406,7 @@ impl RaftCore {
             let noop = LogEntry {
                 index: first_idx,
                 term: self.current_term,
+                entry_type: EntryType::Normal,
                 propose_id: None,
                 data: Bytes::new(),
             };
@@ -960,6 +1418,7 @@ impl RaftCore {
                 let entry = LogEntry {
                     index: idx,
                     term: self.current_term,
+                    entry_type: EntryType::Normal,
                     propose_id: Some(s.id),
                     data: s.data,
                 };
@@ -970,7 +1429,7 @@ impl RaftCore {
 
         let next_idx = self.log.last_index() + 1;
         self.progress.clear();
-        for &peer in &self.cfg.peers {
+        for peer in self.cluster_config.all_peer_ids() {
             let is_self = peer == self.cfg.node_id;
             self.progress.insert(
                 peer,
@@ -990,6 +1449,16 @@ impl RaftCore {
         self.broadcast_append(now_ms, true);
     }
 
+    fn handle_timeout_now(&mut self, term: Term, leader_id: NodeId, now_ms: u64) {
+        if term < self.current_term || !self.cluster_config.is_voter(self.cfg.node_id) {
+            return;
+        }
+        if term > self.current_term {
+            self.become_follower(term, Some(leader_id), now_ms);
+        }
+        self.start_election_inner(now_ms, true);
+    }
+
     fn handle_pre_vote_req(
         &mut self,
         term: Term,
@@ -998,6 +1467,11 @@ impl RaftCore {
         last_log_term: Term,
         now_ms: u64,
     ) {
+        // Raft §4.1 liveness: a lagging learner whose own `PromoteLearner` entry has already
+        // committed on the majority (before it receives `leader_commit`) MUST be able to grant
+        // PreVote/RequestVote so the remaining voters can elect a leader and deliver the commit.
+        // Safety is strictly preserved because candidates only tally votes from `is_voter(from)`
+        // and every node persists at most one `voted_for` per term.
         let granted = !self.within_leader_lease(now_ms)
             && term > self.current_term
             && self.log.is_up_to_date(last_log_index, last_log_term);
@@ -1019,10 +1493,10 @@ impl RaftCore {
         if self.role != Role::PreCandidate {
             return;
         }
-        if vote_granted {
+        if vote_granted && self.cluster_config.is_voter(from) {
             self.pre_votes_granted.insert(from);
-            if self.pre_votes_granted.len() >= self.cfg.quorum() {
-                self.start_election(now_ms);
+            if self.pre_votes_granted.len() >= self.voter_quorum() {
+                self.start_election_inner(now_ms, false);
             }
         }
     }
@@ -1033,11 +1507,20 @@ impl RaftCore {
         candidate_id: NodeId,
         last_log_index: LogIndex,
         last_log_term: Term,
+        is_leader_transfer: bool,
         now_ms: u64,
     ) {
         // LeaseRead & disruptive-server safety guard: ignore RequestVote while a valid
-        // leader has contacted us within election_timeout_min_ms.
-        if self.within_leader_lease(now_ms) && self.leader_id != Some(candidate_id) {
+        // leader has contacted us within election_timeout_min_ms, EXCEPT for an explicit
+        // leader transfer (`is_leader_transfer`, where the old leader already revoked its
+        // own lease for the remainder of the term before sending `TimeoutNow`).
+        // Note: like `handle_pre_vote_req`, we intentionally do NOT reject solely because our
+        // lagging local `cluster_config` still shows us as a learner; candidates strictly filter
+        // vote tallies by `cluster_config.is_voter(from)` and we persist at most one vote/term.
+        if !is_leader_transfer
+            && self.within_leader_lease(now_ms)
+            && self.leader_id != Some(candidate_id)
+        {
             self.out_messages.push(OutboundMessage {
                 to: candidate_id,
                 msg: RaftMessage::RequestVoteResp {
@@ -1107,10 +1590,10 @@ impl RaftCore {
         if self.role != Role::Candidate || term != self.current_term {
             return;
         }
-        if vote_granted {
+        if vote_granted && self.cluster_config.is_voter(from) {
             self.votes_granted.insert(from);
             self.recovered_spec_entries.extend(spec_pool);
-            if self.votes_granted.len() >= self.cfg.quorum() {
+            if self.votes_granted.len() >= self.voter_quorum() {
                 self.become_leader(now_ms);
             }
         }
@@ -1283,7 +1766,7 @@ impl RaftCore {
         if needs_defer {
             self.pending_deferred_msgs.push(resp);
         } else {
-            self.advance_follower_commit();
+            self.advance_follower_commit(now_ms);
             self.out_messages.push(resp);
         }
     }
@@ -1296,13 +1779,107 @@ impl RaftCore {
         }
     }
 
-    fn advance_follower_commit(&mut self) {
+    fn advance_follower_commit(&mut self, now_ms: u64) {
         let target = self
             .follower_leader_commit
             .min(self.persisted_index)
             .min(self.log.last_index());
         if target > self.commit_index {
-            self.commit_index = target;
+            self.advance_commit_to(target, now_ms);
+        }
+    }
+
+    /// Advances `commit_index` up to `target_commit`, applying any committed `ConfChange`
+    /// entries in strict log index order. Returns `true` if a `ConfChange` was applied and
+    /// caller should re-evaluate quorum under the updated configuration.
+    fn advance_commit_to(&mut self, target_commit: LogIndex, now_ms: u64) -> bool {
+        let mut applied_conf = false;
+        while self.commit_index < target_commit {
+            let mut next_conf: Option<(LogIndex, Bytes)> = None;
+            for idx in (self.commit_index + 1)..=target_commit {
+                if let Some(e) = self.log.entry_at(idx) {
+                    if e.entry_type == EntryType::ConfChange {
+                        next_conf = Some((idx, e.data.clone()));
+                        break;
+                    }
+                }
+            }
+            let Some((conf_idx, cc_bytes)) = next_conf else {
+                self.commit_index = target_commit;
+                break;
+            };
+            self.commit_index = conf_idx;
+            if conf_idx > self.conf_applied_index {
+                if let Ok(cc) = ConfChange::decode(&cc_bytes) {
+                    self.apply_committed_conf_change(conf_idx, cc, now_ms);
+                    applied_conf = true;
+                }
+                if self.role == Role::Leader {
+                    if !self.cluster_config.is_voter(self.cfg.node_id) {
+                        // Leader removed itself: push updated commit index to remaining peers,
+                        // then step down cleanly!
+                        self.broadcast_append(now_ms, true);
+                        self.become_follower(self.current_term, None, now_ms);
+                        return true;
+                    }
+                    // Re-evaluate quorum under the new configuration before committing further.
+                    return true;
+                }
+            }
+        }
+        applied_conf
+    }
+
+    fn apply_committed_conf_change(&mut self, idx: LogIndex, cc: ConfChange, now_ms: u64) {
+        let added_peer = match &cc {
+            ConfChange::AddNode { id, .. } => Some(*id),
+            _ => None,
+        };
+        let removed_peer = match &cc {
+            ConfChange::RemoveNode { id } => Some(*id),
+            _ => None,
+        };
+        let old_quorum = self.cluster_config.quorum();
+
+        self.cluster_config.apply_conf_change(&cc);
+        self.conf_applied_index = idx;
+        self.cfg.peers = self.cluster_config.all_peer_ids();
+        self.dirty_cluster_config = Some((idx, self.cluster_config.clone()));
+        self.out_conf_changed = Some(self.cluster_config.clone());
+
+        if self.role == Role::Leader {
+            if let Some(pid) = added_peer {
+                if pid != self.cfg.node_id && !self.progress.contains_key(&pid) {
+                    self.progress.insert(
+                        pid,
+                        PeerProgress {
+                            match_index: 0,
+                            next_index: self.log.last_index() + 1,
+                            inflight: VecDeque::new(),
+                            last_sent_commit: 0,
+                            last_ack_send_ms: 0,
+                            last_read_round: 0,
+                            last_active_ms: now_ms,
+                            snapshot_inflight: false,
+                        },
+                    );
+                    self.send_append_to(pid, now_ms, true);
+                }
+            }
+            if let Some(pid) = removed_peer {
+                self.progress.remove(&pid);
+                if self.lead_transferee == Some(pid) {
+                    self.lead_transferee = None;
+                }
+            }
+            if self.cluster_config.quorum() > old_quorum {
+                // Quorum increased (e.g., 1->2 or 2->3 voters): invalidate old lease immediately!
+                self.lease_valid_until_ms = 0;
+            }
+        } else if self.cluster_config.voter_count() == 1
+            && self.cluster_config.is_voter(self.cfg.node_id)
+        {
+            self.election_deadline_ms = now_ms;
         }
     }
 
@@ -1357,10 +1934,24 @@ impl RaftCore {
             let peer_needs_commit = prog.inflight.is_empty()
                 && prog.match_index >= self.commit_index
                 && prog.last_sent_commit < self.commit_index;
+            let trigger_timeout_now =
+                self.lead_transferee == Some(from) && prog.match_index >= self.log.last_index();
             let old_commit = self.commit_index;
-            self.maybe_advance_commit_index();
+            self.maybe_advance_commit_index(now_ms);
             self.recompute_lease();
             self.resolve_pending_reads();
+            if self.role != Role::Leader {
+                return;
+            }
+            if trigger_timeout_now {
+                self.out_messages.push(OutboundMessage {
+                    to: from,
+                    msg: RaftMessage::TimeoutNow {
+                        term: self.current_term,
+                        leader_id: self.cfg.node_id,
+                    },
+                });
+            }
             if need_more {
                 self.send_append_to(from, now_ms, false);
             } else if peer_needs_commit && self.commit_index == old_commit {
@@ -1438,7 +2029,7 @@ impl RaftCore {
             return;
         }
 
-        let (snap_pids, app_data) = decode_snapshot_envelope(&data);
+        let (snap_pids, snap_cc, app_data) = decode_snapshot_envelope_v2(&data);
         if last_included_term > self.committed_term {
             self.committed_term = last_included_term;
             self.committed_curp_in_term.clear();
@@ -1453,6 +2044,13 @@ impl RaftCore {
                 self.committed_curp_in_term.push(pid);
             }
             self.pending_curp_removes.push(pid);
+        }
+        if let Some(cc) = snap_cc {
+            self.cluster_config = cc.clone();
+            self.conf_applied_index = last_included_index;
+            self.cfg.peers = self.cluster_config.all_peer_ids();
+            self.dirty_cluster_config = Some((last_included_index, cc.clone()));
+            self.out_conf_changed = Some(cc);
         }
 
         self.log
@@ -1495,6 +2093,7 @@ impl RaftCore {
         if self.role != Role::Leader || term != self.current_term {
             return;
         }
+        let mut trigger_timeout_now = false;
         if let Some(prog) = self.progress.get_mut(&from) {
             prog.snapshot_inflight = false;
             prog.last_active_ms = now_ms;
@@ -1506,18 +2105,32 @@ impl RaftCore {
                 prog.next_index = match_index + 1;
                 prog.inflight.clear();
             }
+            if self.lead_transferee == Some(from) && prog.match_index >= self.log.last_index() {
+                trigger_timeout_now = true;
+            }
         }
-        self.maybe_advance_commit_index();
+        self.maybe_advance_commit_index(now_ms);
         self.recompute_lease();
+        if self.role != Role::Leader {
+            return;
+        }
+        if trigger_timeout_now {
+            self.out_messages.push(OutboundMessage {
+                to: from,
+                msg: RaftMessage::TimeoutNow {
+                    term: self.current_term,
+                    leader_id: self.cfg.node_id,
+                },
+            });
+        }
         self.send_append_to(from, now_ms, false);
     }
 
     fn broadcast_append(&mut self, now_ms: u64, force_empty: bool) {
         let peers: Vec<NodeId> = self
-            .cfg
-            .peers
-            .iter()
-            .copied()
+            .cluster_config
+            .all_peer_ids()
+            .into_iter()
             .filter(|&p| p != self.cfg.node_id)
             .collect();
         for peer in peers {
@@ -1643,31 +2256,50 @@ impl RaftCore {
         }
     }
 
-    fn maybe_advance_commit_index(&mut self) {
-        if self.role != Role::Leader {
-            return;
-        }
-        let mut matches: Vec<LogIndex> = self.progress.values().map(|p| p.match_index).collect();
-        matches.sort_unstable_by(|a, b| b.cmp(a));
-        let quorum_idx = self.cfg.quorum() - 1;
-        let Some(&quorum_match) = matches.get(quorum_idx) else {
-            return;
-        };
-        if quorum_match > self.commit_index
-            && self.log.term_at(quorum_match) == Some(self.current_term)
-        {
-            self.commit_index = quorum_match;
+    fn maybe_advance_commit_index(&mut self, now_ms: u64) {
+        loop {
+            if self.role != Role::Leader {
+                return;
+            }
+            let mut matches: Vec<LogIndex> = self
+                .cluster_config
+                .voters()
+                .map(|id| self.progress.get(&id).map_or(0, |p| p.match_index))
+                .collect();
+            matches.sort_unstable_by(|a, b| b.cmp(a));
+            let quorum_idx = self.voter_quorum().saturating_sub(1);
+            let Some(&quorum_match) = matches.get(quorum_idx) else {
+                return;
+            };
+            if quorum_match > self.commit_index
+                && self.log.term_at(quorum_match) == Some(self.current_term)
+            {
+                let applied_conf = self.advance_commit_to(quorum_match, now_ms);
+                if applied_conf && self.role == Role::Leader {
+                    // Re-evaluate with updated voting set in case further entries are also committed!
+                    continue;
+                }
+            }
+            break;
         }
     }
 
     fn recompute_lease(&mut self) {
-        if self.role != Role::Leader || !self.cfg.lease_read_enabled {
+        if self.role != Role::Leader
+            || !self.cfg.lease_read_enabled
+            || self.term_lease_disabled
+            || self.lead_transferee.is_some()
+        {
             self.lease_valid_until_ms = 0;
             return;
         }
-        let mut acks: Vec<u64> = self.progress.values().map(|p| p.last_ack_send_ms).collect();
+        let mut acks: Vec<u64> = self
+            .cluster_config
+            .voters()
+            .map(|id| self.progress.get(&id).map_or(0, |p| p.last_ack_send_ms))
+            .collect();
         acks.sort_unstable_by(|a, b| b.cmp(a));
-        let quorum_idx = self.cfg.quorum() - 1;
+        let quorum_idx = self.voter_quorum().saturating_sub(1);
         let Some(&q_send_ms) = acks.get(quorum_idx) else {
             return;
         };
@@ -1687,18 +2319,18 @@ impl RaftCore {
             return;
         }
         let mut rounds: Vec<u64> = self
-            .progress
-            .iter()
-            .map(|(&id, p)| {
+            .cluster_config
+            .voters()
+            .map(|id| {
                 if id == self.cfg.node_id {
                     self.current_read_round
                 } else {
-                    p.last_read_round
+                    self.progress.get(&id).map_or(0, |p| p.last_read_round)
                 }
             })
             .collect();
         rounds.sort_unstable_by(|a, b| b.cmp(a));
-        let quorum_idx = self.cfg.quorum() - 1;
+        let quorum_idx = self.voter_quorum().saturating_sub(1);
         let Some(&confirmed_round) = rounds.get(quorum_idx) else {
             return;
         };
@@ -1715,14 +2347,16 @@ impl RaftCore {
 
     fn check_quorum(&self, now_ms: u64) -> bool {
         let mut active = 0usize;
-        for (&id, prog) in &self.progress {
+        for id in self.cluster_config.voters() {
             if id == self.cfg.node_id
-                || now_ms.saturating_sub(prog.last_active_ms) <= self.cfg.election_timeout_max_ms
+                || self.progress.get(&id).is_some_and(|prog| {
+                    now_ms.saturating_sub(prog.last_active_ms) <= self.cfg.election_timeout_max_ms
+                })
             {
                 active += 1;
             }
         }
-        active >= self.cfg.quorum()
+        active >= self.voter_quorum()
     }
 }
 
@@ -1901,6 +2535,193 @@ mod tests {
         assert!(
             recovered,
             "CURP fast-path command MUST be recovered by new leader after old leader crash!"
+        );
+    }
+
+    #[test]
+    fn test_membership_replace_via_learner_snapshot_promote_and_move_leader() {
+        let mut nodes = make_3node_cores();
+        let mut now = 0u64;
+        for _ in 0..40 {
+            now += 25;
+            for n in &mut nodes {
+                n.tick(now);
+            }
+            deliver_all(&mut nodes, now);
+            if nodes.iter().any(|n| n.is_leader()) {
+                break;
+            }
+        }
+        let leader_idx = nodes.iter().position(|n| n.is_leader()).expect("leader");
+        let leader_id = nodes[leader_idx].node_id();
+        // Pick a non-leader follower to destroy.
+        let victim_idx = (leader_idx + 1) % 3;
+        let victim_id = nodes[victim_idx].node_id();
+
+        // Commit some writes & take a snapshot so the replacement learner MUST sync via InstallSnapshot!
+        let idxs = nodes[leader_idx]
+            .propose_batch(
+                vec![
+                    (None, Bytes::from_static(b"k1=v1")),
+                    (None, Bytes::from_static(b"k2=v2")),
+                    (None, Bytes::from_static(b"k3=v3")),
+                ],
+                now,
+            )
+            .expect("propose");
+        now += 10;
+        deliver_all(&mut nodes, now);
+        let snap_idx = idxs[2];
+        assert!(nodes[leader_idx]
+            .install_local_snapshot(snap_idx, Bytes::from_static(b"mvcc-snap-state"))
+            .is_some());
+
+        // 1. Permanently destroy victim node.
+        nodes.remove(victim_idx);
+        let leader_idx = nodes
+            .iter()
+            .position(|n| n.node_id() == leader_id)
+            .expect("leader");
+
+        // 2. Remove dead node via single-step ConfChange.
+        let rem_idx = nodes[leader_idx]
+            .propose_conf_change(ConfChange::RemoveNode { id: victim_id }, now)
+            .expect("propose remove");
+        // Single-step guard: proposing a second ConfChange before first commits must fail!
+        assert!(matches!(
+            nodes[leader_idx].propose_conf_change(
+                ConfChange::AddNode {
+                    id: 4,
+                    name: "retcd-4".into(),
+                    peer_urls: vec!["http://127.0.0.1:24104".into()],
+                    client_urls: vec!["http://127.0.0.1:24204".into()],
+                    is_learner: true,
+                },
+                now,
+            ),
+            Err(ConsensusError::ConfChangeInProgress)
+        ));
+        now += 10;
+        deliver_all(&mut nodes, now);
+        assert!(nodes[leader_idx].commit_index() >= rem_idx);
+        assert!(!nodes[leader_idx].cluster_config().contains(victim_id));
+        assert_eq!(nodes[leader_idx].cluster_config().voter_count(), 2);
+
+        // 3. Add node 4 as Learner while node 4 is NOT yet started!
+        let add_idx = nodes[leader_idx]
+            .propose_conf_change(
+                ConfChange::AddNode {
+                    id: 4,
+                    name: "retcd-4".into(),
+                    peer_urls: vec!["http://127.0.0.1:24104".into()],
+                    client_urls: vec!["http://127.0.0.1:24204".into()],
+                    is_learner: true,
+                },
+                now,
+            )
+            .expect("propose add learner");
+        now += 10;
+        deliver_all(&mut nodes, now);
+        assert!(nodes[leader_idx].commit_index() >= add_idx);
+        assert!(nodes[leader_idx].cluster_config().is_learner(4));
+
+        // Promoting learner 4 BEFORE it has synced MUST fail with LearnerNotReady!
+        assert!(matches!(
+            nodes[leader_idx].propose_conf_change(ConfChange::PromoteLearner { id: 4 }, now),
+            Err(ConsensusError::LearnerNotReady { id: 4, .. })
+        ));
+
+        // 4. Start brand-new empty node 4 as a joining learner -> receives InstallSnapshot!
+        let mut cfg4 = RaftConfig::new(4, vec![1, 2, 4]);
+        cfg4.start_as_learner = true;
+        cfg4.rng_seed = 404;
+        let node4 = RaftCore::new(cfg4, now, None, None, Vec::new(), Vec::new());
+        assert!(node4.is_learner());
+        nodes.push(node4);
+
+        for _ in 0..10 {
+            now += 50;
+            for n in &mut nodes {
+                n.tick(now);
+            }
+            deliver_all(&mut nodes, now);
+        }
+        let n4 = nodes.iter().find(|n| n.node_id() == 4).expect("node 4");
+        assert!(
+            n4.commit_index() >= add_idx,
+            "learner 4 must catch up via snapshot + log"
+        );
+        assert!(
+            n4.is_learner(),
+            "node 4 should adopt learner status from cluster"
+        );
+
+        // 5. Promote learner 4 -> voter!
+        let leader_idx = nodes.iter().position(|n| n.is_leader()).expect("leader");
+        let prom_idx = nodes[leader_idx]
+            .propose_conf_change(ConfChange::PromoteLearner { id: 4 }, now)
+            .expect("promote learner 4");
+        now += 10;
+        deliver_all(&mut nodes, now);
+        assert!(nodes[leader_idx].commit_index() >= prom_idx);
+        for n in &nodes {
+            assert_eq!(n.cluster_config().voter_count(), 3);
+            assert!(n.cluster_config().is_voter(4));
+        }
+
+        // 6. Smooth MoveLeader -> transfer leadership directly to newly promoted node 4!
+        let old_leader_idx = nodes.iter().position(|n| n.is_leader()).expect("leader");
+        let old_term = nodes[old_leader_idx].term();
+        nodes[old_leader_idx]
+            .transfer_leadership(4, now)
+            .expect("transfer leadership to 4");
+        // Safety check: old leader MUST immediately revoke LeaseRead!
+        assert!(!nodes[old_leader_idx].has_valid_lease(now));
+
+        for _ in 0..10 {
+            now += 15;
+            for n in &mut nodes {
+                n.tick(now);
+            }
+            deliver_all(&mut nodes, now);
+            if nodes.iter().any(|n| n.node_id() == 4 && n.is_leader()) {
+                break;
+            }
+        }
+        let new_leader = nodes.iter().find(|n| n.node_id() == 4).expect("node 4");
+        assert!(
+            new_leader.is_leader(),
+            "node 4 must become leader after MoveLeader"
+        );
+        assert!(new_leader.term() > old_term);
+
+        // 7. New leader 4 removes ITSELF cleanly and steps down; remaining voters elect a leader!
+        let n4_idx = nodes.iter().position(|n| n.node_id() == 4).expect("n4");
+        // Ensure term no-op committed first.
+        now += 20;
+        deliver_all(&mut nodes, now);
+        nodes[n4_idx]
+            .propose_conf_change(ConfChange::RemoveNode { id: 4 }, now)
+            .expect("leader self-remove");
+        now += 20;
+        deliver_all(&mut nodes, now);
+        assert!(
+            !nodes[n4_idx].is_leader(),
+            "self-removed leader must step down"
+        );
+        for _ in 0..40 {
+            now += 25;
+            for n in &mut nodes {
+                n.tick(now);
+            }
+            deliver_all(&mut nodes, now);
+            if nodes.iter().any(|n| n.node_id() != 4 && n.is_leader()) {
+                break;
+            }
+        }
+        assert!(
+            nodes.iter().any(|n| n.node_id() != 4 && n.is_leader()),
+            "remaining voters must elect a new leader after old leader self-removal"
         );
     }
 }

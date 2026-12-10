@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RETCD="$ROOT/target/release/retcd"
+RETCDUTL="$ROOT/target/release/retcdutl"
 RETCD_BENCH="$ROOT/target/release/retcd-bench"
 ETCDCTL="$ROOT/.tools/etcd/etcdctl"
 TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/retcd-compat.XXXXXX")"
@@ -10,15 +11,15 @@ PIDS=()
 
 cleanup() {
   for p in "${PIDS[@]:-}"; do
-    kill -9 "$p" 2>/dev/null || true
+    [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
   done
   rm -rf "$TMPDIR"
 }
 trap cleanup EXIT
 
-if [[ ! -x "$RETCD" || ! -x "$RETCD_BENCH" ]]; then
-  echo "Building retcd and retcd-bench release binaries..."
-  cargo build --release --bin retcd --bin retcd-bench
+if [[ ! -x "$RETCD" || ! -x "$RETCDUTL" || ! -x "$RETCD_BENCH" ]]; then
+  echo "Building retcd, retcdutl, and retcd-bench release binaries..."
+  cargo build --release --bin retcd --bin retcdutl --bin retcd-bench
 fi
 if [[ ! -x "$ETCDCTL" ]]; then
   echo "ERROR: $ETCDCTL not found" >&2
@@ -249,5 +250,225 @@ ALARMS_AFTER=$("$ETCDCTL" --endpoints="$Q_EPS" alarm list)
 [[ -z "$ALARMS_AFTER" ]] || { echo "FAIL: expected NOSPACE auto-disarm after Compact+Defrag, got: $ALARMS_AFTER"; exit 1; }
 "$ETCDCTL" --endpoints="$Q_EPS" put quota/recovered "ok" >/dev/null
 [[ "$("$ETCDCTL" --endpoints="$Q_EPS" get quota/recovered --print-value-only)" == "ok" ]]
+
+# Stop quota cluster before starting Section 10 mTLS cluster
+for p in "${PIDS[@]:-}"; do
+  [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
+  [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+done
+PIDS=()
+
+echo "=== 10. Full-Link Pure-rustls Client mTLS + Peer mTLS (etcdctl --cacert/--cert/--key) ==="
+CERT_DIR="$TMPDIR/certs"
+mkdir -p "$CERT_DIR"
+cat >"$CERT_DIR/ext.cnf" <<'EOF'
+subjectAltName=IP:127.0.0.1,DNS:localhost
+extendedKeyUsage=serverAuth,clientAuth
+EOF
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$CERT_DIR/ca.key" -out "$CERT_DIR/ca.crt" -days 1 -subj "/CN=retcd-compat-ca" 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$CERT_DIR/node.key" -out "$CERT_DIR/node.csr" -subj "/CN=127.0.0.1" 2>/dev/null
+openssl x509 -req -in "$CERT_DIR/node.csr" -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" \
+  -CAcreateserial -out "$CERT_DIR/node.crt" -days 1 -extfile "$CERT_DIR/ext.cnf" 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$CERT_DIR/client.key" -out "$CERT_DIR/client.csr" -subj "/CN=retcd-client" 2>/dev/null
+openssl x509 -req -in "$CERT_DIR/client.csr" -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" \
+  -CAcreateserial -out "$CERT_DIR/client.crt" -days 1 -extfile "$CERT_DIR/ext.cnf" 2>/dev/null
+
+TLS_PEERS="1=127.0.0.1:24601|127.0.0.1:24701,2=127.0.0.1:24602|127.0.0.1:24702,3=127.0.0.1:24603|127.0.0.1:24703"
+TLS_EPS="https://127.0.0.1:24701,https://127.0.0.1:24702,https://127.0.0.1:24703"
+TLS_FLAGS=(--cacert="$CERT_DIR/ca.crt" --cert="$CERT_DIR/client.crt" --key="$CERT_DIR/client.key")
+
+start_tls_node() {
+  local id="$1"
+  local name="$2"
+  local peers_arg="$3"
+  local state="${4:-new}"
+  "$RETCD" \
+    --id "$id" \
+    --name "$name" \
+    --listen-peer-addr "127.0.0.1:$((24600 + id))" \
+    --listen-client-addr "127.0.0.1:$((24700 + id))" \
+    --data-dir "$TMPDIR/tls-node${id}" \
+    --peers "$peers_arg" \
+    --initial-cluster-state "$state" \
+    --wal-sync-mode full \
+    --snapshot-entries 60 \
+    --cert-file "$CERT_DIR/node.crt" \
+    --key-file "$CERT_DIR/node.key" \
+    --trusted-ca-file "$CERT_DIR/ca.crt" \
+    --client-cert-auth \
+    --peer-cert-file "$CERT_DIR/node.crt" \
+    --peer-key-file "$CERT_DIR/node.key" \
+    --peer-trusted-ca-file "$CERT_DIR/ca.crt" \
+    --peer-client-cert-auth \
+    >"$TMPDIR/tls-node${id}.log" 2>&1 &
+  PIDS[$id]=$!
+}
+
+for id in 1 2 3; do
+  start_tls_node "$id" "tls-node${id}" "$TLS_PEERS" "new"
+done
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints="$TLS_EPS" endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+"$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints="$TLS_EPS" endpoint health
+
+# Unauthenticated client (no client cert) MUST be rejected by mTLS!
+if "$ETCDCTL" --cacert="$CERT_DIR/ca.crt" --endpoints=https://127.0.0.1:24701 --command-timeout=2s get any >/dev/null 2>&1; then
+  echo "FAIL: mTLS accepted unauthenticated client without client certificate!" >&2
+  exit 1
+fi
+echo "    [mTLS] unauthenticated client properly rejected"
+
+# HTTPS /health over HTTP/1.1 + mTLS
+curl -sf --cacert "$CERT_DIR/ca.crt" --cert "$CERT_DIR/client.crt" --key "$CERT_DIR/client.key" \
+  https://127.0.0.1:24701/health | grep -q "true"
+
+# Put via every endpoint (exercises follower->leader mTLS forwarding!) + seed history for DR
+for i in $(seq 1 80); do
+  ep="https://127.0.0.1:$((24701 + (i % 3)))"
+  "$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints="$ep" put "dr/k/${i}" "val-${i}" >/dev/null
+done
+# Overwrite dr/k/1 to verify historical revision survives snapshot DR!
+REV_V1=$("$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints=https://127.0.0.1:24701 get dr/k/1 --write-out=json | python3 -c "import sys,json; print(json.load(sys.stdin)['kvs'][0]['mod_revision'])")
+"$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints=https://127.0.0.1:24702 put dr/k/1 "val-1-v2" >/dev/null
+[[ "$("$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints=https://127.0.0.1:24703 get dr/k/1 --print-value-only)" == "val-1-v2" ]]
+
+# Verify MoveLeader over mTLS!
+TLS_LEADER=""
+TLS_TARGET=""
+for id in 1 2 3; do
+  st=$("$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints="https://127.0.0.1:$((24700 + id))" endpoint status --write-out=simple)
+  if echo "$st" | grep -q ", true,"; then
+    TLS_LEADER="$id"
+  elif [[ -z "$TLS_TARGET" ]]; then
+    TLS_TARGET="$id"
+  fi
+done
+"$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints="https://127.0.0.1:$((24700 + TLS_LEADER))" move-leader "$(printf '%x' "$TLS_TARGET")" >/dev/null
+sleep 0.4
+"$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints="https://127.0.0.1:$((24700 + TLS_TARGET))" endpoint status --write-out=simple | grep -q ", true,"
+echo "    [mTLS] MoveLeader verified (node${TLS_LEADER} -> node${TLS_TARGET})"
+
+echo "=== 11. Online Member Replacement Over Peer mTLS (remove -> add --learner -> snapshot -> promote) ==="
+# Pick a follower to destroy and replace with node 4 over peer mTLS
+TLS_VICTIM=""
+TLS_KEEP=()
+for id in 1 2 3; do
+  if [[ "$id" != "$TLS_TARGET" && -z "$TLS_VICTIM" ]]; then
+    TLS_VICTIM="$id"
+  else
+    TLS_KEEP+=("$id")
+  fi
+done
+kill -9 "${PIDS[$TLS_VICTIM]}" 2>/dev/null || true
+wait "${PIDS[$TLS_VICTIM]}" 2>/dev/null || true
+PIDS[$TLS_VICTIM]=""
+rm -rf "$TMPDIR/tls-node${TLS_VICTIM}"
+
+TLS_KEEP_EPS="https://127.0.0.1:$((24700 + TLS_KEEP[0])),https://127.0.0.1:$((24700 + TLS_KEEP[1]))"
+"$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints="$TLS_KEEP_EPS" member remove "$(printf '%x' "$TLS_VICTIM")" >/dev/null
+"$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints="$TLS_KEEP_EPS" member add tls-node4 --peer-urls="https://127.0.0.1:24604" --learner >/dev/null
+TLS_PEERS_4="${TLS_KEEP[0]}=127.0.0.1:$((24600 + TLS_KEEP[0]))|127.0.0.1:$((24700 + TLS_KEEP[0])),${TLS_KEEP[1]}=127.0.0.1:$((24600 + TLS_KEEP[1]))|127.0.0.1:$((24700 + TLS_KEEP[1])),4=127.0.0.1:24604|127.0.0.1:24704"
+start_tls_node 4 "tls-node4" "$TLS_PEERS_4" "existing"
+
+PROMOTED_TLS=0
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints="$TLS_KEEP_EPS" member promote 4 >/dev/null 2>&1; then
+    PROMOTED_TLS=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "$PROMOTED_TLS" == "1" ]] || { echo "FAIL: could not promote mTLS learner node4"; exit 1; }
+[[ "$("$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints=https://127.0.0.1:24704 get dr/k/80 --print-value-only)" == "val-80" ]]
+echo "    [mTLS] online member replacement (node${TLS_VICTIM} -> node4 via InstallSnapshot + promote) passed!"
+
+echo "=== 12. Offline Snapshot Disaster Recovery (etcdctl snapshot save -> destroy ALL 3 -> retcdutl restore) ==="
+DR_SNAP="$TMPDIR/dr-backup.snap"
+BEFORE_STATUS=$("$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints=https://127.0.0.1:24704 endpoint hashkv --write-out=json)
+read -r BEFORE_HASH BEFORE_REV <<<"$(python3 -c 'import sys,json; d=json.loads(sys.stdin.read())[0]["HashKV"]; print(d["hash"], d["header"]["revision"])' <<<"$BEFORE_STATUS")"
+
+"$ETCDCTL" "${TLS_FLAGS[@]}" --endpoints=https://127.0.0.1:24704 snapshot save "$DR_SNAP" >/dev/null
+"$RETCDUTL" snapshot status "$DR_SNAP"
+
+# TOTAL CATASTROPHE: kill & completely destroy ALL 3 nodes of the original cluster!
+for p in "${PIDS[@]:-}"; do
+  [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
+  [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+done
+PIDS=()
+rm -rf "$TMPDIR"/tls-node*
+
+DR_PEERS="1=127.0.0.1:24801|127.0.0.1:24901,2=127.0.0.1:24802|127.0.0.1:24902,3=127.0.0.1:24803|127.0.0.1:24903"
+DR_EPS="127.0.0.1:24901,127.0.0.1:24902,127.0.0.1:24903"
+for id in 1 2 3; do
+  "$RETCDUTL" snapshot restore "$DR_SNAP" \
+    --id "$id" \
+    --name "dr-node${id}" \
+    --data-dir "$TMPDIR/dr-node${id}" \
+    --peers "$DR_PEERS" \
+    --wal-sync-mode full
+done
+
+for id in 1 2 3; do
+  "$RETCD" \
+    --id "$id" \
+    --name "dr-node${id}" \
+    --listen-peer-addr "127.0.0.1:$((24800 + id))" \
+    --listen-client-addr "127.0.0.1:$((24900 + id))" \
+    --data-dir "$TMPDIR/dr-node${id}" \
+    --peers "$DR_PEERS" \
+    --wal-sync-mode full \
+    >"$TMPDIR/dr-node${id}.log" 2>&1 &
+  PIDS[$id]=$!
+done
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" --endpoints="$DR_EPS" endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+AFTER_STATUS=$("$ETCDCTL" --endpoints=127.0.0.1:24901 endpoint hashkv --write-out=json)
+read -r AFTER_HASH AFTER_REV <<<"$(python3 -c 'import sys,json; d=json.loads(sys.stdin.read())[0]["HashKV"]; print(d["hash"], d["header"]["revision"])' <<<"$AFTER_STATUS")"
+[[ "$AFTER_HASH" == "$BEFORE_HASH" && "$AFTER_REV" == "$BEFORE_REV" ]] || {
+  echo "FAIL: DR mismatch! before=(hash=$BEFORE_HASH rev=$BEFORE_REV), after=(hash=$AFTER_HASH rev=$AFTER_REV)" >&2
+  exit 1
+}
+[[ "$("$ETCDCTL" --endpoints="$DR_EPS" get dr/k/1 --print-value-only)" == "val-1-v2" ]]
+[[ "$("$ETCDCTL" --endpoints="$DR_EPS" get dr/k/1 --rev="$REV_V1" --print-value-only)" == "val-1" ]]
+[[ "$("$ETCDCTL" --endpoints="$DR_EPS" get dr/k/80 --print-value-only)" == "val-80" ]]
+"$ETCDCTL" --endpoints="$DR_EPS" put dr/post-restore "alive" >/dev/null
+NEW_REV=$("$ETCDCTL" --endpoints=127.0.0.1:24902 get dr/post-restore --write-out=json | python3 -c "import sys,json; print(json.load(sys.stdin)['header']['revision'])")
+[[ "$NEW_REV" == "$((BEFORE_REV + 1))" ]] || { echo "FAIL: expected rev $((BEFORE_REV + 1)), got $NEW_REV"; exit 1; }
+echo "    [DR] total 3-node restore verified! exact HashKV=$AFTER_HASH, exact rev=$AFTER_REV -> $NEW_REV, historical rev=$REV_V1 preserved!"
+
+echo "=== 13. Silent Bit-Rot Startup Refusal ==="
+kill -9 "${PIDS[1]}" 2>/dev/null || true
+wait "${PIDS[1]}" 2>/dev/null || true
+PIDS[1]=""
+SNAP_BIN=$(ls "$TMPDIR/dr-node1/snap"/snap-*.bin | head -n 1)
+python3 - "$SNAP_BIN" <<'PY'
+import sys
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+data[len(data) // 2] ^= 0x01
+open(p, "wb").write(data)
+PY
+if "$RETCD" \
+  --id 1 --name dr-node1 \
+  --listen-peer-addr 127.0.0.1:24801 --listen-client-addr 127.0.0.1:24901 \
+  --data-dir "$TMPDIR/dr-node1" --peers "$DR_PEERS" --wal-sync-mode full \
+  >"$TMPDIR/bitrot.log" 2>&1; then
+  echo "FAIL: retcd started despite silent bit-rot in snapshot!" >&2
+  exit 1
+fi
+echo "    [bit-rot] corrupted node properly refused startup!"
 
 echo "=== ALL REAL etcdctl COMPATIBILITY TESTS PASSED 100%! ==="

@@ -156,44 +156,46 @@ impl SnapshotStore {
 
     /// Loads the latest readable full base snapshot plus all readable incremental deltas
     /// chained on top of it (sorted ascending by `last_index`).
+    ///
+    /// Finalized snapshots are written via `F_FULLFSYNC` + atomic `rename()`, so any CRC32C
+    /// or structural mismatch on a finalized base or delta file indicates silent disk bit-rot
+    /// and returns an error refusing startup rather than silently losing committed state.
     pub fn load_latest_chain(&self) -> Result<Option<(Snapshot, Vec<Snapshot>)>> {
         let (mut fulls, deltas) = self.list_all_snapshots()?;
         fulls.sort_by(|a, b| b.0.cmp(&a.0));
 
-        for (_idx, path) in fulls {
-            let base = match read_snapshot(&path) {
-                Ok(s) if s.kind == SnapshotKind::Full => s,
-                Ok(_) => continue,
-                Err(e) => {
-                    tracing::warn!(?path, error = %e, "skipping unreadable full snapshot");
-                    continue;
-                }
-            };
-            let mut matching_deltas: Vec<(u64, PathBuf)> = deltas
-                .iter()
-                .filter(|(base_idx, last_idx, _)| {
-                    *base_idx == base.last_index && *last_idx > base.last_index
-                })
-                .map(|(_, last_idx, p)| (*last_idx, p.clone()))
-                .collect();
-            matching_deltas.sort_by_key(|(idx, _)| *idx);
-
-            let mut chain = Vec::with_capacity(matching_deltas.len());
-            for (_didx, dpath) in matching_deltas {
-                match read_snapshot(&dpath) {
-                    Ok(d) if d.kind == SnapshotKind::Delta && d.base_index == base.last_index => {
-                        chain.push(d);
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(?dpath, error = %e, "stopping delta chain at unreadable delta");
-                        break;
-                    }
-                }
-            }
-            return Ok(Some((base, chain)));
+        let Some((_idx, path)) = fulls.into_iter().next() else {
+            return Ok(None);
+        };
+        let base = read_snapshot(&path)?;
+        if base.kind != SnapshotKind::Full {
+            return Err(StorageError::InvalidSnapshot(format!(
+                "expected Full snapshot at {}, got {:?}",
+                path.display(),
+                base.kind
+            )));
         }
-        Ok(None)
+        let mut matching_deltas: Vec<(u64, PathBuf)> = deltas
+            .iter()
+            .filter(|(base_idx, last_idx, _)| {
+                *base_idx == base.last_index && *last_idx > base.last_index
+            })
+            .map(|(_, last_idx, p)| (*last_idx, p.clone()))
+            .collect();
+        matching_deltas.sort_by_key(|(idx, _)| *idx);
+
+        let mut chain = Vec::with_capacity(matching_deltas.len());
+        for (_didx, dpath) in matching_deltas {
+            let d = read_snapshot(&dpath)?;
+            if d.kind != SnapshotKind::Delta || d.base_index != base.last_index {
+                return Err(StorageError::InvalidSnapshot(format!(
+                    "delta snapshot header mismatch at {}",
+                    dpath.display()
+                )));
+            }
+            chain.push(d);
+        }
+        Ok(Some((base, chain)))
     }
 
     /// Loads the latest readable full snapshot (backwards-compatible helper).
@@ -401,5 +403,22 @@ mod tests {
         assert_eq!(deltas[1].last_index, 42);
         let (fulls, _) = store.list_all_snapshots().expect("list");
         assert_eq!(fulls.len(), 2);
+
+        // Silent bit-rot in finalized delta snapshot MUST be detected and refuse startup!
+        let delta_path = dir
+            .path()
+            .join(format!("delta-{:020}-{:020}-{:020}.bin", 30, 42, 3));
+        {
+            let mut raw = fs::read(&delta_path).expect("read delta");
+            raw[42] ^= 0x01; // Flip a single bit in payload
+            fs::write(&delta_path, raw).expect("write bitrot");
+        }
+        assert!(
+            matches!(
+                store.load_latest_chain(),
+                Err(StorageError::InvalidSnapshot(_))
+            ),
+            "bit-rot in finalized delta snapshot must fail startup"
+        );
     }
 }

@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use futures::Stream;
-use retcd_consensus::ProposeId;
+use retcd_consensus::{ConsensusError, MemberInfo, ProposeId};
 use retcd_mvcc::{
     AlarmAction, AlarmType, CommandResult, DeleteRangeCmd, DeleteRangeOutput, KeyRange, MvccError,
     PutCmd, PutOutput, RangeCmd, RangeOutput, StateMachineCommand, TxnCmd, TxnOpResult, TxnOutput,
@@ -11,6 +11,7 @@ use retcd_mvcc::{
 use retcd_proto::curppb;
 use retcd_proto::curppb::curp_server::Curp;
 use retcd_proto::etcdserverpb;
+use retcd_proto::etcdserverpb::cluster_client::ClusterClient;
 use retcd_proto::etcdserverpb::cluster_server::Cluster;
 use retcd_proto::etcdserverpb::kv_client::KvClient;
 use retcd_proto::etcdserverpb::kv_server::Kv;
@@ -75,6 +76,39 @@ pub fn map_node_err(err: NodeError) -> Status {
             Status::invalid_argument("etcdserver: duplicate key given in txn request")
         }
         NodeError::NoLeader => Status::unavailable("etcdserver: no leader"),
+        NodeError::InvalidArgument(msg) => Status::invalid_argument(msg),
+        NodeError::Consensus(ConsensusError::MemberAlreadyExists(_)) => {
+            Status::failed_precondition("etcdserver: member ID already exist")
+        }
+        NodeError::Consensus(ConsensusError::PeerUrlAlreadyExists(_)) => {
+            Status::failed_precondition("etcdserver: Peer URLs already exists")
+        }
+        NodeError::Consensus(ConsensusError::MemberNotFound(_)) => {
+            Status::not_found("etcdserver: member not found")
+        }
+        NodeError::Consensus(ConsensusError::MemberNotLearner(_)) => {
+            Status::failed_precondition("etcdserver: can only promote a learner member")
+        }
+        NodeError::Consensus(ConsensusError::LearnerNotReady { .. }) => {
+            Status::failed_precondition(
+                "etcdserver: can only promote a learner member which is in sync with leader",
+            )
+        }
+        NodeError::Consensus(ConsensusError::TooManyLearners) => {
+            Status::failed_precondition("etcdserver: too many learner members in cluster")
+        }
+        NodeError::Consensus(ConsensusError::CannotRemoveLastVoter) => Status::failed_precondition(
+            "etcdserver: re-configuration failed due to not enough started members",
+        ),
+        NodeError::Consensus(ConsensusError::ConfChangeInProgress) => {
+            Status::unavailable("etcdserver: unhealthy cluster")
+        }
+        NodeError::Consensus(ConsensusError::BadLeaderTransferee(_)) => {
+            Status::failed_precondition("etcdserver: bad leader transferee")
+        }
+        NodeError::Consensus(ConsensusError::NotSupportedForLearner) => {
+            Status::failed_precondition("etcdserver: rpc not supported for learner")
+        }
         NodeError::Consensus(_) | NodeError::Canceled => {
             Status::unavailable("etcdserver: leader changed")
         }
@@ -126,6 +160,24 @@ impl GrpcService {
         MaintenanceClient::new(ch)
             .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
             .max_encoding_message_size(MAX_GRPC_MSG_BYTES)
+    }
+
+    fn forward_cluster_client(
+        ch: tonic::transport::Channel,
+    ) -> ClusterClient<tonic::transport::Channel> {
+        ClusterClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MSG_BYTES)
+    }
+
+    fn member_to_proto(m: MemberInfo) -> etcdserverpb::Member {
+        etcdserverpb::Member {
+            id: m.id,
+            name: m.name,
+            peer_ur_ls: m.peer_urls,
+            client_ur_ls: m.client_urls,
+            is_learner: m.is_learner,
+        }
     }
 
     fn convert_range(&self, out: RangeOutput, keys_only: bool) -> etcdserverpb::RangeResponse {
@@ -202,9 +254,16 @@ impl Kv for GrpcService {
         let keys_only = req.keys_only;
 
         if !serializable && !self.node.is_leader() {
+            let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            return client.range(req).await;
+            let res = client.range(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
         }
 
         let cmd = RangeCmd::from_proto(req);
@@ -234,9 +293,16 @@ impl Kv for GrpcService {
     ) -> Result<Response<etcdserverpb::PutResponse>, Status> {
         let req = request.into_inner();
         if !self.node.is_leader() {
+            let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            return client.put(req).await;
+            let res = client.put(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
         }
         let est_cost = 256 + req.key.len() + req.value.len();
         self.node
@@ -261,9 +327,16 @@ impl Kv for GrpcService {
     ) -> Result<Response<etcdserverpb::DeleteRangeResponse>, Status> {
         let req = request.into_inner();
         if !self.node.is_leader() {
+            let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            return client.delete_range(req).await;
+            let res = client.delete_range(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
         }
         self.node
             .metrics
@@ -285,9 +358,16 @@ impl Kv for GrpcService {
     ) -> Result<Response<etcdserverpb::TxnResponse>, Status> {
         let req = request.into_inner();
         if !self.node.is_leader() {
+            let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            return client.txn(req).await;
+            let res = client.txn(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
         }
         self.node
             .metrics
@@ -323,9 +403,16 @@ impl Kv for GrpcService {
     ) -> Result<Response<etcdserverpb::CompactionResponse>, Status> {
         let req = request.into_inner();
         if !self.node.is_leader() {
+            let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            return client.compact(req).await;
+            let res = client.compact(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
         }
         self.node
             .metrics
@@ -839,7 +926,7 @@ impl Maintenance for GrpcService {
             raft_applied_index: self.node.applied_index(),
             errors,
             db_size_in_use,
-            is_learner: false,
+            is_learner: self.node.is_learner(),
             storage_version: "3.7.0".into(),
             db_size_quota: self.node.cfg.effective_quota_bytes().unwrap_or(0),
             downgrade_info: None,
@@ -894,24 +981,56 @@ impl Maintenance for GrpcService {
         &self,
         _request: Request<etcdserverpb::SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
-        let data = self.node.mvcc.snapshot_bytes();
-        let cur_rev = self.node.mvcc.current_revision();
-        let resp = etcdserverpb::SnapshotResponse {
-            header: Some(self.header(cur_rev)),
+        let node = Arc::clone(&self.node);
+        let snap =
+            tokio::task::spawn_blocking(move || crate::snapshot_io::build_offline_snapshot(&node))
+                .await
+                .map_err(|e| Status::internal(format!("snapshot capture task failed: {e}")))?;
+
+        let header = self.header(snap.revision);
+        let total = snap.body.len();
+        let mut chunks: Vec<Result<etcdserverpb::SnapshotResponse, Status>> =
+            Vec::with_capacity(total.div_ceil(crate::snapshot_io::OFFLINE_SNAP_STREAM_CHUNK) + 1);
+
+        let mut offset = 0usize;
+        while offset < total {
+            let end = (offset + crate::snapshot_io::OFFLINE_SNAP_STREAM_CHUNK).min(total);
+            let remaining = (total - end) as u64;
+            chunks.push(Ok(etcdserverpb::SnapshotResponse {
+                header: if offset == 0 { Some(header) } else { None },
+                remaining_bytes: remaining,
+                blob: snap.body.slice(offset..end),
+                version: ETCD_COMPAT_VERSION.into(),
+            }));
+            offset = end;
+        }
+        // Final 32-byte SHA-256 checksum chunk (matches `etcdctl snapshot save` protocol).
+        chunks.push(Ok(etcdserverpb::SnapshotResponse {
+            header: None,
             remaining_bytes: 0,
-            blob: data,
+            blob: bytes::Bytes::copy_from_slice(&snap.sha256),
             version: ETCD_COMPAT_VERSION.into(),
-        };
-        Ok(Response::new(Box::pin(tokio_stream::once(Ok(resp)))))
+        }));
+
+        Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
     }
 
     async fn move_leader(
         &self,
-        _request: Request<etcdserverpb::MoveLeaderRequest>,
+        request: Request<etcdserverpb::MoveLeaderRequest>,
     ) -> Result<Response<etcdserverpb::MoveLeaderResponse>, Status> {
-        Err(Status::unimplemented(
-            "move_leader not supported in static cluster",
-        ))
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            return Err(Status::failed_precondition("etcdserver: not leader"));
+        }
+        self.node
+            .move_leader(req.target_id)
+            .await
+            .map_err(Self::map_err)?;
+        let cur_rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::MoveLeaderResponse {
+            header: Some(self.header(cur_rev)),
+        }))
     }
 
     async fn downgrade(
@@ -926,42 +1045,121 @@ impl Maintenance for GrpcService {
 impl Cluster for GrpcService {
     async fn member_add(
         &self,
-        _request: Request<etcdserverpb::MemberAddRequest>,
+        request: Request<etcdserverpb::MemberAddRequest>,
     ) -> Result<Response<etcdserverpb::MemberAddResponse>, Status> {
-        Err(Status::unimplemented("dynamic membership out of scope"))
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_cluster_client(ch);
+            let res = client.member_add(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let (added, members) = self
+            .node
+            .member_add(req.peer_ur_ls, req.is_learner)
+            .await
+            .map_err(Self::map_err)?;
+        let cur_rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::MemberAddResponse {
+            header: Some(self.header(cur_rev)),
+            member: Some(Self::member_to_proto(added)),
+            members: members.into_iter().map(Self::member_to_proto).collect(),
+        }))
     }
 
     async fn member_remove(
         &self,
-        _request: Request<etcdserverpb::MemberRemoveRequest>,
+        request: Request<etcdserverpb::MemberRemoveRequest>,
     ) -> Result<Response<etcdserverpb::MemberRemoveResponse>, Status> {
-        Err(Status::unimplemented("dynamic membership out of scope"))
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_cluster_client(ch);
+            let res = client.member_remove(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let members = self
+            .node
+            .member_remove(req.id)
+            .await
+            .map_err(Self::map_err)?;
+        let cur_rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::MemberRemoveResponse {
+            header: Some(self.header(cur_rev)),
+            members: members.into_iter().map(Self::member_to_proto).collect(),
+        }))
     }
 
     async fn member_update(
         &self,
-        _request: Request<etcdserverpb::MemberUpdateRequest>,
+        request: Request<etcdserverpb::MemberUpdateRequest>,
     ) -> Result<Response<etcdserverpb::MemberUpdateResponse>, Status> {
-        Err(Status::unimplemented("dynamic membership out of scope"))
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_cluster_client(ch);
+            let res = client.member_update(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let members = self
+            .node
+            .member_update(req.id, req.peer_ur_ls)
+            .await
+            .map_err(Self::map_err)?;
+        let cur_rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::MemberUpdateResponse {
+            header: Some(self.header(cur_rev)),
+            members: members.into_iter().map(Self::member_to_proto).collect(),
+        }))
     }
 
     async fn member_list(
         &self,
-        _request: Request<etcdserverpb::MemberListRequest>,
+        request: Request<etcdserverpb::MemberListRequest>,
     ) -> Result<Response<etcdserverpb::MemberListResponse>, Status> {
+        let req = request.into_inner();
+        if req.linearizable {
+            if !self.node.is_leader() {
+                let lid = self.node.leader_id();
+                let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+                let mut client = Self::forward_cluster_client(ch);
+                let res = client.member_list(req).await;
+                if res.is_err() {
+                    if let Some(id) = lid {
+                        self.node.evict_peer_channel(id);
+                    }
+                }
+                return res;
+            }
+            self.node
+                .linearizable_barrier()
+                .await
+                .map_err(Self::map_err)?;
+        }
         let cur_rev = self.node.mvcc.current_revision();
         let members = self
             .node
-            .cfg
-            .peers
-            .iter()
-            .map(|p| etcdserverpb::Member {
-                id: p.id,
-                name: p.name.clone(),
-                peer_ur_ls: vec![format!("http://{}", p.peer_addr)],
-                client_ur_ls: vec![format!("http://{}", p.client_addr)],
-                is_learner: false,
-            })
+            .cluster_members()
+            .into_iter()
+            .map(Self::member_to_proto)
             .collect();
         Ok(Response::new(etcdserverpb::MemberListResponse {
             header: Some(self.header(cur_rev)),
@@ -971,9 +1169,31 @@ impl Cluster for GrpcService {
 
     async fn member_promote(
         &self,
-        _request: Request<etcdserverpb::MemberPromoteRequest>,
+        request: Request<etcdserverpb::MemberPromoteRequest>,
     ) -> Result<Response<etcdserverpb::MemberPromoteResponse>, Status> {
-        Err(Status::unimplemented("dynamic membership out of scope"))
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_cluster_client(ch);
+            let res = client.member_promote(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let members = self
+            .node
+            .member_promote(req.id)
+            .await
+            .map_err(Self::map_err)?;
+        let cur_rev = self.node.mvcc.current_revision();
+        Ok(Response::new(etcdserverpb::MemberPromoteResponse {
+            header: Some(self.header(cur_rev)),
+            members: members.into_iter().map(Self::member_to_proto).collect(),
+        }))
     }
 }
 
@@ -1073,13 +1293,13 @@ impl Curp for GrpcService {
     ) -> Result<Response<curppb::FetchClusterResponse>, Status> {
         let members = self
             .node
-            .cfg
-            .peers
-            .iter()
-            .map(|p| curppb::ClusterMember {
-                id: p.id,
-                name: p.name.clone(),
-                client_addr: p.client_addr.to_string(),
+            .cluster_members()
+            .into_iter()
+            .filter(|m| !m.is_learner)
+            .map(|m| curppb::ClusterMember {
+                id: m.id,
+                name: m.name,
+                client_addr: m.client_urls.first().cloned().unwrap_or_default(),
             })
             .collect();
         Ok(Response::new(curppb::FetchClusterResponse {

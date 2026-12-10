@@ -1,7 +1,9 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use smallvec::SmallVec;
 
-use crate::types::{ConsensusError, KeySpan, LogEntry, ProposeId, RaftMessage, SpecEntry};
+use crate::types::{
+    ConsensusError, EntryType, KeySpan, LogEntry, ProposeId, RaftMessage, SpecEntry,
+};
 
 /// Compact zero-protobuf binary wire codec for peer-to-peer Raft messages.
 pub fn encode_message(msg: &RaftMessage, dst: &mut BytesMut) {
@@ -33,12 +35,14 @@ pub fn encode_message(msg: &RaftMessage, dst: &mut BytesMut) {
             candidate_id,
             last_log_index,
             last_log_term,
+            is_leader_transfer,
         } => {
             dst.put_u8(3);
             dst.put_u64_le(*term);
             dst.put_u64_le(*candidate_id);
             dst.put_u64_le(*last_log_index);
             dst.put_u64_le(*last_log_term);
+            dst.put_u8(u8::from(*is_leader_transfer));
         }
         RaftMessage::RequestVoteResp {
             term,
@@ -77,13 +81,17 @@ pub fn encode_message(msg: &RaftMessage, dst: &mut BytesMut) {
             for e in entries {
                 dst.put_u64_le(e.index);
                 dst.put_u64_le(e.term);
-                match e.propose_id {
-                    Some(pid) => {
-                        dst.put_u8(1);
-                        dst.put_u64_le(pid.client_id);
-                        dst.put_u64_le(pid.seq_num);
-                    }
-                    None => dst.put_u8(0),
+                let mut flags = 0u8;
+                if e.propose_id.is_some() {
+                    flags |= 1;
+                }
+                if e.entry_type == EntryType::ConfChange {
+                    flags |= 2;
+                }
+                dst.put_u8(flags);
+                if let Some(pid) = e.propose_id {
+                    dst.put_u64_le(pid.client_id);
+                    dst.put_u64_le(pid.seq_num);
                 }
                 dst.put_u32_le(e.data.len() as u32);
                 dst.put_slice(&e.data);
@@ -140,6 +148,26 @@ pub fn encode_message(msg: &RaftMessage, dst: &mut BytesMut) {
             dst.put_u64_le(*match_index);
             dst.put_u64_le(*echo_send_ms);
         }
+        RaftMessage::TimeoutNow { term, leader_id } => {
+            dst.put_u8(9);
+            dst.put_u64_le(*term);
+            dst.put_u64_le(*leader_id);
+        }
+        RaftMessage::MemberAttrsAnnounce {
+            from,
+            name,
+            client_urls,
+        } => {
+            dst.put_u8(10);
+            dst.put_u64_le(*from);
+            dst.put_u32_le(name.len() as u32);
+            dst.put_slice(name.as_bytes());
+            dst.put_u32_le(client_urls.len() as u32);
+            for u in client_urls {
+                dst.put_u32_le(u.len() as u32);
+                dst.put_slice(u.as_bytes());
+            }
+        }
     }
 }
 
@@ -195,6 +223,7 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
             candidate_id: c.u64()?,
             last_log_index: c.u64()?,
             last_log_term: c.u64()?,
+            is_leader_transfer: c.u8()? != 0,
         }),
         4 => {
             let term = c.u64()?;
@@ -225,7 +254,13 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
             for _ in 0..n {
                 let index = c.u64()?;
                 let eterm = c.u64()?;
-                let has_pid = c.u8()? != 0;
+                let flags = c.u8()?;
+                let has_pid = (flags & 1) != 0;
+                let entry_type = if (flags & 2) != 0 {
+                    EntryType::ConfChange
+                } else {
+                    EntryType::Normal
+                };
                 let propose_id = if has_pid {
                     Some(ProposeId {
                         client_id: c.u64()?,
@@ -238,6 +273,7 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
                 entries.push(LogEntry {
                     index,
                     term: eterm,
+                    entry_type,
                     propose_id,
                     data: edata,
                 });
@@ -278,6 +314,29 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
             match_index: c.u64()?,
             echo_send_ms: c.u64()?,
         }),
+        9 => Ok(RaftMessage::TimeoutNow {
+            term: c.u64()?,
+            leader_id: c.u64()?,
+        }),
+        10 => {
+            let from = c.u64()?;
+            let name_b = c.bytes()?;
+            let name = String::from_utf8(name_b.to_vec())
+                .map_err(|e| ConsensusError::Wire(format!("invalid name utf8: {e}")))?;
+            let n = c.u32()? as usize;
+            let mut client_urls = Vec::with_capacity(n);
+            for _ in 0..n {
+                let ub = c.bytes()?;
+                let u = String::from_utf8(ub.to_vec())
+                    .map_err(|e| ConsensusError::Wire(format!("invalid url utf8: {e}")))?;
+                client_urls.push(u);
+            }
+            Ok(RaftMessage::MemberAttrsAnnounce {
+                from,
+                name,
+                client_urls,
+            })
+        }
         other => Err(ConsensusError::Wire(format!("unknown message tag {other}"))),
     }
 }

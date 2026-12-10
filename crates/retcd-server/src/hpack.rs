@@ -29,10 +29,18 @@ pub enum RpcMethod {
     MaintenanceHash,
     MaintenanceHashKv,
     MaintenanceSnapshot,
+    MaintenanceMoveLeader,
     ClusterMemberList,
+    ClusterMemberAdd,
+    ClusterMemberRemove,
+    ClusterMemberUpdate,
+    ClusterMemberPromote,
     CurpPropose,
     CurpWaitSynced,
     CurpFetchCluster,
+    HttpHealth,
+    HttpVersion,
+    HttpMetrics,
     Unknown,
 }
 
@@ -57,10 +65,18 @@ impl RpcMethod {
             b"/etcdserverpb.Maintenance/Hash" => Self::MaintenanceHash,
             b"/etcdserverpb.Maintenance/HashKV" => Self::MaintenanceHashKv,
             b"/etcdserverpb.Maintenance/Snapshot" => Self::MaintenanceSnapshot,
+            b"/etcdserverpb.Maintenance/MoveLeader" => Self::MaintenanceMoveLeader,
             b"/etcdserverpb.Cluster/MemberList" => Self::ClusterMemberList,
+            b"/etcdserverpb.Cluster/MemberAdd" => Self::ClusterMemberAdd,
+            b"/etcdserverpb.Cluster/MemberRemove" => Self::ClusterMemberRemove,
+            b"/etcdserverpb.Cluster/MemberUpdate" => Self::ClusterMemberUpdate,
+            b"/etcdserverpb.Cluster/MemberPromote" => Self::ClusterMemberPromote,
             b"/retcd.curp.Curp/Propose" => Self::CurpPropose,
             b"/retcd.curp.Curp/WaitSynced" => Self::CurpWaitSynced,
             b"/retcd.curp.Curp/FetchCluster" => Self::CurpFetchCluster,
+            b"/health" | b"/livez" | b"/readyz" => Self::HttpHealth,
+            b"/version" => Self::HttpVersion,
+            b"/metrics" => Self::HttpMetrics,
             _ => Self::Unknown,
         }
     }
@@ -72,7 +88,31 @@ impl RpcMethod {
             Self::Watch | Self::LeaseKeepAlive | Self::KvRangeStream | Self::MaintenanceSnapshot
         )
     }
+
+    #[inline]
+    pub fn is_http_get(self) -> bool {
+        matches!(
+            self,
+            Self::HttpHealth | Self::HttpVersion | Self::HttpMetrics
+        )
+    }
 }
+
+/// Static pre-encoded HPACK response headers: `:status: 200` + `content-type: application/json`.
+pub const HTTP_JSON_RESP_HEADERS: &[u8] = &[
+    0x88, // Indexed :status: 200
+    0x0f, 0x10, // Literal without indexing, content-type
+    0x10, b'a', b'p', b'p', b'l', b'i', b'c', b'a', b't', b'i', b'o', b'n', b'/', b'j', b's', b'o',
+    b'n',
+];
+
+/// Static pre-encoded HPACK response headers: `:status: 503` + `content-type: application/json`.
+pub const HTTP_503_JSON_HEADERS: &[u8] = &[
+    0x08, 0x03, b'5', b'0', b'3', // Literal :status: 503
+    0x0f, 0x10, // content-type: application/json
+    0x10, b'a', b'p', b'p', b'l', b'i', b'c', b'a', b't', b'i', b'o', b'n', b'/', b'j', b's', b'o',
+    b'n',
+];
 
 /// Static pre-encoded HPACK response headers: `:status: 200` + `content-type: application/grpc`.
 pub const GRPC_RESP_HEADERS: &[u8] = &[

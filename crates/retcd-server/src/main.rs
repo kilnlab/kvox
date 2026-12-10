@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
+use retcd_server::config::TlsConfig;
 use retcd_server::{run_server, ServerConfig};
 use retcd_storage::SyncMode;
 use tokio::sync::watch;
@@ -18,8 +19,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
     about = "High-performance etcd v3 wire-compatible distributed KV store"
 )]
 struct Args {
-    /// Unique numeric node ID in the cluster (1, 2, 3, ...).
-    #[arg(long, default_value_t = 1)]
+    /// Unique numeric node ID in the cluster (decimal or `0x`-prefixed hex, e.g. 1, 2, 3, 0x4).
+    #[arg(long, default_value = "1", value_parser = retcd_server::config::parse_node_id)]
     id: u64,
 
     /// Human-readable member name.
@@ -101,6 +102,42 @@ struct Args {
     /// Periodic interval (seconds) for Watch streams created with `progress_notify = true`.
     #[arg(long, default_value_t = 10)]
     watch_progress_notify_interval_secs: u64,
+
+    /// Cluster bootstrap state: `new` (initial cluster) or `existing` (joining an existing cluster as learner/member).
+    #[arg(long, default_value = "new")]
+    initial_cluster_state: String,
+
+    /// Path to the client server TLS certificate file (PEM).
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+
+    /// Path to the client server TLS private key file (PEM).
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+
+    /// Path to the client server TLS trusted CA certificate file (PEM) for mTLS.
+    #[arg(long)]
+    trusted_ca_file: Option<PathBuf>,
+
+    /// Enable client certificate authentication (mTLS) on the client gRPC port.
+    #[arg(long, default_value_t = false)]
+    client_cert_auth: bool,
+
+    /// Path to the peer server/client TLS certificate file (PEM).
+    #[arg(long)]
+    peer_cert_file: Option<PathBuf>,
+
+    /// Path to the peer server/client TLS private key file (PEM).
+    #[arg(long)]
+    peer_key_file: Option<PathBuf>,
+
+    /// Path to the peer TLS trusted CA certificate file (PEM).
+    #[arg(long)]
+    peer_trusted_ca_file: Option<PathBuf>,
+
+    /// Enable peer certificate authentication (mTLS) on internal Raft peer transport.
+    #[arg(long, default_value_t = false)]
+    peer_client_cert_auth: bool,
 }
 
 #[tokio::main]
@@ -121,6 +158,15 @@ async fn main() -> anyhow::Result<()> {
     });
     let peers = ServerConfig::parse_peers(&peers_str)
         .map_err(|e| anyhow::anyhow!("invalid --peers: {e}"))?;
+
+    let initial_cluster_state_existing =
+        match args.initial_cluster_state.to_ascii_lowercase().as_str() {
+            "new" => false,
+            "existing" => true,
+            other => anyhow::bail!(
+                "invalid --initial-cluster-state '{other}', expected 'new' or 'existing'"
+            ),
+        };
 
     let cfg = ServerConfig {
         node_id: args.id,
@@ -144,6 +190,19 @@ async fn main() -> anyhow::Result<()> {
         cold_segment_bytes: args.cold_segment_mib * 1024 * 1024,
         snapshot_rate_bytes_per_sec: args.snapshot_rate_mib * 1024 * 1024,
         watch_progress_notify_interval_secs: args.watch_progress_notify_interval_secs,
+        initial_cluster_state_existing,
+        client_tls: TlsConfig {
+            cert_file: args.cert_file,
+            key_file: args.key_file,
+            trusted_ca_file: args.trusted_ca_file,
+            client_cert_auth: args.client_cert_auth,
+        },
+        peer_tls: TlsConfig {
+            cert_file: args.peer_cert_file,
+            key_file: args.peer_key_file,
+            trusted_ca_file: args.peer_trusted_ca_file,
+            client_cert_auth: args.peer_client_cert_auth,
+        },
     };
 
     let (sd_tx, sd_rx) = watch::channel(false);

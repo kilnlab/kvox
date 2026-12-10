@@ -372,7 +372,7 @@ impl DiskColdLog {
             let valid_len = if is_last {
                 validate_and_truncate_tail(&path, cfg.sync_mode)?
             } else {
-                fs::metadata(&path)?.len()
+                validate_closed_segment(&path)?
             };
             let reader = Arc::new(File::open(&path)?);
             total_bytes += valid_len;
@@ -1018,7 +1018,68 @@ fn create_cold_segment(dir: &Path, seg_id: u32) -> Result<(File, DiskSegment)> {
     Ok((f, seg))
 }
 
-/// Scans the tail segment on startup and truncates any torn/partial uncommitted record.
+/// Verifies EVERY frame's magic, length, and CRC32C in a closed cold segment on startup.
+/// Any mismatch indicates silent disk bit-rot and refuses startup immediately.
+fn validate_closed_segment(path: &Path) -> Result<u64> {
+    let mut raw = Vec::new();
+    {
+        let mut f = File::open(path)?;
+        f.read_to_end(&mut raw)?;
+    }
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if pos + COLD_HEADER_LEN > raw.len() {
+            return Err(StorageError::Corruption {
+                offset: pos as u64,
+                reason: format!(
+                    "truncated frame header in closed cold segment {}",
+                    path.display()
+                ),
+            });
+        }
+        if raw[pos..pos + 2] != COLD_MAGIC {
+            return Err(StorageError::Corruption {
+                offset: pos as u64,
+                reason: format!(
+                    "bad cold frame magic (bit-rot) in closed segment {}",
+                    path.display()
+                ),
+            });
+        }
+        let len = u32::from_le_bytes([raw[pos + 2], raw[pos + 3], raw[pos + 4], raw[pos + 5]]);
+        let crc = u32::from_le_bytes([raw[pos + 6], raw[pos + 7], raw[pos + 8], raw[pos + 9]]);
+        let end = pos
+            .checked_add(COLD_HEADER_LEN + len as usize)
+            .ok_or_else(|| StorageError::Corruption {
+                offset: pos as u64,
+                reason: "cold frame length overflow".into(),
+            })?;
+        if end > raw.len() {
+            return Err(StorageError::Corruption {
+                offset: pos as u64,
+                reason: format!(
+                    "truncated frame body in closed cold segment {}",
+                    path.display()
+                ),
+            });
+        }
+        if compute_cold_crc(len, &raw[pos + COLD_HEADER_LEN..end]) != crc {
+            return Err(StorageError::Corruption {
+                offset: pos as u64,
+                reason: format!(
+                    "CRC32C bit-rot detected in closed cold segment {}",
+                    path.display()
+                ),
+            });
+        }
+        pos = end;
+    }
+    Ok(raw.len() as u64)
+}
+
+/// Scans the tail segment on startup:
+/// - Rejects mid-segment bit-rot (corrupt CRC when complete frames/bytes follow after it).
+/// - Cleanly truncates a genuine partial/torn uncommitted tail frame at EOF.
 fn validate_and_truncate_tail(path: &Path, sync_mode: SyncMode) -> Result<u64> {
     let mut raw = Vec::new();
     {
@@ -1028,6 +1089,16 @@ fn validate_and_truncate_tail(path: &Path, sync_mode: SyncMode) -> Result<u64> {
     let mut pos = 0usize;
     while pos + COLD_HEADER_LEN <= raw.len() {
         if raw[pos..pos + 2] != COLD_MAGIC {
+            // If bytes after pos contain a valid magic/header, this is mid-segment bit-rot!
+            if pos + COLD_HEADER_LEN < raw.len() {
+                return Err(StorageError::Corruption {
+                    offset: pos as u64,
+                    reason: format!(
+                        "bad cold frame magic (bit-rot) in tail segment {}",
+                        path.display()
+                    ),
+                });
+            }
             break;
         }
         let len = u32::from_le_bytes([raw[pos + 2], raw[pos + 3], raw[pos + 4], raw[pos + 5]]);
@@ -1039,6 +1110,12 @@ fn validate_and_truncate_tail(path: &Path, sync_mode: SyncMode) -> Result<u64> {
             break;
         }
         if compute_cold_crc(len, &raw[pos + COLD_HEADER_LEN..end]) != crc {
+            if end < raw.len() {
+                return Err(StorageError::Corruption {
+                    offset: pos as u64,
+                    reason: format!("CRC32C bit-rot detected mid-segment in {}", path.display()),
+                });
+            }
             break;
         }
         pos = end;
@@ -1138,6 +1215,34 @@ mod tests {
         assert_eq!(
             log.read(remap[&p1]).expect("after defrag").as_ref(),
             b"durable-1"
+        );
+    }
+
+    #[test]
+    fn test_disk_cold_log_bitrot_refuses_startup() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = ColdLogConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_bytes = 256;
+
+        {
+            let log = DiskColdLog::open(cfg.clone()).expect("open");
+            for i in 0..8u32 {
+                let payload = format!("cold-item-{i:02}-{}", "Z".repeat(80));
+                log.append(payload.as_bytes()).expect("append");
+            }
+            log.sync().expect("sync");
+        }
+
+        // Flip a single bit inside the first closed cold segment.
+        let seg1 = cold_seg_path(dir.path(), 1);
+        let mut raw = fs::read(&seg1).expect("read seg1");
+        raw[15] ^= 0x08;
+        fs::write(&seg1, raw).expect("write bitrot");
+
+        let res = DiskColdLog::open(cfg);
+        assert!(
+            matches!(res, Err(StorageError::Corruption { .. })),
+            "bit-rot in closed cold segment must refuse startup"
         );
     }
 }

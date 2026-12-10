@@ -74,11 +74,21 @@ pub fn check_linearizable(events: &[HistoryEvent]) -> Result<(), Linearizability
 
     for (key, mut key_events) in by_key {
         key_events.sort_by_key(|e| (e.call_time, e.return_time, e.op_id));
-        if !check_single_key(&key_events) {
+        let (ok, explored, max_done, req_cnt) = check_single_key(&key_events);
+        if !ok {
+            let reason = if explored > 500_000 {
+                format!(
+                    "search budget exceeded ({explored} states, reached {max_done}/{req_cnt} ops)"
+                )
+            } else {
+                format!(
+                    "NOT linearizable (explored {explored} states, reached {max_done}/{req_cnt} ops)"
+                )
+            };
             return Err(LinearizabilityViolation {
                 key: key.clone(),
                 message: format!(
-                    "history of {} operations on key {:?} is NOT linearizable",
+                    "history of {} operations on key {:?}: {reason}",
                     key_events.len(),
                     String::from_utf8_lossy(&key)
                 ),
@@ -138,10 +148,10 @@ fn step_model(state: &Option<Bytes>, kind: &OpKind) -> (Option<Bytes>, OpResult)
     }
 }
 
-fn check_single_key(ops: &[HistoryEvent]) -> bool {
+fn check_single_key(ops: &[HistoryEvent]) -> (bool, usize, usize, usize) {
     let n = ops.len();
     if n == 0 {
-        return true;
+        return (true, 0, 0, 0);
     }
 
     let mut required_count = 0usize;
@@ -154,27 +164,37 @@ fn check_single_key(ops: &[HistoryEvent]) -> bool {
     let mut done = BitSet::new(n);
     let mut visited: FxHashSet<(BitSet, Option<Bytes>)> = FxHashSet::default();
     let mut nodes_explored = 0usize;
+    let mut max_done = 0usize;
 
-    dfs(
+    let ok = dfs(
         ops,
         &mut done,
         0,
         required_count,
         None,
+        false,
         &mut visited,
         &mut nodes_explored,
-    )
+        &mut max_done,
+    );
+    (ok, nodes_explored, max_done, required_count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dfs(
     ops: &[HistoryEvent],
     done: &mut BitSet,
     done_required: usize,
     required_count: usize,
     state: Option<Bytes>,
+    prev_was_indeterminate: bool,
     visited: &mut FxHashSet<(BitSet, Option<Bytes>)>,
     nodes_explored: &mut usize,
+    max_done: &mut usize,
 ) -> bool {
+    if done_required > *max_done {
+        *max_done = done_required;
+    }
     if done_required == required_count {
         return true;
     }
@@ -196,7 +216,8 @@ fn dfs(
         }
     }
 
-    // Try completed operations first (tighter constraints prune search faster).
+    // Collect eligible completed operations (`call_time <= min_ret`) and try them first.
+    let mut eligible_completed: Vec<usize> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         if done.get(i) || op.result == OpResult::Indeterminate {
             continue;
@@ -205,6 +226,7 @@ fn dfs(
             // Since ops are sorted by call_time, no later op can satisfy call_time <= min_ret.
             break;
         }
+        eligible_completed.push(i);
         let (next_state, expected_res) = step_model(&state, &op.kind);
         if expected_res == op.result {
             done.set(i);
@@ -214,8 +236,10 @@ fn dfs(
                 done_required + 1,
                 required_count,
                 next_state,
+                false,
                 visited,
                 nodes_explored,
+                max_done,
             ) {
                 return true;
             }
@@ -223,7 +247,16 @@ fn dfs(
         }
     }
 
-    // Try indeterminate operations that may have taken effect before min_ret.
+    // Try indeterminate operations that may have taken effect before `min_ret`.
+    // Exact Indeterminate Overwrite Pruning (preserves 100% soundness & completeness):
+    // - An indeterminate `Put` or `Delete` immediately after another indeterminate op (with
+    //   no completed op linearized in between) overwrites state unconditionally, so the same
+    //   post-state is already reachable by skipping the earlier indeterminate op. Only an
+    //   indeterminate `Cas` depends on a prior indeterminate op's output state.
+    // - Prioritize indeterminate ops whose `next_state` immediately enables an eligible
+    //   completed op so bursts of failed writes during leader failover resolve in O(k).
+    let mut direct_match: Vec<(usize, Option<Bytes>)> = Vec::new();
+    let mut other_indet: Vec<(usize, Option<Bytes>)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         if done.get(i) || op.result != OpResult::Indeterminate {
             continue;
@@ -231,26 +264,42 @@ fn dfs(
         if op.call_time > min_ret {
             break;
         }
-        // Only mutating indeterminate ops can alter state for remaining reads/writes.
         if matches!(op.kind, OpKind::Get { .. }) {
             continue;
         }
-        let (next_state, _) = step_model(&state, &op.kind);
-        if next_state != state {
-            done.set(i);
-            if dfs(
-                ops,
-                done,
-                done_required,
-                required_count,
-                next_state,
-                visited,
-                nodes_explored,
-            ) {
-                return true;
-            }
-            done.clear(i);
+        if prev_was_indeterminate && matches!(op.kind, OpKind::Put { .. } | OpKind::Delete { .. }) {
+            continue;
         }
+        let (next_state, _) = step_model(&state, &op.kind);
+        if next_state == state {
+            continue;
+        }
+        let unlocks_completed = eligible_completed
+            .iter()
+            .any(|&ci| step_model(&next_state, &ops[ci].kind).1 == ops[ci].result);
+        if unlocks_completed {
+            direct_match.push((i, next_state));
+        } else {
+            other_indet.push((i, next_state));
+        }
+    }
+
+    for (i, next_state) in direct_match.into_iter().chain(other_indet) {
+        done.set(i);
+        if dfs(
+            ops,
+            done,
+            done_required,
+            required_count,
+            next_state,
+            true,
+            visited,
+            nodes_explored,
+            max_done,
+        ) {
+            return true;
+        }
+        done.clear(i);
     }
 
     false

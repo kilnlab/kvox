@@ -1,5 +1,6 @@
 mod fast_h2;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,14 +14,20 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use retcd_client::RetcdClient;
 use retcd_proto::etcdserverpb;
+use retcd_proto::etcdserverpb::cluster_client::ClusterClient;
 use retcd_proto::etcdserverpb::kv_client::KvClient;
 use retcd_proto::etcdserverpb::maintenance_client::MaintenanceClient;
 use retcd_proto::etcdserverpb::watch_client::WatchClient;
+use retcd_sim::linearizability::{check_linearizable, HistoryEvent, OpKind, OpResult};
+use rustls::RootCertStore;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 use tokio::sync::mpsc;
+use tokio_rustls::TlsConnector;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -51,6 +58,18 @@ struct Cli {
     /// Output JSON summary line in addition to human summary.
     #[arg(long, default_value_t = false)]
     json: bool,
+
+    /// Optional PEM CA certificate file for TLS / mTLS connections.
+    #[arg(long)]
+    cacert: Option<PathBuf>,
+
+    /// Optional PEM client certificate file for mTLS connections.
+    #[arg(long)]
+    cert: Option<PathBuf>,
+
+    /// Optional PEM client private key file for mTLS connections.
+    #[arg(long)]
+    key: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: BenchCmd,
@@ -118,6 +137,37 @@ enum BenchCmd {
         #[arg(long, default_value = "large/obj/5m")]
         key: String,
     },
+    /// Concurrent multi-client linearizability workload & Wing-Gong verifier for live chaos tests.
+    ChaosVerify {
+        /// Number of concurrent async worker tasks.
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+        /// Number of distinct keys under `--key-prefix`.
+        #[arg(long, default_value_t = 8)]
+        keys: usize,
+        /// Unique key prefix (all keys under this prefix must initially be absent).
+        #[arg(long, default_value = "chaos/")]
+        key_prefix: String,
+        /// Per-worker sleep interval between ops in milliseconds.
+        #[arg(long, default_value_t = 12)]
+        op_interval_ms: u64,
+        /// Optional sentinel file path; stops cleanly as soon as this file exists.
+        #[arg(long)]
+        stop_file: Option<PathBuf>,
+        /// Maximum run duration in seconds (safety cap).
+        #[arg(long, default_value_t = 60)]
+        max_duration_secs: u64,
+        /// Allow transient RPC errors (recorded as Indeterminate for leader-kill chaos);
+        /// when false, ANY RPC error fails the run (strict 0-error verification).
+        #[arg(long, default_value_t = false)]
+        allow_transient_errors: bool,
+        /// Periodically refresh voter endpoints via Cluster.MemberList.
+        #[arg(long, default_value_t = false)]
+        discover_members: bool,
+        /// Optional endpoint (`host:port`) to exclude from dynamic discovery (e.g. node being destroyed).
+        #[arg(long)]
+        exclude_endpoint: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -142,21 +192,92 @@ fn parse_endpoints(s: &str) -> Vec<String> {
         .collect()
 }
 
-async fn connect_pool(endpoints: &[String], conns: usize) -> anyhow::Result<Vec<Channel>> {
+#[derive(Clone, Default)]
+struct BenchTls {
+    cacert: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+}
+
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+impl BenchTls {
+    fn is_enabled(&self) -> bool {
+        self.cacert.is_some()
+    }
+
+    fn build_h2_connector(&self) -> anyhow::Result<Option<Arc<TlsConnector>>> {
+        let Some(ref ca_path) = self.cacert else {
+            return Ok(None);
+        };
+        let _ = ring_provider().install_default();
+        let provider = Arc::new(ring_provider());
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(ca_path)? {
+            roots.add(cert?)?;
+        }
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots);
+        let mut cfg = match (&self.cert, &self.key) {
+            (Some(cp), Some(kp)) => {
+                let mut certs = Vec::new();
+                for c in CertificateDer::pem_file_iter(cp)? {
+                    certs.push(c?);
+                }
+                let key = PrivateKeyDer::from_pem_file(kp)?;
+                builder.with_client_auth_cert(certs, key)?
+            }
+            _ => builder.with_no_client_auth(),
+        };
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        Ok(Some(Arc::new(TlsConnector::from(Arc::new(cfg)))))
+    }
+
+    fn build_tonic_tls(&self, domain: &str) -> anyhow::Result<Option<ClientTlsConfig>> {
+        let Some(ref ca_path) = self.cacert else {
+            return Ok(None);
+        };
+        let _ = ring_provider().install_default();
+        let ca_pem = std::fs::read(ca_path)?;
+        let mut tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(ca_pem))
+            .domain_name(domain.to_string());
+        if let (Some(cp), Some(kp)) = (&self.cert, &self.key) {
+            let cert_pem = std::fs::read(cp)?;
+            let key_pem = std::fs::read(kp)?;
+            tls = tls.identity(Identity::from_pem(cert_pem, key_pem));
+        }
+        Ok(Some(tls))
+    }
+}
+
+async fn connect_pool(
+    endpoints: &[String],
+    conns: usize,
+    tls: &BenchTls,
+) -> anyhow::Result<Vec<Channel>> {
     let mut pool = Vec::with_capacity(conns);
+    let scheme = if tls.is_enabled() { "https" } else { "http" };
     for i in 0..conns {
         let ep = &endpoints[i % endpoints.len()];
-        let uri = if ep.starts_with("http://") || ep.starts_with("https://") {
-            ep.clone()
-        } else {
-            format!("http://{ep}")
-        };
-        let ch = Endpoint::from_shared(uri)?
+        let hp = ep
+            .strip_prefix("http://")
+            .or_else(|| ep.strip_prefix("https://"))
+            .unwrap_or(ep);
+        let uri = format!("{scheme}://{hp}");
+        let domain = hp.split(':').next().unwrap_or("127.0.0.1");
+        let mut builder = Endpoint::from_shared(uri)?
             .tcp_nodelay(true)
             .initial_connection_window_size(16 * 1024 * 1024)
-            .initial_stream_window_size(4 * 1024 * 1024)
-            .connect()
-            .await?;
+            .initial_stream_window_size(4 * 1024 * 1024);
+        if let Some(tcfg) = tls.build_tonic_tls(domain)? {
+            builder = builder.tls_config(tcfg)?;
+        }
+        let ch = builder.connect().await?;
         pool.push(ch);
     }
     Ok(pool)
@@ -243,6 +364,13 @@ fn print_summary(s: &BenchSummary, as_json: bool) {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let endpoints = parse_endpoints(&cli.endpoints);
+    let tls = BenchTls {
+        cacert: cli.cacert.clone(),
+        cert: cli.cert.clone(),
+        key: cli.key.clone(),
+    };
+    let h2_tls = tls.build_h2_connector()?;
+    let is_https = h2_tls.is_some();
 
     match cli.cmd {
         BenchCmd::Range {
@@ -250,7 +378,7 @@ async fn main() -> anyhow::Result<()> {
             val_size,
             serializable,
         } => {
-            let pool = connect_pool(&endpoints, 1).await?;
+            let pool = connect_pool(&endpoints, 1, &tls).await?;
             seed_keys(pool[0].clone(), key_space, val_size).await?;
 
             let recording = Arc::new(AtomicBool::new(false));
@@ -277,20 +405,30 @@ async fn main() -> anyhow::Result<()> {
                     .or_else(|| ep.strip_prefix("https://"))
                     .unwrap_or(&ep)
                     .to_string();
-                let hdrs = Arc::new(vec![PreEncodedHeaders::new(
+                let hdrs = Arc::new(vec![PreEncodedHeaders::new_with_scheme(
                     &auth,
                     "/etcdserverpb.KV/Range",
+                    is_https,
                 )]);
                 let rec = Arc::clone(&recording);
                 let stp = Arc::clone(&stop);
                 let ps = Arc::clone(&payloads);
+                let conn_tls = h2_tls.clone();
                 handles.push(tokio::spawn(async move {
                     let mut idx = (c * 17) % ps.len();
-                    run_pipelined_h2_conn(ep, hdrs, inflight_per_conn, rec, stp, move || {
-                        let p = ps[idx].clone();
-                        idx = (idx + 1) % ps.len();
-                        (0, p)
-                    })
+                    run_pipelined_h2_conn(
+                        ep,
+                        hdrs,
+                        inflight_per_conn,
+                        conn_tls,
+                        rec,
+                        stp,
+                        move || {
+                            let p = ps[idx].clone();
+                            idx = (idx + 1) % ps.len();
+                            (0, p)
+                        },
+                    )
                     .await
                 }));
             }
@@ -347,17 +485,30 @@ async fn main() -> anyhow::Result<()> {
                     .or_else(|| ep.strip_prefix("https://"))
                     .unwrap_or(&ep)
                     .to_string();
-                let hdrs = Arc::new(vec![PreEncodedHeaders::new(&auth, "/etcdserverpb.KV/Put")]);
+                let hdrs = Arc::new(vec![PreEncodedHeaders::new_with_scheme(
+                    &auth,
+                    "/etcdserverpb.KV/Put",
+                    is_https,
+                )]);
                 let rec = Arc::clone(&recording);
                 let stp = Arc::clone(&stop);
                 let ps = Arc::clone(&payloads);
+                let conn_tls = h2_tls.clone();
                 handles.push(tokio::spawn(async move {
                     let mut idx = (c * 17) % ps.len();
-                    run_pipelined_h2_conn(ep, hdrs, inflight_per_conn, rec, stp, move || {
-                        let p = ps[idx].clone();
-                        idx = (idx + 1) % ps.len();
-                        (0, p)
-                    })
+                    run_pipelined_h2_conn(
+                        ep,
+                        hdrs,
+                        inflight_per_conn,
+                        conn_tls,
+                        rec,
+                        stp,
+                        move || {
+                            let p = ps[idx].clone();
+                            idx = (idx + 1) % ps.len();
+                            (0, p)
+                        },
+                    )
                     .await
                 }));
             }
@@ -385,7 +536,7 @@ async fn main() -> anyhow::Result<()> {
             val_size,
             write_pct,
         } => {
-            let pool = connect_pool(&endpoints, 1).await?;
+            let pool = connect_pool(&endpoints, 1, &tls).await?;
             seed_keys(pool[0].clone(), key_space, val_size).await?;
 
             let recording = Arc::new(AtomicBool::new(false));
@@ -426,23 +577,32 @@ async fn main() -> anyhow::Result<()> {
                     .unwrap_or(&ep)
                     .to_string();
                 let hdrs = Arc::new(vec![
-                    PreEncodedHeaders::new(&auth, "/etcdserverpb.KV/Range"),
-                    PreEncodedHeaders::new(&auth, "/etcdserverpb.KV/Put"),
+                    PreEncodedHeaders::new_with_scheme(&auth, "/etcdserverpb.KV/Range", is_https),
+                    PreEncodedHeaders::new_with_scheme(&auth, "/etcdserverpb.KV/Put", is_https),
                 ]);
                 let rec = Arc::clone(&recording);
                 let stp = Arc::clone(&stop);
                 let rp = Arc::clone(&range_payloads);
                 let pp = Arc::clone(&put_payloads);
+                let conn_tls = h2_tls.clone();
                 handles.push(tokio::spawn(async move {
                     let mut rng = SmallRng::seed_from_u64(c as u64 + 1337);
-                    run_pipelined_h2_conn(ep, hdrs, inflight_per_conn, rec, stp, move || {
-                        let idx = rng.gen_range(0..rp.len());
-                        if rng.gen_range(0..100) < write_pct {
-                            (1, pp[idx].clone())
-                        } else {
-                            (0, rp[idx].clone())
-                        }
-                    })
+                    run_pipelined_h2_conn(
+                        ep,
+                        hdrs,
+                        inflight_per_conn,
+                        conn_tls,
+                        rec,
+                        stp,
+                        move || {
+                            let idx = rng.gen_range(0..rp.len());
+                            if rng.gen_range(0..100) < write_pct {
+                                (1, pp[idx].clone())
+                            } else {
+                                (0, rp[idx].clone())
+                            }
+                        },
+                    )
                     .await
                 }));
             }
@@ -469,7 +629,7 @@ async fn main() -> anyhow::Result<()> {
             key_space,
             val_size,
         } => {
-            let pool = connect_pool(&endpoints, 1).await?;
+            let pool = connect_pool(&endpoints, 1, &tls).await?;
             seed_keys(pool[0].clone(), key_space, val_size).await?;
 
             let recording = Arc::new(AtomicBool::new(false));
@@ -522,17 +682,30 @@ async fn main() -> anyhow::Result<()> {
                     .or_else(|| ep.strip_prefix("https://"))
                     .unwrap_or(&ep)
                     .to_string();
-                let hdrs = Arc::new(vec![PreEncodedHeaders::new(&auth, "/etcdserverpb.KV/Txn")]);
+                let hdrs = Arc::new(vec![PreEncodedHeaders::new_with_scheme(
+                    &auth,
+                    "/etcdserverpb.KV/Txn",
+                    is_https,
+                )]);
                 let rec = Arc::clone(&recording);
                 let stp = Arc::clone(&stop);
                 let ps = Arc::clone(&payloads);
+                let conn_tls = h2_tls.clone();
                 handles.push(tokio::spawn(async move {
                     let mut idx = (c * 13) % ps.len();
-                    run_pipelined_h2_conn(ep, hdrs, inflight_per_conn, rec, stp, move || {
-                        let p = ps[idx].clone();
-                        idx = (idx + 1) % ps.len();
-                        (0, p)
-                    })
+                    run_pipelined_h2_conn(
+                        ep,
+                        hdrs,
+                        inflight_per_conn,
+                        conn_tls,
+                        rec,
+                        stp,
+                        move || {
+                            let p = ps[idx].clone();
+                            idx = (idx + 1) % ps.len();
+                            (0, p)
+                        },
+                    )
                     .await
                 }));
             }
@@ -556,7 +729,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         BenchCmd::WatchFanout { watchers, puts } => {
-            let pool = connect_pool(&endpoints, cli.conns.max(8)).await?;
+            let pool = connect_pool(&endpoints, cli.conns.max(8), &tls).await?;
             let watch_key = Bytes::from_static(b"bench/watch/hot");
 
             let mut ready_count = 0usize;
@@ -653,7 +826,7 @@ async fn main() -> anyhow::Result<()> {
             mode,
             ops_per_client,
         } => {
-            let pool = connect_pool(&endpoints, endpoints.len()).await?;
+            let pool = connect_pool(&endpoints, endpoints.len(), &tls).await?;
             let mut leader_ep_idx = 0usize;
             for (i, ch) in pool.iter().enumerate() {
                 let mut m = MaintenanceClient::new(ch.clone());
@@ -738,7 +911,7 @@ async fn main() -> anyhow::Result<()> {
             print_summary(&s, cli.json);
         }
         BenchCmd::LargeKv { size_bytes, key } => {
-            let pool = connect_pool(&endpoints, endpoints.len().max(1)).await?;
+            let pool = connect_pool(&endpoints, endpoints.len().max(1), &tls).await?;
             let max_msg = (size_bytes * 2).max(64 * 1024 * 1024);
             let put_idx = if pool.len() > 1 { 1 } else { 0 };
             let get_idx = if pool.len() > 2 { 2 } else { 0 };
@@ -800,7 +973,467 @@ async fn main() -> anyhow::Result<()> {
                 size_bytes, endpoints[put_idx], endpoints[get_idx]
             );
         }
+        BenchCmd::ChaosVerify {
+            workers,
+            keys,
+            key_prefix,
+            op_interval_ms,
+            stop_file,
+            max_duration_secs,
+            allow_transient_errors,
+            discover_members,
+            exclude_endpoint,
+        } => {
+            run_chaos_verify(
+                &endpoints,
+                &tls,
+                workers,
+                keys,
+                &key_prefix,
+                op_interval_ms,
+                stop_file,
+                max_duration_secs,
+                allow_transient_errors,
+                discover_members,
+                exclude_endpoint,
+            )
+            .await?;
+        }
     }
 
+    Ok(())
+}
+
+async fn connect_single_endpoint(ep: &str, tls: &BenchTls) -> anyhow::Result<Channel> {
+    let scheme = if tls.is_enabled() { "https" } else { "http" };
+    let hp = ep
+        .strip_prefix("http://")
+        .or_else(|| ep.strip_prefix("https://"))
+        .unwrap_or(ep);
+    let uri = format!("{scheme}://{hp}");
+    let mut endpoint = Endpoint::from_shared(uri)?
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3));
+    if tls.is_enabled() {
+        let host = hp.split(':').next().unwrap_or("127.0.0.1");
+        if let Some(cfg) = tls.build_tonic_tls(host)? {
+            endpoint = endpoint.tls_config(cfg)?;
+        }
+    }
+    Ok(endpoint.connect().await?)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_chaos_verify(
+    initial_endpoints: &[String],
+    tls: &BenchTls,
+    workers: usize,
+    num_keys: usize,
+    key_prefix: &str,
+    op_interval_ms: u64,
+    stop_file: Option<PathBuf>,
+    max_duration_secs: u64,
+    allow_transient_errors: bool,
+    discover_members: bool,
+    exclude_endpoint: Option<String>,
+) -> anyhow::Result<()> {
+    let mut init_pool: Vec<(String, Channel)> = Vec::new();
+    for ep in initial_endpoints {
+        if let Ok(ch) = connect_single_endpoint(ep, tls).await {
+            init_pool.push((ep.clone(), ch));
+        }
+    }
+    anyhow::ensure!(
+        !init_pool.is_empty(),
+        "chaos-verify: failed to connect to any initial endpoint"
+    );
+
+    let live_pool: Arc<tokio::sync::RwLock<Vec<(String, Channel)>>> =
+        Arc::new(tokio::sync::RwLock::new(init_pool));
+    let stop = Arc::new(AtomicBool::new(false));
+    let next_op_id = Arc::new(AtomicU64::new(1));
+    let ok_ops = Arc::new(AtomicU64::new(0));
+    let err_ops = Arc::new(AtomicU64::new(0));
+    let t_origin = Instant::now();
+
+    // Background cluster member discovery so newly added/promoted nodes automatically join
+    // traffic and removed nodes are dropped cleanly.
+    let refresh_pool = Arc::clone(&live_pool);
+    let refresh_stop = Arc::clone(&stop);
+    let refresh_tls = tls.clone();
+    let seed_eps = initial_endpoints.to_vec();
+    let exclude_ep = exclude_endpoint.map(|s| {
+        s.strip_prefix("http://")
+            .or_else(|| s.strip_prefix("https://"))
+            .unwrap_or(&s)
+            .to_string()
+    });
+    let refresher = tokio::spawn(async move {
+        if !discover_members {
+            return;
+        }
+        while !refresh_stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            if refresh_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let current: Vec<(String, Channel)> = refresh_pool.read().await.clone();
+            let mut discovered: Vec<String> = Vec::new();
+            for (_, ch) in &current {
+                let mut cli = ClusterClient::new(ch.clone());
+                if let Ok(resp) = cli
+                    .member_list(etcdserverpb::MemberListRequest {
+                        linearizable: false,
+                    })
+                    .await
+                {
+                    for m in resp.into_inner().members {
+                        if !m.is_learner {
+                            for u in m.client_ur_ls {
+                                let clean = u
+                                    .strip_prefix("http://")
+                                    .or_else(|| u.strip_prefix("https://"))
+                                    .unwrap_or(&u)
+                                    .to_string();
+                                if exclude_ep.as_deref() == Some(clean.as_str()) {
+                                    continue;
+                                }
+                                if !clean.is_empty() && !discovered.contains(&clean) {
+                                    discovered.push(clean);
+                                }
+                            }
+                        }
+                    }
+                    if !discovered.is_empty() {
+                        break;
+                    }
+                }
+            }
+            if discovered.is_empty() {
+                discovered = seed_eps.clone();
+            }
+            let mut rebuilt: Vec<(String, Channel)> = Vec::new();
+            for ep in &discovered {
+                if let Some(existing) = current.iter().find(|(k, _)| k == ep) {
+                    rebuilt.push(existing.clone());
+                } else if let Ok(ch) = connect_single_endpoint(ep, &refresh_tls).await {
+                    rebuilt.push((ep.clone(), ch));
+                }
+            }
+            if !rebuilt.is_empty() {
+                *refresh_pool.write().await = rebuilt;
+            }
+        }
+    });
+
+    // Stop monitor (watches stop_file or max_duration_secs).
+    let mon_stop = Arc::clone(&stop);
+    let stop_file_clone = stop_file.clone();
+    let monitor = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(max_duration_secs);
+        loop {
+            if Instant::now() >= deadline {
+                mon_stop.store(true, Ordering::Release);
+                break;
+            }
+            if let Some(ref p) = stop_file_clone {
+                if p.exists() {
+                    mon_stop.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+
+    let key_vec: Arc<Vec<Bytes>> = Arc::new(
+        (0..num_keys.max(1))
+            .map(|i| Bytes::from(format!("{key_prefix}k{i}")))
+            .collect(),
+    );
+
+    let mut handles = Vec::with_capacity(workers);
+    for w in 0..workers {
+        let pool = Arc::clone(&live_pool);
+        let stop = Arc::clone(&stop);
+        let op_gen = Arc::clone(&next_op_id);
+        let ok_cnt = Arc::clone(&ok_ops);
+        let err_cnt = Arc::clone(&err_ops);
+        let keys = Arc::clone(&key_vec);
+        handles.push(tokio::spawn(async move {
+            let mut rng = SmallRng::seed_from_u64(0xC0A5_0000 + w as u64);
+            let mut local_history: Vec<HistoryEvent> = Vec::new();
+            let mut rr = w;
+
+            while !stop.load(Ordering::Acquire) {
+                let channels: Vec<(String, Channel)> = pool.read().await.clone();
+                if channels.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                let (_, ch) = &channels[rr % channels.len()];
+                rr = rr.wrapping_add(1);
+                let mut kv = KvClient::new(ch.clone());
+
+                let key = keys[rng.gen_range(0..keys.len())].clone();
+                let op_id = op_gen.fetch_add(1, Ordering::Relaxed);
+                let roll: u32 = rng.gen_range(0..100);
+
+                let call_us = t_origin.elapsed().as_micros() as u64;
+                if roll < 45 {
+                    // Linearizable Get
+                    let res = kv
+                        .range(etcdserverpb::RangeRequest {
+                            key: key.clone(),
+                            serializable: false,
+                            ..Default::default()
+                        })
+                        .await;
+                    let ret_us = t_origin.elapsed().as_micros() as u64;
+                    match res {
+                        Ok(r) => {
+                            ok_cnt.fetch_add(1, Ordering::Relaxed);
+                            let val = r.into_inner().kvs.into_iter().next().map(|kv| kv.value);
+                            local_history.push(HistoryEvent {
+                                op_id,
+                                call_time: call_us,
+                                return_time: ret_us.max(call_us),
+                                kind: OpKind::Get { key },
+                                result: OpResult::GetOk(val),
+                            });
+                        }
+                        Err(e) => {
+                            err_cnt.fetch_add(1, Ordering::Relaxed);
+                            if !allow_transient_errors {
+                                return Err(anyhow::anyhow!(
+                                    "strict zero-error mode failed on Range(op={op_id}): {e}"
+                                ));
+                            }
+                        }
+                    }
+                } else if roll < 80 {
+                    // Put
+                    let val = Bytes::from(format!("v-{w}-{op_id}"));
+                    let res = kv
+                        .put(etcdserverpb::PutRequest {
+                            key: key.clone(),
+                            value: val.clone(),
+                            ..Default::default()
+                        })
+                        .await;
+                    let ret_us = t_origin.elapsed().as_micros() as u64;
+                    match res {
+                        Ok(_) => {
+                            ok_cnt.fetch_add(1, Ordering::Relaxed);
+                            local_history.push(HistoryEvent {
+                                op_id,
+                                call_time: call_us,
+                                return_time: ret_us.max(call_us),
+                                kind: OpKind::Put { key, value: val },
+                                result: OpResult::PutOk,
+                            });
+                        }
+                        Err(e) => {
+                            err_cnt.fetch_add(1, Ordering::Relaxed);
+                            if !allow_transient_errors {
+                                return Err(anyhow::anyhow!(
+                                    "strict zero-error mode failed on Put(op={op_id}): {e}"
+                                ));
+                            }
+                            // Unknown write outcome: may have committed at or after call_us!
+                            local_history.push(HistoryEvent {
+                                op_id,
+                                call_time: call_us,
+                                return_time: u64::MAX,
+                                kind: OpKind::Put { key, value: val },
+                                result: OpResult::Indeterminate,
+                            });
+                        }
+                    }
+                } else if roll < 90 {
+                    // Delete
+                    let res = kv
+                        .delete_range(etcdserverpb::DeleteRangeRequest {
+                            key: key.clone(),
+                            ..Default::default()
+                        })
+                        .await;
+                    let ret_us = t_origin.elapsed().as_micros() as u64;
+                    match res {
+                        Ok(r) => {
+                            ok_cnt.fetch_add(1, Ordering::Relaxed);
+                            local_history.push(HistoryEvent {
+                                op_id,
+                                call_time: call_us,
+                                return_time: ret_us.max(call_us),
+                                kind: OpKind::Delete { key },
+                                result: OpResult::DeleteOk(r.into_inner().deleted),
+                            });
+                        }
+                        Err(e) => {
+                            err_cnt.fetch_add(1, Ordering::Relaxed);
+                            if !allow_transient_errors {
+                                return Err(anyhow::anyhow!(
+                                    "strict zero-error mode failed on Delete(op={op_id}): {e}"
+                                ));
+                            }
+                            local_history.push(HistoryEvent {
+                                op_id,
+                                call_time: call_us,
+                                return_time: u64::MAX,
+                                kind: OpKind::Delete { key },
+                                result: OpResult::Indeterminate,
+                            });
+                        }
+                    }
+                } else {
+                    // Txn CAS: compare against a read guess (or version == 0)
+                    let guess = kv
+                        .range(etcdserverpb::RangeRequest {
+                            key: key.clone(),
+                            serializable: true,
+                            ..Default::default()
+                        })
+                        .await
+                        .ok()
+                        .and_then(|r| r.into_inner().kvs.into_iter().next().map(|k| k.value));
+                    let cas_call_us = t_origin.elapsed().as_micros() as u64;
+                    let new_val = Bytes::from(format!("cas-{w}-{op_id}"));
+                    let cmp = match &guess {
+                        Some(v) => etcdserverpb::Compare {
+                            result: etcdserverpb::compare::CompareResult::Equal as i32,
+                            target: etcdserverpb::compare::CompareTarget::Value as i32,
+                            key: key.clone(),
+                            target_union: Some(etcdserverpb::compare::TargetUnion::Value(
+                                v.clone(),
+                            )),
+                            ..Default::default()
+                        },
+                        None => etcdserverpb::Compare {
+                            result: etcdserverpb::compare::CompareResult::Equal as i32,
+                            target: etcdserverpb::compare::CompareTarget::Version as i32,
+                            key: key.clone(),
+                            target_union: Some(etcdserverpb::compare::TargetUnion::Version(0)),
+                            ..Default::default()
+                        },
+                    };
+                    let req = etcdserverpb::TxnRequest {
+                        compare: vec![cmp],
+                        success: vec![etcdserverpb::RequestOp {
+                            request: Some(etcdserverpb::request_op::Request::RequestPut(
+                                etcdserverpb::PutRequest {
+                                    key: key.clone(),
+                                    value: new_val.clone(),
+                                    ..Default::default()
+                                },
+                            )),
+                        }],
+                        failure: vec![],
+                    };
+                    let res = kv.txn(req).await;
+                    let ret_us = t_origin.elapsed().as_micros() as u64;
+                    match res {
+                        Ok(r) => {
+                            ok_cnt.fetch_add(1, Ordering::Relaxed);
+                            local_history.push(HistoryEvent {
+                                op_id,
+                                call_time: cas_call_us,
+                                return_time: ret_us.max(cas_call_us),
+                                kind: OpKind::Cas {
+                                    key,
+                                    expected: guess,
+                                    new_value: new_val,
+                                },
+                                result: OpResult::CasOk(r.into_inner().succeeded),
+                            });
+                        }
+                        Err(e) => {
+                            err_cnt.fetch_add(1, Ordering::Relaxed);
+                            if !allow_transient_errors {
+                                return Err(anyhow::anyhow!(
+                                    "strict zero-error mode failed on TxnCas(op={op_id}): {e}"
+                                ));
+                            }
+                            local_history.push(HistoryEvent {
+                                op_id,
+                                call_time: cas_call_us,
+                                return_time: u64::MAX,
+                                kind: OpKind::Cas {
+                                    key,
+                                    expected: guess,
+                                    new_value: new_val,
+                                },
+                                result: OpResult::Indeterminate,
+                            });
+                        }
+                    }
+                }
+
+                if op_interval_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(op_interval_ms)).await;
+                }
+            }
+            Ok::<Vec<HistoryEvent>, anyhow::Error>(local_history)
+        }));
+    }
+
+    let mut all_history: Vec<HistoryEvent> = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
+    for h in handles {
+        match h.await? {
+            Ok(mut part) => all_history.append(&mut part),
+            Err(e) => {
+                stop.store(true, Ordering::Release);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    stop.store(true, Ordering::Release);
+    refresher.abort();
+    monitor.abort();
+
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+
+    let ok_total = ok_ops.load(Ordering::Relaxed);
+    let err_total = err_ops.load(Ordering::Relaxed);
+    anyhow::ensure!(ok_total > 0, "chaos-verify completed 0 operations");
+
+    let check_start = Instant::now();
+    check_linearizable(&all_history).map_err(|v| {
+        let mut key_ops: Vec<&HistoryEvent> = all_history
+            .iter()
+            .filter(|e| e.kind.key() == &v.key)
+            .collect();
+        key_ops.sort_by_key(|e| (e.call_time, e.return_time, e.op_id));
+        eprintln!(
+            "=== LINEARIZABILITY VIOLATION DUMP ({} ops on {:?}) ===",
+            key_ops.len(),
+            String::from_utf8_lossy(&v.key)
+        );
+        for e in key_ops.iter().take(120) {
+            eprintln!(
+                "  op={:<5} [{:>8}..={:>8}] {:?} => {:?}",
+                e.op_id, e.call_time, e.return_time, e.kind, e.result
+            );
+        }
+        anyhow::anyhow!(
+            "LINEARIZABILITY VIOLATION on key '{}': {}",
+            String::from_utf8_lossy(&v.key),
+            v.message
+        )
+    })?;
+    let check_ms = check_start.elapsed().as_millis();
+
+    println!(
+        "[chaos-verify] LINEARIZABLE OK! prefix={key_prefix} history_events={} ok_ops={ok_total} \
+         transient_errors={err_total} elapsed={:.2}s check_ms={check_ms}",
+        all_history.len(),
+        t_origin.elapsed().as_secs_f64()
+    );
     Ok(())
 }

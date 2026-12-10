@@ -10,8 +10,10 @@ use std::time::Instant;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use hdrhistogram::Histogram;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls_pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 
 const CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -33,12 +35,12 @@ pub struct PreEncodedHeaders {
 }
 
 impl PreEncodedHeaders {
-    pub fn new(authority: &str, path: &str) -> Self {
+    pub fn new_with_scheme(authority: &str, path: &str, https: bool) -> Self {
         let mut b = BytesMut::with_capacity(64 + authority.len() + path.len());
         // :method: POST -> static index 3 => 0x83
         b.put_u8(0x83);
-        // :scheme: http -> static index 6 => 0x86
-        b.put_u8(0x86);
+        // :scheme: http (index 6 => 0x86) or https (index 7 => 0x87)
+        b.put_u8(if https { 0x87 } else { 0x86 });
         // :path -> literal without indexing, name static index 4 => 0x04
         b.put_u8(0x04);
         put_hpack_str(&mut b, path.as_bytes());
@@ -84,16 +86,17 @@ fn write_frame_hdr(dst: &mut BytesMut, len: usize, ftype: u8, flags: u8, stream_
 }
 
 /// Runs `inflight_per_conn` pipelined unary gRPC requests concurrently over ONE TCP/HTTP2
-/// connection with zero mutexes and batched reads/writes.
+/// (or rustls TLS/mTLS HTTP/2) connection with zero mutexes and batched reads/writes.
 ///
 /// `next_req` returns `(header_block_idx, encoded_protobuf_payload)`.
 pub async fn run_pipelined_h2_conn<F>(
     addr: String,
     headers: Arc<Vec<PreEncodedHeaders>>,
     inflight_target: usize,
+    tls_connector: Option<Arc<TlsConnector>>,
     recording: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    mut next_req: F,
+    next_req: F,
 ) -> anyhow::Result<(Histogram<u64>, u64)>
 where
     F: FnMut() -> (usize, Bytes),
@@ -102,9 +105,40 @@ where
         .strip_prefix("http://")
         .or_else(|| addr.strip_prefix("https://"))
         .unwrap_or(&addr);
-    let mut tcp = TcpStream::connect(host_port).await?;
+    let tcp = TcpStream::connect(host_port).await?;
     let _ = tcp.set_nodelay(true);
 
+    if let Some(connector) = tls_connector {
+        let host = host_port.split(':').next().unwrap_or("127.0.0.1");
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|e| anyhow::anyhow!("invalid TLS server name '{host}': {e}"))?;
+        let tls_stream = connector.connect(server_name, tcp).await?;
+        run_pipelined_h2_stream(
+            tls_stream,
+            headers,
+            inflight_target,
+            recording,
+            stop,
+            next_req,
+        )
+        .await
+    } else {
+        run_pipelined_h2_stream(tcp, headers, inflight_target, recording, stop, next_req).await
+    }
+}
+
+async fn run_pipelined_h2_stream<S, F>(
+    mut tcp: S,
+    headers: Arc<Vec<PreEncodedHeaders>>,
+    inflight_target: usize,
+    recording: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    mut next_req: F,
+) -> anyhow::Result<(Histogram<u64>, u64)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut() -> (usize, Bytes),
+{
     let mut read_buf = BytesMut::with_capacity(128 * 1024);
     let mut write_buf = BytesMut::with_capacity(128 * 1024);
 
@@ -154,6 +188,7 @@ where
         inflight.push((sid, now));
     }
     tcp.write_all(&write_buf).await?;
+    tcp.flush().await?;
     write_buf.clear();
 
     while !stop.load(Ordering::Relaxed) {
@@ -276,6 +311,7 @@ where
 
         if !write_buf.is_empty() {
             tcp.write_all(&write_buf).await?;
+            tcp.flush().await?;
             write_buf.clear();
         }
     }

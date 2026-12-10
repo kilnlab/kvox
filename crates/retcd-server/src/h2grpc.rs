@@ -30,15 +30,17 @@ use retcd_proto::etcdserverpb::lease_client::LeaseClient;
 use retcd_proto::etcdserverpb::lease_server::Lease;
 use retcd_proto::etcdserverpb::maintenance_server::Maintenance;
 use rustc_hash::FxHashMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch as tokio_watch};
+use tokio_rustls::TlsAcceptor;
 use tokio_stream::StreamExt;
 use tonic::{Request, Status};
 
 use crate::grpc::{map_node_err, GrpcService, ETCD_COMPAT_VERSION};
 use crate::hpack::{
     encode_grpc_error_headers, HpackDecoder, RpcMethod, GRPC_OK_TRAILERS, GRPC_RESP_HEADERS,
+    HTTP_503_JSON_HEADERS, HTTP_JSON_RESP_HEADERS,
 };
 use crate::node::RetcdNode;
 use crate::watch::{Watcher, FILTER_NO_DELETE, FILTER_NO_PUT};
@@ -66,10 +68,12 @@ const CONN_WINDOW_INC: u32 = 32 * 1024 * 1024; // 32 MiB connection window
 const WATCH_FRAGMENT_BYTES: usize = 1_500_000; // Split large watch responses when `fragment = true`
 const MAX_FORWARD_MSG_BYTES: usize = 64 * 1024 * 1024;
 
-/// Serves gRPC over HTTP/2 (plus HTTP/1.1 `/health`, `/version`, `/metrics`) on `listen_addr`.
+/// Serves gRPC over HTTP/2 (plus HTTP/1.1 `/health`, `/version`, `/metrics`) on `listen_addr`,
+/// optionally wrapped in pure-Rust `rustls` TLS / mTLS with ALPN `["h2", "http/1.1"]`.
 pub async fn serve_h2_grpc(
     listen_addr: SocketAddr,
     node: Arc<RetcdNode>,
+    tls_acceptor: Option<TlsAcceptor>,
     mut shutdown: tokio_watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(listen_addr).await?;
@@ -83,7 +87,7 @@ pub async fn serve_h2_grpc(
                 }
             }
             accepted = listener.accept() => {
-                let (stream, _remote) = match accepted {
+                let (stream, remote) = match accepted {
                     Ok(pair) => pair,
                     Err(e) => {
                         tracing::warn!(error = %e, "client TCP accept error");
@@ -94,9 +98,21 @@ pub async fn serve_h2_grpc(
                 let n = Arc::clone(&node);
                 let s = svc.clone();
                 let sd = shutdown.clone();
+                let acc = tls_acceptor.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, n, s, sd).await {
-                        tracing::debug!(error = %e, "h2 client connection ended");
+                    if let Some(acceptor) = acc {
+                        match acceptor.accept(stream).await {
+                            Ok(tls_stream) => {
+                                if let Err(e) = handle_connection(tls_stream, n, s, sd).await {
+                                    tracing::debug!(%remote, error = %e, "h2 TLS client connection ended");
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!(%remote, error = %e, "client TLS/mTLS handshake failed");
+                            }
+                        }
+                    } else if let Err(e) = handle_connection(stream, n, s, sd).await {
+                        tracing::debug!(%remote, error = %e, "h2 client connection ended");
                     }
                 });
             }
@@ -346,8 +362,8 @@ impl H2FlowState {
     }
 }
 
-async fn flush_write_buf(
-    tcp: &mut TcpStream,
+async fn flush_write_buf<S: AsyncWrite + Unpin>(
+    tcp: &mut S,
     write_buf: &mut BytesMut,
     flow: &mut H2FlowState,
 ) -> std::io::Result<()> {
@@ -364,14 +380,15 @@ async fn flush_write_buf(
             break;
         }
     }
+    tcp.flush().await?;
     Ok(())
 }
 
 /// Handles HTTP/1.1 probes (`/health`, `/livez`, `/readyz`, `/version`, `/metrics`) on the
 /// client port so `kube-apiserver` health checks work out of the box without interfering
-/// with HTTP/2 gRPC connections.
-async fn handle_http1_request(
-    mut tcp: TcpStream,
+/// with HTTP/2 gRPC connections (works over both plaintext and TLS/mTLS!).
+async fn handle_http1_request<S: AsyncRead + AsyncWrite + Unpin>(
+    mut tcp: S,
     first4: [u8; 4],
     node: &RetcdNode,
 ) -> std::io::Result<()> {
@@ -428,11 +445,13 @@ async fn handle_http1_request(
         body.len()
     );
     let _ = tcp.write_all(resp.as_bytes()).await;
+    let _ = tcp.flush().await;
+    let _ = tcp.shutdown().await;
     Ok(())
 }
 
-async fn handle_connection(
-    mut tcp: TcpStream,
+async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut tcp: S,
     node: Arc<RetcdNode>,
     svc: GrpcService,
     mut shutdown: tokio_watch::Receiver<bool>,
@@ -467,6 +486,7 @@ async fn handle_connection(
     write_server_settings(&mut write_buf);
     write_window_update(&mut write_buf, 0, CONN_WINDOW_INC);
     tcp.write_all(&write_buf).await?;
+    tcp.flush().await?;
     write_buf.clear();
 
     let cluster_id = node.cfg.cluster_id;
@@ -639,6 +659,13 @@ async fn handle_connection(
                                             s.stream_in_tx = None;
                                         }
                                     }
+                                } else if method.is_http_get() {
+                                    write_h2_http_get_response(
+                                        &mut write_buf,
+                                        stream_id,
+                                        method,
+                                        &node,
+                                    );
                                 } else if end_stream {
                                     dispatch_unary(
                                         stream_id,
@@ -1161,9 +1188,49 @@ fn dispatch_unary(
                 })
                 .await
             }
+            RpcMethod::MaintenanceMoveLeader => {
+                decode_and_call(body, |r| async move {
+                    svc.move_leader(Request::new(r))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
             RpcMethod::ClusterMemberList => {
                 decode_and_call(body, |r| async move {
                     svc.member_list(Request::new(r))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::ClusterMemberAdd => {
+                decode_and_call(body, |r| async move {
+                    svc.member_add(Request::new(r))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::ClusterMemberRemove => {
+                decode_and_call(body, |r| async move {
+                    svc.member_remove(Request::new(r))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::ClusterMemberUpdate => {
+                decode_and_call(body, |r| async move {
+                    svc.member_update(Request::new(r))
+                        .await
+                        .map(|x| x.into_inner())
+                })
+                .await
+            }
+            RpcMethod::ClusterMemberPromote => {
+                decode_and_call(body, |r| async move {
+                    svc.member_promote(Request::new(r))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1295,17 +1362,61 @@ fn start_streaming_rpc(
         }
         RpcMethod::MaintenanceSnapshot => {
             tokio::spawn(async move {
+                // Consume initial empty SnapshotRequest frame (if any).
+                let _ = in_rx.recv().await;
                 let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
-                let data = node.mvcc.snapshot_bytes();
-                let rev = node.mvcc.current_revision();
-                let resp = etcdserverpb::SnapshotResponse {
-                    header: Some(make_header(&node, rev)),
+                let node_for_snap = Arc::clone(&node);
+                let snap = match tokio::task::spawn_blocking(move || {
+                    crate::snapshot_io::build_offline_snapshot(&node_for_snap)
+                })
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = out_tx.send(ConnOut::StreamEnd {
+                            stream_id,
+                            code: 13,
+                            message: format!("snapshot capture failed: {e}"),
+                        });
+                        return;
+                    }
+                };
+
+                let total = snap.body.len();
+                let header = make_header(&node, snap.revision);
+                let mut offset = 0usize;
+                while offset < total {
+                    let end = (offset + crate::snapshot_io::OFFLINE_SNAP_STREAM_CHUNK).min(total);
+                    let remaining = (total - end) as u64;
+                    let resp = etcdserverpb::SnapshotResponse {
+                        header: if offset == 0 { Some(header) } else { None },
+                        remaining_bytes: remaining,
+                        blob: snap.body.slice(offset..end),
+                        version: ETCD_COMPAT_VERSION.into(),
+                    };
+                    let mut buf = BytesMut::with_capacity(resp.encoded_len());
+                    if resp.encode(&mut buf).is_ok()
+                        && out_tx
+                            .send(ConnOut::StreamData {
+                                stream_id,
+                                proto_bytes: buf.freeze(),
+                            })
+                            .is_err()
+                    {
+                        return;
+                    }
+                    offset = end;
+                }
+
+                // Trailing 32-byte SHA-256 digest chunk (etcdctl snapshot save contract).
+                let sha_resp = etcdserverpb::SnapshotResponse {
+                    header: None,
                     remaining_bytes: 0,
-                    blob: data,
+                    blob: Bytes::copy_from_slice(&snap.sha256),
                     version: ETCD_COMPAT_VERSION.into(),
                 };
-                let mut buf = BytesMut::with_capacity(resp.encoded_len());
-                if resp.encode(&mut buf).is_ok() {
+                let mut buf = BytesMut::with_capacity(sha_resp.encoded_len());
+                if sha_resp.encode(&mut buf).is_ok() {
                     let _ = out_tx.send(ConnOut::StreamData {
                         stream_id,
                         proto_bytes: buf.freeze(),
@@ -1808,6 +1919,59 @@ fn write_grpc_data_chunked(
         write_frame_header(dst, chunk, FRAME_DATA, 0, stream_id);
         dst.put_slice(&proto_bytes[offset..offset + chunk]);
         offset += chunk;
+    }
+}
+
+fn write_h2_http_get_response(
+    dst: &mut BytesMut,
+    stream_id: u32,
+    method: RpcMethod,
+    node: &RetcdNode,
+) {
+    let (ok, body): (bool, Vec<u8>) = match method {
+        RpcMethod::HttpHealth => {
+            let healthy = node.leader_id().is_some();
+            if healthy {
+                (true, b"{\"health\":\"true\"}\n".to_vec())
+            } else {
+                (false, b"{\"health\":\"false\"}\n".to_vec())
+            }
+        }
+        RpcMethod::HttpVersion => (
+            true,
+            format!(
+                "{{\"etcdserver\":\"{}\",\"etcdcluster\":\"3.7.0\"}}\n",
+                ETCD_COMPAT_VERSION
+            )
+            .into_bytes(),
+        ),
+        RpcMethod::HttpMetrics => (
+            true,
+            node.metrics
+                .render_prometheus(&node.wal_metrics)
+                .into_bytes(),
+        ),
+        _ => (false, b"{}\n".to_vec()),
+    };
+    let hdr = if ok {
+        HTTP_JSON_RESP_HEADERS
+    } else {
+        HTTP_503_JSON_HEADERS
+    };
+    write_frame_header(dst, hdr.len(), FRAME_HEADERS, FLAG_END_HEADERS, stream_id);
+    dst.put_slice(hdr);
+    let max_frame = 16_384usize;
+    let mut off = 0usize;
+    while off < body.len() {
+        let end = (off + max_frame).min(body.len());
+        let flags = if end == body.len() {
+            FLAG_END_STREAM
+        } else {
+            0
+        };
+        write_frame_header(dst, end - off, FRAME_DATA, flags, stream_id);
+        dst.put_slice(&body[off..end]);
+        off = end;
     }
 }
 

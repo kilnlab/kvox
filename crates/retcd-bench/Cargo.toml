@@ -20,9 +20,13 @@ prost.workspace = true
 rand.workspace = true
 retcd-client = { path = "../retcd-client" }
 retcd-proto = { path = "../retcd-proto" }
+retcd-sim = { path = "../retcd-sim" }
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
 tracing.workspace = true

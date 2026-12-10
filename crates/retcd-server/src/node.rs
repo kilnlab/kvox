@@ -6,8 +6,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use parking_lot::RwLock;
 use retcd_consensus::{
-    decode_snapshot_envelope, Clock, ConsensusError, CurpFastAck, CurpProposeOutcome, HardState,
-    KeySpan, LinearizableReadDecision, LogEntry, LogIndex, NodeId, PersistBatch, ProposeId,
+    decode_snapshot_envelope_v2, encode_snapshot_envelope_v2, Clock, ClusterConfig, ConfChange,
+    ConsensusError, CurpFastAck, CurpProposeOutcome, EntryType, HardState, KeySpan,
+    LinearizableReadDecision, LogEntry, LogIndex, MemberInfo, NodeId, PersistBatch, ProposeId,
     RaftConfig, RaftCore, RaftMessage, Role, SpecEntry, SystemClock,
 };
 use retcd_mvcc::{
@@ -49,6 +50,9 @@ pub enum NodeError {
 
     #[error("forwarding error: {0}")]
     Forward(String),
+
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 }
 
 pub type NodeResult<T> = std::result::Result<T, NodeError>;
@@ -107,9 +111,47 @@ enum CurpReq {
     },
 }
 
+enum ClusterOpReq {
+    MemberAdd {
+        peer_urls: Vec<String>,
+        is_learner: bool,
+        reply: oneshot::Sender<NodeResult<(MemberInfo, Vec<MemberInfo>)>>,
+    },
+    MemberRemove {
+        id: NodeId,
+        reply: oneshot::Sender<NodeResult<Vec<MemberInfo>>>,
+    },
+    MemberPromote {
+        id: NodeId,
+        reply: oneshot::Sender<NodeResult<Vec<MemberInfo>>>,
+    },
+    MemberUpdate {
+        id: NodeId,
+        peer_urls: Vec<String>,
+        reply: oneshot::Sender<NodeResult<Vec<MemberInfo>>>,
+    },
+    MoveLeader {
+        target_id: NodeId,
+        reply: oneshot::Sender<NodeResult<()>>,
+    },
+}
+
+enum PendingConfReply {
+    Add {
+        added_id: NodeId,
+        reply: oneshot::Sender<NodeResult<(MemberInfo, Vec<MemberInfo>)>>,
+    },
+    List {
+        reply: oneshot::Sender<NodeResult<Vec<MemberInfo>>>,
+    },
+    Internal,
+}
+
 /// Shared lock-free state updated by the Raft driver and read on hot gRPC worker threads.
 pub struct SharedRaftState {
     pub is_leader: AtomicBool,
+    pub is_learner: AtomicBool,
+    pub voter_count: AtomicUsize,
     pub leader_id: AtomicU64,
     pub term: AtomicU64,
     pub commit_index: AtomicU64,
@@ -131,10 +173,12 @@ pub struct RetcdNode {
     pub metrics: Arc<ServerMetrics>,
     pub wal_metrics: Arc<WalMetrics>,
     pub shared: Arc<SharedRaftState>,
+    pub cluster_config: RwLock<ClusterConfig>,
 
     proposal_tx: mpsc::UnboundedSender<ProposalReq>,
     read_tx: mpsc::UnboundedSender<ReadIndexReq>,
     curp_tx: mpsc::UnboundedSender<CurpReq>,
+    cluster_op_tx: mpsc::UnboundedSender<ClusterOpReq>,
     defrag_snap_tx: mpsc::UnboundedSender<oneshot::Sender<NodeResult<()>>>,
     applied_rx: watch::Receiver<LogIndex>,
     next_lease_id: AtomicI64,
@@ -187,13 +231,13 @@ impl RetcdNode {
         let mut last_full_snap_index: LogIndex = 0;
         let mut deltas_since_full: usize = 0;
         if let Some((base, deltas)) = snap_chain {
-            let (_pids, base_app) = decode_snapshot_envelope(&base.data);
+            let (_pids, _cc, base_app) = decode_snapshot_envelope_v2(&base.data);
             mvcc.restore_snapshot(&base_app)?;
             last_full_snap_index = base.last_index;
             deltas_since_full = deltas.len();
             let mut latest_meta = (base.last_index, base.last_term, base.data);
             for d in deltas {
-                let (_dpids, d_app) = decode_snapshot_envelope(&d.data);
+                let (_dpids, _dcc, d_app) = decode_snapshot_envelope_v2(&d.data);
                 mvcc.apply_local_delta(&d_app)?;
                 latest_meta = (d.last_index, d.last_term, d.data);
             }
@@ -207,6 +251,11 @@ impl RetcdNode {
             term: hs.term,
             voted_for: hs.voted_for,
         });
+
+        let recovered_cluster = match recovery.cluster_config {
+            Some((ci, raw)) => Some((ci, ClusterConfig::decode(&raw)?)),
+            None => None,
+        };
 
         let entries: Vec<LogEntry> = recovery
             .entries
@@ -233,25 +282,41 @@ impl RetcdNode {
             })
             .collect();
 
+        let client_tls_enabled = cfg.client_tls.is_configured();
+        let peer_tls_enabled = cfg.peer_tls.is_configured();
+        let peer_tls_acceptor =
+            crate::tls::build_server_acceptor(&cfg.peer_tls, &[b"retcd-peer/1"])
+                .map_err(NodeError::InvalidArgument)?;
+        let peer_tls_connector = crate::tls::build_peer_client_connector(&cfg.peer_tls)
+            .map_err(NodeError::InvalidArgument)?;
+
+        let initial_cluster = cfg.initial_cluster_config(client_tls_enabled, peer_tls_enabled);
         let peer_ids: Vec<NodeId> = cfg.peers.iter().map(|p| p.id).collect();
         let mut rcfg = RaftConfig::new(cfg.node_id, peer_ids);
+        rcfg.initial_cluster = Some(initial_cluster);
+        rcfg.start_as_learner = cfg.initial_cluster_state_existing;
         rcfg.election_timeout_min_ms = cfg.election_timeout_min_ms;
         rcfg.election_timeout_max_ms = cfg.election_timeout_max_ms;
         rcfg.heartbeat_interval_ms = cfg.heartbeat_interval_ms;
         rcfg.lease_read_enabled = cfg.lease_read_enabled;
 
         let now_ms = clock.now_ms();
-        let mut core = RaftCore::new(
+        let mut core = RaftCore::new_with_cluster(
             rcfg,
             now_ms,
             hard_state,
             initial_snapshot,
             entries,
             recovered_curp,
+            recovered_cluster,
         );
         // Never retain raw snapshot blob in RAM; portable snapshots are generated on demand
-        // only when a lagging follower requires InstallSnapshotReq.
+        // only when a lagging follower/learner requires InstallSnapshotReq.
         core.clear_cached_snapshot();
+
+        let active_cluster_cfg = core.cluster_config().clone();
+        let init_is_learner = core.is_learner();
+        let init_voter_count = active_cluster_cfg.voter_count();
 
         // Dedicated 2-thread Tokio runtime isolating Raft consensus & peer TCP I/O
         // from client gRPC worker threads.
@@ -265,24 +330,31 @@ impl RetcdNode {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let transport = {
             let _guard = raft_rt.enter();
-            PeerTransport::start(
+            let mut t = PeerTransport::start(
                 cfg.node_id,
                 cfg.listen_peer_addr,
                 &cfg.peers,
                 inbound_tx,
                 cfg.peer_latency_ms,
+                peer_tls_acceptor,
+                peer_tls_connector,
                 shutdown.clone(),
-            )
+            );
+            t.sync_cluster_config(&active_cluster_cfg);
+            t
         };
 
         let (proposal_tx, proposal_rx) = mpsc::unbounded_channel();
         let (read_tx, read_rx) = mpsc::unbounded_channel();
         let (curp_tx, curp_rx) = mpsc::unbounded_channel();
+        let (cluster_op_tx, cluster_op_rx) = mpsc::unbounded_channel();
         let (defrag_snap_tx, defrag_snap_rx) = mpsc::unbounded_channel();
         let (applied_tx, applied_rx) = watch::channel(snap_idx);
 
         let shared = Arc::new(SharedRaftState {
             is_leader: AtomicBool::new(false),
+            is_learner: AtomicBool::new(init_is_learner),
+            voter_count: AtomicUsize::new(init_voter_count),
             leader_id: AtomicU64::new(0),
             term: AtomicU64::new(core.term()),
             commit_index: AtomicU64::new(snap_idx),
@@ -305,9 +377,11 @@ impl RetcdNode {
             metrics: Arc::clone(&metrics),
             wal_metrics,
             shared: Arc::clone(&shared),
+            cluster_config: RwLock::new(active_cluster_cfg),
             proposal_tx,
             read_tx,
             curp_tx,
+            cluster_op_tx,
             defrag_snap_tx,
             applied_rx,
             next_lease_id: AtomicI64::new(init_lease_base),
@@ -378,6 +452,8 @@ impl RetcdNode {
                 recent_batch_size: 1,
                 coalesce_deadline: None,
                 pending_proposals: FxHashMap::default(),
+                pending_conf_changes: FxHashMap::default(),
+                pending_move_leader: None,
                 pending_reads: FxHashMap::default(),
                 pending_curp_fast: FxHashMap::default(),
                 pending_curp_sync: FxHashMap::default(),
@@ -390,6 +466,7 @@ impl RetcdNode {
                     proposal_rx,
                     read_rx,
                     curp_rx,
+                    cluster_op_rx,
                     inbound_rx,
                     persist_done_rx,
                     snap_done_rx,
@@ -405,6 +482,47 @@ impl RetcdNode {
     #[inline]
     pub fn is_leader(&self) -> bool {
         self.shared.is_leader.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_learner(&self) -> bool {
+        self.shared.is_learner.load(Ordering::Acquire)
+    }
+
+    pub fn cluster_members(&self) -> Vec<MemberInfo> {
+        self.cluster_config
+            .read()
+            .members
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn update_cluster_config(&self, cc: ClusterConfig) {
+        let voter_count = cc.voter_count();
+        let is_learner = cc.is_learner(self.cfg.node_id);
+        let removed_or_changed: Vec<NodeId> = {
+            let cur = self.cluster_config.read();
+            cur.members
+                .keys()
+                .copied()
+                .filter(|id| match (cur.members.get(id), cc.members.get(id)) {
+                    (Some(old), Some(new)) => old.client_urls != new.client_urls,
+                    _ => true,
+                })
+                .collect()
+        };
+        *self.cluster_config.write() = cc;
+        self.shared
+            .voter_count
+            .store(voter_count, Ordering::Release);
+        self.shared.is_learner.store(is_learner, Ordering::Release);
+        if !removed_or_changed.is_empty() {
+            let mut chs = self.peer_channels.write();
+            for id in removed_or_changed {
+                chs.remove(&id);
+            }
+        }
     }
 
     #[inline]
@@ -445,20 +563,57 @@ impl RetcdNode {
         self.peer_channels.write().remove(&peer_id);
     }
 
-    /// Returns a cached persistent `tonic::Channel` to `leader_id` for transparent forwarding.
+    /// Returns a cached persistent `tonic::Channel` to `leader_id` for transparent forwarding
+    /// (automatically using `https://` + rustls TLS/mTLS when client TLS is configured).
     pub async fn leader_channel(&self) -> NodeResult<Channel> {
         let leader_id = self.leader_id().ok_or(NodeError::NoLeader)?;
         if let Some(ch) = self.peer_channels.read().get(&leader_id) {
             return Ok(ch.clone());
         }
-        let spec = self.peer_spec(leader_id).ok_or(NodeError::NoLeader)?;
-        let uri = format!("http://{}", spec.client_addr);
-        let ep = Endpoint::from_shared(uri)
+        let use_tls = self.cfg.client_tls.is_configured();
+        let scheme = if use_tls { "https" } else { "http" };
+        let uri = {
+            let cc = self.cluster_config.read();
+            if let Some(m) = cc.members.get(&leader_id) {
+                m.client_urls.first().map(|u| {
+                    let hp = u
+                        .strip_prefix("http://")
+                        .or_else(|| u.strip_prefix("https://"))
+                        .unwrap_or(u);
+                    format!("{scheme}://{hp}")
+                })
+            } else {
+                None
+            }
+        }
+        .or_else(|| {
+            self.peer_spec(leader_id)
+                .map(|s| format!("{scheme}://{}", s.client_addr))
+        })
+        .ok_or(NodeError::NoLeader)?;
+        let domain = uri
+            .strip_prefix("https://")
+            .or_else(|| uri.strip_prefix("http://"))
+            .unwrap_or(&uri)
+            .split(':')
+            .next()
+            .unwrap_or("localhost")
+            .to_string();
+        let mut ep = Endpoint::from_shared(uri)
             .map_err(|e| NodeError::Forward(e.to_string()))?
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_millis(500))
             .initial_connection_window_size(16 * 1024 * 1024)
             .initial_stream_window_size(4 * 1024 * 1024);
+        if use_tls {
+            if let Some(tls_cfg) = crate::tls::build_tonic_client_tls(&self.cfg.client_tls, &domain)
+                .map_err(NodeError::Forward)?
+            {
+                ep = ep
+                    .tls_config(tls_cfg)
+                    .map_err(|e| NodeError::Forward(e.to_string()))?;
+            }
+        }
         let ch = ep
             .connect()
             .await
@@ -487,7 +642,8 @@ impl RetcdNode {
         if !self.shared.lease_read_enabled || !self.shared.is_leader.load(Ordering::Acquire) {
             return None;
         }
-        let single_node = self.cfg.peers.len() == 1;
+        let term_before = self.shared.term.load(Ordering::Acquire);
+        let single_node = self.shared.voter_count.load(Ordering::Acquire) == 1;
         if !single_node {
             let now_ms = self.clock.now_ms();
             let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
@@ -502,15 +658,27 @@ impl RetcdNode {
         if self.shared.applied_index.load(Ordering::Acquire) < req_idx {
             return None;
         }
+        let res = self
+            .mvcc
+            .fast_point_read_slice(key)
+            .map_err(NodeError::Mvcc);
+        // Post-read LeaseRead barrier: if a leadership transfer (`MoveLeader`) or term change
+        // revoked our lease while this worker thread was preempted between the pre-check and
+        // the MVCC read, reject the inline result and fall back to quorum ReadIndex.
+        if !single_node {
+            std::sync::atomic::fence(Ordering::Acquire);
+            let still_valid = self.shared.is_leader.load(Ordering::Acquire)
+                && self.shared.term.load(Ordering::Acquire) == term_before
+                && self.clock.now_ms() < self.shared.lease_valid_until_ms.load(Ordering::Acquire);
+            if !still_valid {
+                return None;
+            }
+        }
         self.metrics.kv_range_total.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .lease_read_hits_total
             .fetch_add(1, Ordering::Relaxed);
-        Some(
-            self.mvcc
-                .fast_point_read_slice(key)
-                .map_err(NodeError::Mvcc),
-        )
+        Some(res)
     }
 
     /// Executes a `Range` query:
@@ -531,9 +699,10 @@ impl RetcdNode {
         }
 
         // Ultra-fast 0-RTT lock-free LeaseRead check directly on the gRPC worker thread!
+        let term_before = self.shared.term.load(Ordering::Acquire);
         let now_ms = self.clock.now_ms();
         let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
-        let single_node = self.cfg.peers.len() == 1;
+        let single_node = self.shared.voter_count.load(Ordering::Acquire) == 1;
         let lease_ok = self.shared.lease_read_enabled
             && self.shared.is_leader.load(Ordering::Acquire)
             && (single_node || now_ms < valid_until);
@@ -566,7 +735,26 @@ impl RetcdNode {
             let _ = watch_rx.wait_for(|&idx| idx >= required_index).await;
         }
 
-        Ok(self.mvcc.range(req)?)
+        let out = self.mvcc.range(req)?;
+        if lease_ok && !single_node {
+            std::sync::atomic::fence(Ordering::Acquire);
+            let still_valid = self.shared.is_leader.load(Ordering::Acquire)
+                && self.shared.term.load(Ordering::Acquire) == term_before
+                && self.clock.now_ms() < self.shared.lease_valid_until_ms.load(Ordering::Acquire);
+            if !still_valid {
+                let (tx, rx) = oneshot::channel();
+                self.read_tx
+                    .send(ReadIndexReq { reply: tx })
+                    .map_err(|_| NodeError::Canceled)?;
+                let ri = rx.await.map_err(|_| NodeError::Canceled)??;
+                if self.shared.applied_index.load(Ordering::Acquire) < ri {
+                    let mut watch_rx = self.applied_rx.clone();
+                    let _ = watch_rx.wait_for(|&idx| idx >= ri).await;
+                }
+                return Ok(self.mvcc.range(req)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Executes a read-only `Txn` via the 0-RTT LeaseRead / Batched ReadIndex linearizable
@@ -579,7 +767,7 @@ impl RetcdNode {
         }
         let now_ms = self.clock.now_ms();
         let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
-        let single_node = self.cfg.peers.len() == 1;
+        let single_node = self.shared.voter_count.load(Ordering::Acquire) == 1;
         let lease_ok = self.shared.lease_read_enabled
             && self.shared.is_leader.load(Ordering::Acquire)
             && (single_node || now_ms < valid_until);
@@ -761,6 +949,94 @@ impl RetcdNode {
         rx.await.map_err(|_| NodeError::Canceled)?
     }
 
+    /// Ensures a linearizable read barrier on the leader (used by `Cluster.MemberList`).
+    pub async fn linearizable_barrier(&self) -> NodeResult<()> {
+        if !self.is_leader() {
+            return Err(NodeError::Consensus(ConsensusError::NotLeader {
+                leader_id: self.leader_id(),
+            }));
+        }
+        let now_ms = self.clock.now_ms();
+        let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
+        let single_node = self.shared.voter_count.load(Ordering::Acquire) == 1;
+        let lease_ok = self.shared.lease_read_enabled
+            && self.shared.is_leader.load(Ordering::Acquire)
+            && (single_node || now_ms < valid_until);
+        let required_index = if lease_ok {
+            self.shared.commit_index.load(Ordering::Acquire)
+        } else {
+            let (tx, rx) = oneshot::channel();
+            self.read_tx
+                .send(ReadIndexReq { reply: tx })
+                .map_err(|_| NodeError::Canceled)?;
+            rx.await.map_err(|_| NodeError::Canceled)??
+        };
+        if self.shared.applied_index.load(Ordering::Acquire) < required_index {
+            let mut watch_rx = self.applied_rx.clone();
+            let _ = watch_rx.wait_for(|&idx| idx >= required_index).await;
+        }
+        Ok(())
+    }
+
+    pub async fn member_add(
+        &self,
+        peer_urls: Vec<String>,
+        is_learner: bool,
+    ) -> NodeResult<(MemberInfo, Vec<MemberInfo>)> {
+        let (tx, rx) = oneshot::channel();
+        self.cluster_op_tx
+            .send(ClusterOpReq::MemberAdd {
+                peer_urls,
+                is_learner,
+                reply: tx,
+            })
+            .map_err(|_| NodeError::Canceled)?;
+        rx.await.map_err(|_| NodeError::Canceled)?
+    }
+
+    pub async fn member_remove(&self, id: NodeId) -> NodeResult<Vec<MemberInfo>> {
+        let (tx, rx) = oneshot::channel();
+        self.cluster_op_tx
+            .send(ClusterOpReq::MemberRemove { id, reply: tx })
+            .map_err(|_| NodeError::Canceled)?;
+        rx.await.map_err(|_| NodeError::Canceled)?
+    }
+
+    pub async fn member_promote(&self, id: NodeId) -> NodeResult<Vec<MemberInfo>> {
+        let (tx, rx) = oneshot::channel();
+        self.cluster_op_tx
+            .send(ClusterOpReq::MemberPromote { id, reply: tx })
+            .map_err(|_| NodeError::Canceled)?;
+        rx.await.map_err(|_| NodeError::Canceled)?
+    }
+
+    pub async fn member_update(
+        &self,
+        id: NodeId,
+        peer_urls: Vec<String>,
+    ) -> NodeResult<Vec<MemberInfo>> {
+        let (tx, rx) = oneshot::channel();
+        self.cluster_op_tx
+            .send(ClusterOpReq::MemberUpdate {
+                id,
+                peer_urls,
+                reply: tx,
+            })
+            .map_err(|_| NodeError::Canceled)?;
+        rx.await.map_err(|_| NodeError::Canceled)?
+    }
+
+    pub async fn move_leader(&self, target_id: NodeId) -> NodeResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.cluster_op_tx
+            .send(ClusterOpReq::MoveLeader {
+                target_id,
+                reply: tx,
+            })
+            .map_err(|_| NodeError::Canceled)?;
+        rx.await.map_err(|_| NodeError::Canceled)?
+    }
+
     /// Waits for a CURP proposal to commit & apply via Raft slow path (`after_sync`).
     pub async fn curp_wait_synced(&self, id: ProposeId) -> NodeResult<(u64, CommandResult)> {
         let (tx, rx) = oneshot::channel();
@@ -807,6 +1083,12 @@ struct RaftDriver {
     coalesce_deadline: Option<tokio::time::Instant>,
 
     pending_proposals: FxHashMap<LogIndex, DirectProposalReply>,
+    pending_conf_changes: FxHashMap<LogIndex, PendingConfReply>,
+    pending_move_leader: Option<(
+        NodeId,
+        tokio::time::Instant,
+        oneshot::Sender<NodeResult<()>>,
+    )>,
     pending_reads: FxHashMap<u64, oneshot::Sender<NodeResult<LogIndex>>>,
     pending_curp_fast: FxHashMap<ProposeId, oneshot::Sender<NodeResult<CurpProposeReply>>>,
     pending_curp_sync: FxHashMap<ProposeId, Vec<CurpSyncWaiter>>,
@@ -822,6 +1104,7 @@ impl RaftDriver {
         mut proposal_rx: mpsc::UnboundedReceiver<ProposalReq>,
         mut read_rx: mpsc::UnboundedReceiver<ReadIndexReq>,
         mut curp_rx: mpsc::UnboundedReceiver<CurpReq>,
+        mut cluster_op_rx: mpsc::UnboundedReceiver<ClusterOpReq>,
         mut inbound_rx: mpsc::UnboundedReceiver<RaftMessage>,
         mut persist_done_rx: mpsc::UnboundedReceiver<u64>,
         mut snap_done_rx: mpsc::UnboundedReceiver<SnapDoneMsg>,
@@ -936,6 +1219,12 @@ impl RaftDriver {
                     self.process_ready(now);
                 }
 
+                Some(req) = cluster_op_rx.recv() => {
+                    let now = self.node.clock.now_ms();
+                    self.handle_cluster_op(req, now);
+                    self.process_ready(now);
+                }
+
                 Some(done) = snap_done_rx.recv() => {
                     self.snapshot_in_progress = false;
                     if done.succeeded {
@@ -975,12 +1264,20 @@ impl RaftDriver {
                 _ = tick_int.tick() => {
                     let now = self.node.clock.now_ms();
                     self.core.tick(now);
-                    self.process_ready(now);
 
                     lease_tick_counter += 1;
                     if lease_tick_counter % 20 == 0 && self.core.is_leader() {
                         self.check_expired_leases(now);
                     }
+                    // Periodically announce our human-readable name & client URL to the leader
+                    // when joining as a new learner/member until reflected in ClusterConfig.
+                    if lease_tick_counter % 10 == 0
+                        && !self.core.is_leader()
+                        && self.core.leader_id().is_some()
+                    {
+                        self.maybe_announce_self_attrs();
+                    }
+                    self.process_ready(now);
                 }
             }
         }
@@ -1182,6 +1479,174 @@ impl RaftDriver {
         }
     }
 
+    fn handle_cluster_op(&mut self, req: ClusterOpReq, now_ms: u64) {
+        match req {
+            ClusterOpReq::MemberAdd {
+                peer_urls,
+                is_learner,
+                reply,
+            } => {
+                if peer_urls.is_empty() {
+                    let _ = reply.send(Err(NodeError::InvalidArgument(
+                        "etcdserver: given member URLs are invalid".into(),
+                    )));
+                    return;
+                }
+                let peer_tls = self.node.cfg.peer_tls.is_configured();
+                let mut norm_urls = Vec::with_capacity(peer_urls.len());
+                for u in &peer_urls {
+                    match crate::config::normalize_url_with_scheme(u, peer_tls) {
+                        Ok(n) => norm_urls.push(n),
+                        Err(_) => {
+                            let _ = reply.send(Err(NodeError::InvalidArgument(
+                                "etcdserver: given member URLs are invalid".into(),
+                            )));
+                            return;
+                        }
+                    }
+                }
+                let new_id = self.core.cluster_config().alloc_next_member_id();
+                let cc = ConfChange::AddNode {
+                    id: new_id,
+                    name: String::new(),
+                    peer_urls: norm_urls,
+                    client_urls: Vec::new(),
+                    is_learner,
+                };
+                match self.core.propose_conf_change(cc, now_ms) {
+                    Ok(idx) => {
+                        self.pending_conf_changes.insert(
+                            idx,
+                            PendingConfReply::Add {
+                                added_id: new_id,
+                                reply,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(NodeError::Consensus(e)));
+                    }
+                }
+            }
+            ClusterOpReq::MemberRemove { id, reply } => {
+                match self
+                    .core
+                    .propose_conf_change(ConfChange::RemoveNode { id }, now_ms)
+                {
+                    Ok(idx) => {
+                        self.pending_conf_changes
+                            .insert(idx, PendingConfReply::List { reply });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(NodeError::Consensus(e)));
+                    }
+                }
+            }
+            ClusterOpReq::MemberPromote { id, reply } => {
+                match self
+                    .core
+                    .propose_conf_change(ConfChange::PromoteLearner { id }, now_ms)
+                {
+                    Ok(idx) => {
+                        self.pending_conf_changes
+                            .insert(idx, PendingConfReply::List { reply });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(NodeError::Consensus(e)));
+                    }
+                }
+            }
+            ClusterOpReq::MemberUpdate {
+                id,
+                peer_urls,
+                reply,
+            } => {
+                if peer_urls.is_empty() {
+                    let _ = reply.send(Err(NodeError::InvalidArgument(
+                        "etcdserver: given member URLs are invalid".into(),
+                    )));
+                    return;
+                }
+                let peer_tls = self.node.cfg.peer_tls.is_configured();
+                let mut norm_urls = Vec::with_capacity(peer_urls.len());
+                for u in &peer_urls {
+                    match crate::config::normalize_url_with_scheme(u, peer_tls) {
+                        Ok(n) => norm_urls.push(n),
+                        Err(_) => {
+                            let _ = reply.send(Err(NodeError::InvalidArgument(
+                                "etcdserver: given member URLs are invalid".into(),
+                            )));
+                            return;
+                        }
+                    }
+                }
+                match self.core.propose_conf_change(
+                    ConfChange::UpdatePeer {
+                        id,
+                        peer_urls: norm_urls,
+                    },
+                    now_ms,
+                ) {
+                    Ok(idx) => {
+                        self.pending_conf_changes
+                            .insert(idx, PendingConfReply::List { reply });
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(NodeError::Consensus(e)));
+                    }
+                }
+            }
+            ClusterOpReq::MoveLeader { target_id, reply } => {
+                if !self.core.is_leader() {
+                    let _ = reply.send(Err(NodeError::Consensus(ConsensusError::NotLeader {
+                        leader_id: self.core.leader_id(),
+                    })));
+                    return;
+                }
+                if target_id == self.node.cfg.node_id {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
+                match self.core.transfer_leadership(target_id, now_ms) {
+                    Ok(()) => {
+                        // Immediately revoke LeaseRead on shared atomics BEFORE TimeoutNow hits the wire!
+                        self.node
+                            .shared
+                            .lease_valid_until_ms
+                            .store(0, Ordering::Release);
+                        if let Some((_, _, prev)) = self.pending_move_leader.take() {
+                            let _ = prev.send(Err(NodeError::Canceled));
+                        }
+                        self.pending_move_leader =
+                            Some((target_id, tokio::time::Instant::now(), reply));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(NodeError::Consensus(e)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn maybe_announce_self_attrs(&mut self) {
+        let my_id = self.node.cfg.node_id;
+        let my_name = &self.node.cfg.name;
+        let my_client_url = self
+            .node
+            .cfg
+            .client_url_string(self.node.cfg.client_tls.is_configured());
+        let needs_announce = self
+            .core
+            .cluster_config()
+            .members
+            .get(&my_id)
+            .is_some_and(|m| m.name != *my_name || m.client_urls.first() != Some(&my_client_url));
+        if needs_announce {
+            self.core
+                .announce_attrs_to_leader(my_name.clone(), vec![my_client_url]);
+        }
+    }
+
     fn check_expired_leases(&mut self, now_ms: u64) {
         let expired = self.node.lease_tracker.expired_leases();
         if expired.is_empty() {
@@ -1192,25 +1657,33 @@ impl RaftDriver {
             .map(|id| (None, StateMachineCommand::LeaseRevoke { id }.encode()))
             .collect();
         let _ = self.core.propose_batch(payloads, now_ms);
-        self.process_ready(now_ms);
     }
 
     fn process_ready(&mut self, now_ms: u64) {
-        // Lazily synthesize a self-contained portable snapshot ONLY if a lagging follower
+        // Lazily synthesize a self-contained portable snapshot ONLY if a lagging follower/learner
         // falls behind our compacted Raft log and needs InstallSnapshotReq.
         if !self.core.peers_needing_snapshot().is_empty() {
             let snap_idx = self.applied_index;
-            let snap_term = self
-                .core
-                .log_entry_at(snap_idx)
-                .map_or(self.core.term(), |e| e.term);
+            let snap_term = self.core.term_at(snap_idx).unwrap_or(self.core.term());
             let curp_ids = self.core.committed_curp_snapshot_ids();
             let portable_app = self.node.mvcc.snapshot_bytes();
-            let enveloped = retcd_consensus::encode_snapshot_envelope(&curp_ids, &portable_app);
+            let enveloped = encode_snapshot_envelope_v2(
+                &curp_ids,
+                Some(self.core.cluster_config()),
+                &portable_app,
+            );
             self.core.set_snapshot_blob(snap_idx, snap_term, enveloped);
-            self.core.tick(now_ms);
+            self.core.send_pending_snapshots(now_ms);
+        } else if !self.core.has_inflight_snapshots() {
+            self.core.clear_cached_snapshot();
         }
         let ready = self.core.take_ready();
+
+        // 0. Reconcile dynamic PeerTransport & shared ClusterConfig BEFORE sending outbound msgs!
+        if let Some(cc) = ready.conf_changed {
+            self.transport.sync_cluster_config(&cc);
+            self.node.update_cluster_config(cc);
+        }
 
         // 1. Send outbound peer messages IMMEDIATELY (parallel with local WAL fsync!).
         for msg in ready.messages {
@@ -1252,21 +1725,27 @@ impl RaftDriver {
             .collect();
 
         if !to_apply.is_empty() {
-            let mut decoded_cmds: Vec<Option<StateMachineCommand>> =
-                Vec::with_capacity(to_apply.len());
+            enum DecodedSlot {
+                Cmd(StateMachineCommand),
+                ConfChange,
+                BadCodec,
+            }
+            let mut decoded_slots: Vec<DecodedSlot> = Vec::with_capacity(to_apply.len());
             let mut valid_cmds: Vec<StateMachineCommand> = Vec::with_capacity(to_apply.len());
             for entry in &to_apply {
-                if entry.data.is_empty() {
-                    decoded_cmds.push(Some(StateMachineCommand::Noop));
+                if entry.entry_type == EntryType::ConfChange {
+                    decoded_slots.push(DecodedSlot::ConfChange);
+                } else if entry.data.is_empty() {
+                    decoded_slots.push(DecodedSlot::Cmd(StateMachineCommand::Noop));
                     valid_cmds.push(StateMachineCommand::Noop);
                 } else {
                     match StateMachineCommand::decode(entry.data.clone()) {
                         Ok(cmd) => {
                             valid_cmds.push(cmd.clone());
-                            decoded_cmds.push(Some(cmd));
+                            decoded_slots.push(DecodedSlot::Cmd(cmd));
                         }
                         Err(_) => {
-                            decoded_cmds.push(None);
+                            decoded_slots.push(DecodedSlot::BadCodec);
                         }
                     }
                 }
@@ -1274,7 +1753,11 @@ impl RaftDriver {
 
             let emit_events = self.node.watch_hub.active_count() > 0;
             let apply_t0 = std::time::Instant::now();
-            let batch_outputs = self.node.mvcc.apply_batch(&valid_cmds, emit_events);
+            let batch_outputs = if valid_cmds.is_empty() {
+                Vec::new()
+            } else {
+                self.node.mvcc.apply_batch(&valid_cmds, emit_events)
+            };
             let apply_ms = apply_t0.elapsed().as_millis();
             if apply_ms >= 20 {
                 tracing::debug!(
@@ -1286,9 +1769,38 @@ impl RaftDriver {
             }
             let mut out_iter = batch_outputs.into_iter();
 
-            for (entry, maybe_cmd) in to_apply.into_iter().zip(decoded_cmds.into_iter()) {
-                let result = match maybe_cmd {
-                    Some(cmd) => match out_iter.next() {
+            for (entry, slot) in to_apply.into_iter().zip(decoded_slots.into_iter()) {
+                if matches!(slot, DecodedSlot::ConfChange) {
+                    self.applied_index = entry.index;
+                    if let Some(waiter) = self.pending_conf_changes.remove(&entry.index) {
+                        let members: Vec<MemberInfo> = self
+                            .core
+                            .cluster_config()
+                            .members
+                            .values()
+                            .cloned()
+                            .collect();
+                        match waiter {
+                            PendingConfReply::Add { added_id, reply } => {
+                                if let Some(added) =
+                                    self.core.cluster_config().members.get(&added_id).cloned()
+                                {
+                                    let _ = reply.send(Ok((added, members)));
+                                } else {
+                                    let _ = reply.send(Err(NodeError::Canceled));
+                                }
+                            }
+                            PendingConfReply::List { reply } => {
+                                let _ = reply.send(Ok(members));
+                            }
+                            PendingConfReply::Internal => {}
+                        }
+                    }
+                    continue;
+                }
+
+                let result = match slot {
+                    DecodedSlot::Cmd(cmd) => match out_iter.next() {
                         Some(Ok(out)) => {
                             match &out.result {
                                 CommandResult::LeaseGrant { id, ttl, .. } => {
@@ -1315,9 +1827,10 @@ impl RaftDriver {
                         Some(Err(e)) => Err(NodeError::Mvcc(e)),
                         None => Err(NodeError::Canceled),
                     },
-                    None => Err(NodeError::Mvcc(MvccError::Codec(
+                    DecodedSlot::BadCodec => Err(NodeError::Mvcc(MvccError::Codec(
                         "failed to decode raft entry".into(),
                     ))),
+                    DecodedSlot::ConfChange => unreachable!(),
                 };
 
                 self.applied_index = entry.index;
@@ -1354,6 +1867,32 @@ impl RaftDriver {
             let _ = self.applied_tx.send(self.applied_index);
         }
 
+        // 4b. Process member attribute announcements from newly joined peers (leader only).
+        for (from_id, name, client_urls) in ready.attr_announces {
+            if !self.core.is_leader() {
+                continue;
+            }
+            let needs_update = self
+                .core
+                .cluster_config()
+                .members
+                .get(&from_id)
+                .is_some_and(|m| m.name != name || m.client_urls != client_urls);
+            if needs_update {
+                if let Ok(idx) = self.core.propose_conf_change(
+                    ConfChange::UpdateMemberAttrs {
+                        id: from_id,
+                        name,
+                        client_urls,
+                    },
+                    now_ms,
+                ) {
+                    self.pending_conf_changes
+                        .insert(idx, PendingConfReply::Internal);
+                }
+            }
+        }
+
         // 5. Resolve Batched ReadIndex waiters.
         for (read_id, read_idx) in ready.ready_reads {
             if let Some(tx) = self.pending_reads.remove(&read_id) {
@@ -1366,6 +1905,20 @@ impl RaftDriver {
             self.emit_curp_fast_ack(ack);
         }
 
+        // 6b. Resolve pending MoveLeader RPC once transferee assumes leadership (or timeout).
+        if let Some((target_id, started, _)) = &self.pending_move_leader {
+            let cur_leader = self.core.leader_id();
+            if cur_leader == Some(*target_id) {
+                if let Some((_, _, tx)) = self.pending_move_leader.take() {
+                    let _ = tx.send(Ok(()));
+                }
+            } else if started.elapsed() > Duration::from_millis(3_000) {
+                if let Some((_, _, tx)) = self.pending_move_leader.take() {
+                    let _ = tx.send(Err(NodeError::Canceled));
+                }
+            }
+        }
+
         // 7. Handle leadership transitions & refresh shared lock-free hot-path atomics.
         let is_leader = self.core.is_leader();
         if is_leader && !self.was_leader {
@@ -1373,7 +1926,7 @@ impl RaftDriver {
                 .lease_tracker
                 .reset_all_from_store(&self.node.mvcc.list_leases());
         } else if !is_leader && self.was_leader {
-            // Stepped down: fail in-flight leader proposals/reads cleanly so clients retry.
+            // Stepped down: fail in-flight leader proposals/reads/conf-changes cleanly so clients retry.
             let lid = self.core.leader_id();
             let term = self.core.term();
             for r in self.staged_proposals.drain(..) {
@@ -1391,6 +1944,18 @@ impl RaftDriver {
                         leader_id: lid,
                     })),
                 );
+            }
+            for (_, waiter) in self.pending_conf_changes.drain() {
+                let err = NodeError::Consensus(ConsensusError::NotLeader { leader_id: lid });
+                match waiter {
+                    PendingConfReply::Add { reply, .. } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingConfReply::List { reply } => {
+                        let _ = reply.send(Err(err));
+                    }
+                    PendingConfReply::Internal => {}
+                }
             }
             for (_, tx) in self.pending_reads.drain() {
                 let _ = tx.send(Err(NodeError::Consensus(ConsensusError::NotLeader {
@@ -1479,6 +2044,9 @@ impl RaftDriver {
                 client_id: pid.client_id,
                 seq_num: pid.seq_num,
             });
+        }
+        if let Some((commit_index, data)) = batch.cluster_config {
+            records.push(WalRecord::ClusterConfig { commit_index, data });
         }
 
         if records.is_empty() {
@@ -1586,11 +2154,9 @@ impl RaftDriver {
     ) {
         self.snapshot_in_progress = true;
         let snap_idx = self.applied_index;
-        let snap_term = self
-            .core
-            .log_entry_at(snap_idx)
-            .map_or(self.core.term(), |e| e.term);
+        let snap_term = self.core.term_at(snap_idx).unwrap_or(self.core.term());
         let curp_ids = self.core.committed_curp_snapshot_ids();
+        let snap_cluster_cfg = self.core.cluster_config().clone();
         let is_full = force_full
             || self.last_full_snap_index == 0
             || self.deltas_since_full >= 16
@@ -1626,7 +2192,8 @@ impl RaftDriver {
                     return;
                 }
             };
-            let enveloped = retcd_consensus::encode_snapshot_envelope(&curp_ids, &captured.data);
+            let enveloped =
+                encode_snapshot_envelope_v2(&curp_ids, Some(&snap_cluster_cfg), &captured.data);
             let snap = if is_full {
                 Snapshot::full(snap_idx, snap_term, enveloped)
             } else {
@@ -1658,19 +2225,21 @@ impl RaftDriver {
     }
 }
 
-/// Encodes optional `ProposeId` prefix into `WalEntry.data`:
-/// `[has_pid: u8][optional client_id: 8B, seq_num: 8B][cmd_data...]`
+/// Encodes optional `ProposeId` and `EntryType` flags into `WalEntry.data`:
+/// `[flags: u8 (bit0=has_pid, bit1=conf_change)][optional client_id: 8B, seq_num: 8B][cmd_data...]`
 fn encode_wal_entry(e: LogEntry) -> WalEntry {
     let mut buf = bytes::BytesMut::with_capacity(e.data.len() + 17);
-    match e.propose_id {
-        Some(pid) => {
-            buf.extend_from_slice(&[1]);
-            buf.extend_from_slice(&pid.client_id.to_le_bytes());
-            buf.extend_from_slice(&pid.seq_num.to_le_bytes());
-        }
-        None => {
-            buf.extend_from_slice(&[0]);
-        }
+    let mut flags = 0u8;
+    if e.propose_id.is_some() {
+        flags |= 1;
+    }
+    if e.entry_type == EntryType::ConfChange {
+        flags |= 2;
+    }
+    buf.extend_from_slice(&[flags]);
+    if let Some(pid) = e.propose_id {
+        buf.extend_from_slice(&pid.client_id.to_le_bytes());
+        buf.extend_from_slice(&pid.seq_num.to_le_bytes());
     }
     buf.extend_from_slice(&e.data);
     WalEntry {
@@ -1685,17 +2254,26 @@ fn decode_wal_entry(e: WalEntry) -> LogEntry {
         return LogEntry {
             index: e.index,
             term: e.term,
+            entry_type: EntryType::Normal,
             propose_id: None,
             data: Bytes::new(),
         };
     }
-    if e.data[0] == 1 && e.data.len() >= 17 {
+    let flags = e.data[0];
+    let has_pid = (flags & 1) != 0;
+    let entry_type = if (flags & 2) != 0 {
+        EntryType::ConfChange
+    } else {
+        EntryType::Normal
+    };
+    if has_pid && e.data.len() >= 17 {
         let client_id = u64::from_le_bytes(e.data[1..9].try_into().unwrap_or([0; 8]));
         let seq_num = u64::from_le_bytes(e.data[9..17].try_into().unwrap_or([0; 8]));
         let payload = e.data.slice(17..);
         LogEntry {
             index: e.index,
             term: e.term,
+            entry_type,
             propose_id: Some(ProposeId { client_id, seq_num }),
             data: payload,
         }
@@ -1704,6 +2282,7 @@ fn decode_wal_entry(e: WalEntry) -> LogEntry {
         LogEntry {
             index: e.index,
             term: e.term,
+            entry_type,
             propose_id: None,
             data: payload,
         }

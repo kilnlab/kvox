@@ -3,63 +3,129 @@ use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use retcd_consensus::wire::{decode_message, encode_message};
-use retcd_consensus::{NodeId, OutboundMessage, RaftMessage};
+use retcd_consensus::{ClusterConfig, NodeId, OutboundMessage, RaftMessage};
 use rustc_hash::FxHashMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::config::PeerSpec;
+use crate::config::{parse_url_socket_addr, PeerSpec};
+use crate::tls::server_name_for_addr;
 
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 
-/// High-throughput persistent multiplexed binary TCP transport between cluster peers.
+struct PeerLink {
+    addr: SocketAddr,
+    tx: mpsc::UnboundedSender<RaftMessage>,
+    stop_tx: watch::Sender<bool>,
+}
+
+/// High-throughput persistent multiplexed binary TCP transport between cluster peers,
+/// supporting dynamic online peer addition, URL updates, removal, and optional pure-`rustls`
+/// peer TLS / mTLS.
 ///
 /// Outbound tasks greedily coalesce queued frames into a single `write_all` syscall
 /// with `TCP_NODELAY`, eliminating HTTP/2 and protobuf overhead on internal Raft traffic.
 pub struct PeerTransport {
-    senders: FxHashMap<NodeId, mpsc::UnboundedSender<RaftMessage>>,
+    self_id: NodeId,
+    peer_latency_ms: u64,
+    tls_connector: Option<TlsConnector>,
+    shutdown: watch::Receiver<bool>,
+    senders: FxHashMap<NodeId, PeerLink>,
 }
 
 impl PeerTransport {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         self_id: NodeId,
         listen_addr: SocketAddr,
         peers: &[PeerSpec],
         inbound_tx: mpsc::UnboundedSender<RaftMessage>,
         peer_latency_ms: u64,
+        tls_acceptor: Option<TlsAcceptor>,
+        tls_connector: Option<TlsConnector>,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
-        // Spawn inbound TCP listener
+        // Spawn inbound TCP (or rustls mTLS) listener
         let in_tx = inbound_tx.clone();
         let in_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            inbound_listener_loop(listen_addr, in_tx, in_shutdown).await;
+            inbound_listener_loop(listen_addr, in_tx, tls_acceptor, in_shutdown).await;
         });
 
-        // Spawn one persistent outbound task per remote peer
-        let mut senders = FxHashMap::default();
+        let mut transport = Self {
+            self_id,
+            peer_latency_ms,
+            tls_connector,
+            shutdown,
+            senders: FxHashMap::default(),
+        };
+
         for p in peers {
-            if p.id == self_id {
+            if p.id != self_id {
+                transport.upsert_peer(p.id, p.peer_addr);
+            }
+        }
+        transport
+    }
+
+    pub fn upsert_peer(&mut self, peer_id: NodeId, addr: SocketAddr) {
+        if peer_id == self.self_id {
+            return;
+        }
+        if let Some(existing) = self.senders.get(&peer_id) {
+            if existing.addr == addr {
+                return;
+            }
+            let _ = existing.stop_tx.send(true);
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let sd = self.shutdown.clone();
+        let latency = self.peer_latency_ms;
+        let tls_conn = self.tls_connector.clone();
+        tokio::spawn(async move {
+            outbound_peer_loop(peer_id, addr, rx, latency, tls_conn, sd, stop_rx).await;
+        });
+        self.senders.insert(peer_id, PeerLink { addr, tx, stop_tx });
+    }
+
+    pub fn remove_peer(&mut self, peer_id: NodeId) {
+        if let Some(old) = self.senders.remove(&peer_id) {
+            let _ = old.stop_tx.send(true);
+        }
+    }
+
+    /// Reconciles active outbound TCP peer links with an updated [`ClusterConfig`].
+    pub fn sync_cluster_config(&mut self, cc: &ClusterConfig) {
+        let to_remove: Vec<NodeId> = self
+            .senders
+            .keys()
+            .copied()
+            .filter(|id| !cc.contains(*id))
+            .collect();
+        for id in to_remove {
+            self.remove_peer(id);
+        }
+        for m in cc.members.values() {
+            if m.id == self.self_id {
                 continue;
             }
-            let (tx, rx) = mpsc::unbounded_channel();
-            let addr = p.peer_addr;
-            let pid = p.id;
-            let sd = shutdown.clone();
-            tokio::spawn(async move {
-                outbound_peer_loop(pid, addr, rx, peer_latency_ms, sd).await;
-            });
-            senders.insert(p.id, tx);
+            if let Some(addr) = m
+                .peer_urls
+                .iter()
+                .find_map(|u| parse_url_socket_addr(u).ok())
+            {
+                self.upsert_peer(m.id, addr);
+            }
         }
-
-        Self { senders }
     }
 
     #[inline]
     pub fn send(&self, msg: OutboundMessage) {
-        if let Some(tx) = self.senders.get(&msg.to) {
-            let _ = tx.send(msg.msg);
+        if let Some(link) = self.senders.get(&msg.to) {
+            let _ = link.tx.send(msg.msg);
         }
     }
 }
@@ -67,6 +133,7 @@ impl PeerTransport {
 async fn inbound_listener_loop(
     listen_addr: SocketAddr,
     inbound_tx: mpsc::UnboundedSender<RaftMessage>,
+    tls_acceptor: Option<TlsAcceptor>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let listener = match TcpListener::bind(listen_addr).await {
@@ -76,7 +143,11 @@ async fn inbound_listener_loop(
             return;
         }
     };
-    tracing::info!(%listen_addr, "peer binary TCP transport listening");
+    tracing::info!(
+        %listen_addr,
+        tls = tls_acceptor.is_some(),
+        "peer binary TCP transport listening"
+    );
 
     loop {
         tokio::select! {
@@ -92,8 +163,20 @@ async fn inbound_listener_loop(
                 let _ = stream.set_nodelay(true);
                 let tx = inbound_tx.clone();
                 let mut sd = shutdown.clone();
+                let acc = tls_acceptor.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = read_peer_stream(stream, tx, &mut sd).await {
+                    if let Some(acceptor) = acc {
+                        match acceptor.accept(stream).await {
+                            Ok(tls_stream) => {
+                                if let Err(e) = read_peer_stream(tls_stream, tx, &mut sd).await {
+                                    tracing::debug!(%remote, error = %e, "peer inbound TLS connection closed");
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(%remote, error = %e, "peer inbound TLS/mTLS handshake failed");
+                            }
+                        }
+                    } else if let Err(e) = read_peer_stream(stream, tx, &mut sd).await {
                         tracing::debug!(%remote, error = %e, "peer inbound connection closed");
                     }
                 });
@@ -102,8 +185,8 @@ async fn inbound_listener_loop(
     }
 }
 
-async fn read_peer_stream(
-    mut stream: TcpStream,
+async fn read_peer_stream<S: AsyncRead + Unpin>(
+    mut stream: S,
     inbound_tx: mpsc::UnboundedSender<RaftMessage>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> std::io::Result<()> {
@@ -141,14 +224,33 @@ async fn read_peer_stream(
     }
 }
 
+enum PeerConn {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl PeerConn {
+    async fn write_all_and_flush(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(payload).await,
+            Self::Tls(s) => {
+                s.write_all(payload).await?;
+                s.flush().await
+            }
+        }
+    }
+}
+
 async fn outbound_peer_loop(
     peer_id: NodeId,
     addr: SocketAddr,
     mut rx: mpsc::UnboundedReceiver<RaftMessage>,
     peer_latency_ms: u64,
+    tls_connector: Option<TlsConnector>,
     mut shutdown: watch::Receiver<bool>,
+    mut peer_stop: watch::Receiver<bool>,
 ) {
-    let mut stream: Option<TcpStream> = None;
+    let mut stream: Option<PeerConn> = None;
     let mut write_buf = BytesMut::with_capacity(64 * 1024);
     let mut frame_scratch = BytesMut::with_capacity(16 * 1024);
 
@@ -156,6 +258,12 @@ async fn outbound_peer_loop(
         let first = tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            _ = peer_stop.changed() => {
+                if *peer_stop.borrow() {
                     break;
                 }
                 continue;
@@ -177,18 +285,14 @@ async fn outbound_peer_loop(
                     Err(_) => break,
                 }
             }
-            // Spawn delayed delivery on a fresh clone or sleep?
-            // Sleeping on the per-peer link would cap pipelining; instead, encode now and
-            // schedule via a small timer? Wait: to preserve TCP ordering without head-of-line
-            // stalling throughput, we use a timestamped delay queue right inside this task!
-            // For simplicity when latency > 0, let's collect into a timed queue:
             write_buf.clear();
             for m in batch {
                 append_framed(&m, &mut frame_scratch, &mut write_buf);
             }
             let payload = write_buf.split().freeze();
             tokio::time::sleep(Duration::from_millis(peer_latency_ms)).await;
-            if let Err(e) = send_payload(&mut stream, addr, &payload).await {
+            if let Err(e) = send_payload(&mut stream, addr, tls_connector.as_ref(), &payload).await
+            {
                 tracing::debug!(peer_id, %addr, error = %e, "peer send error");
                 stream = None;
             }
@@ -209,7 +313,7 @@ async fn outbound_peer_loop(
             }
         }
 
-        if let Err(e) = send_payload(&mut stream, addr, &write_buf).await {
+        if let Err(e) = send_payload(&mut stream, addr, tls_connector.as_ref(), &write_buf).await {
             tracing::debug!(peer_id, %addr, error = %e, "peer write error, reconnecting");
             stream = None;
         }
@@ -225,19 +329,32 @@ fn append_framed(msg: &RaftMessage, scratch: &mut BytesMut, out: &mut BytesMut) 
 }
 
 async fn send_payload(
-    stream_opt: &mut Option<TcpStream>,
+    stream_opt: &mut Option<PeerConn>,
     addr: SocketAddr,
+    tls_connector: Option<&TlsConnector>,
     payload: &[u8],
 ) -> std::io::Result<()> {
     if stream_opt.is_none() {
-        let s = tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr))
+        let tcp = tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr))
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout"))??;
-        let _ = s.set_nodelay(true);
-        *stream_opt = Some(s);
+        let _ = tcp.set_nodelay(true);
+        let conn = if let Some(connector) = tls_connector {
+            let server_name = server_name_for_addr(addr);
+            let tls = tokio::time::timeout(
+                Duration::from_millis(1000),
+                connector.connect(server_name, tcp),
+            )
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "peer TLS timeout"))??;
+            PeerConn::Tls(Box::new(tls))
+        } else {
+            PeerConn::Plain(tcp)
+        };
+        *stream_opt = Some(conn);
     }
-    if let Some(ref mut s) = stream_opt {
-        s.write_all(payload).await?;
+    if let Some(ref mut conn) = stream_opt {
+        conn.write_all_and_flush(payload).await?;
     }
     Ok(())
 }

@@ -1,47 +1,53 @@
-# `retcd` (v0.2)
+# `retcd` (v0.3)
 
 A production-grade distributed MVCC key-value store engineered from scratch in Rust, wire-compatible with the **etcd v3 gRPC core API** — verified against **`etcdctl v3.7.4`**, official `etcd` `benchmark`, and real **Kubernetes `kube-apiserver v1.37.0`**.
 
-Designed around hardware-physics performance limits under **strict crash-recovery durability parity** (`F_FULLFSYNC` on macOS / `fdatasync` on Linux + hardware CRC32C), featuring a cold/hot hybrid MVCC storage engine with bounded memory, staggered incremental snapshots, `--quota-backend-bytes` / `NOSPACE` alarms, and verified across **340+ deterministic fault-injection simulation seeds** with a Wing & Gong / Porcupine linearizability checker.
+Designed around hardware-physics performance limits under **strict crash-recovery durability parity** (`F_FULLFSYNC` on macOS / `fdatasync` on Linux + hardware CRC32C), featuring:
+- **Safe Single-Step Raft Online Membership Changes & Smooth Failover**: `MemberList`, `MemberAdd` (including non-voting `Learner` catch-up via automatic `InstallSnapshot`), `MemberRemove`, `MemberPromote`, `MemberUpdate`, and `Maintenance.MoveLeader`.
+- **Full-Link Pure-`rustls` TLS / mTLS (Zero OpenSSL)**: client TLS/mTLS (`h2` + `http/1.1` ALPN), internal Raft peer mTLS, and follower-to-leader mTLS forwarding — compatible with `etcdctl --cacert --cert --key`.
+- **Offline Snapshot Disaster Recovery & Silent Bit-Rot Refusal**: streaming `Maintenance.Snapshot` compatible with `etcdctl snapshot save` (512-byte aligned + trailing SHA-256), `retcdutl snapshot status/restore` CLI for total-catastrophe cluster rebuilds, and strict CRC32C startup refusal on corrupted WAL/Snapshot/ColdLog files.
+- **Cold/Hot Hybrid MVCC & Bounded Memory**: async-flushed segmented `ColdLog`, `mimalloc`, staggered incremental Full+Delta snapshots, `--quota-backend-bytes` / `NOSPACE` alarms, and crash-atomic `Defragment`.
+- **1,070-Seed Chaos DST & Live Multi-Process Chaos Linearizability**: verified across **1,070 randomized simulation seeds** (mid-ConfChange crashes, `MoveLeader`, `ENOSPC`, extreme clock jumps/drift, silent bit-rot, partitions, crashes, cold tier) and real multi-process chaos scripts with 0 linearizability violations, 0 deadlocks, and 0 split-brain.
 
 ## Headline Performance (3-Node Cluster, Apple M1 8C/16GB, Identical `F_FULLFSYNC`)
 
-| Workload | Stock Go `etcd v3.7.4` | **`retcd` v0.2** | Improvement |
+| Workload | Stock Go `etcd v3.7.4` | **`retcd` v0.3** | Improvement |
 |---|---:|---:|---:|
-| Linearizable `Range` (`retcd-bench`, c=128) | 58,152 QPS (p99 6.66ms · p999 26.74ms) | **967,351 QPS** (p99 **0.346ms** · p999 **1.093ms**) | **16.6x QPS**, **24.5x** lower p999 |
-| Linearizable `Range` (Official `benchmark`, c=128) | 41,200 QPS (p99 15.4ms · p999 31.3ms) | **157,713 QPS** (p99 **3.9ms** · p999 **6.3ms**) | **3.83x QPS**, **5.0x** lower p999 |
-| High-Concurrency `Put` (c=256, `F_FULLFSYNC`) | 7,658 QPS (avg 33.4ms · p999 84.0ms) | **23,268 QPS** (avg **11.1ms** · p999 **42.9ms**) | **3.04x QPS**, **1.96x** lower p999 |
-| High-Concurrency `Put` (c=512, `F_FULLFSYNC`) | 13,420 QPS (avg 38.2ms · p999 92.3ms) | **36,568 QPS** (avg **14.0ms** · p999 **54.8ms**) | **2.72x QPS**, **1.68x** lower p999 |
-| Mixed 80% Linearizable `Range` / 20% `Put` | 4,490 QPS (p50 26.9ms · p999 72.0ms) | **42,819 QPS** (p50 **0.146ms** · p999 **30.1ms**) | **9.54x QPS**, **184x** lower p50 |
-| `Txn` CAS (c=128, `F_FULLFSYNC`) | 3,804 QPS (avg 33.6ms · p999 188.4ms) | **13,210 QPS** (avg **9.72ms** · p999 **26.3ms**) | **3.47x QPS**, **7.2x** lower p999 |
-| Compact + Watch Fan-Out (200 watchers) | 7,022 ev/s (p99 56.5ms · p999 59.6ms) | **27,335 ev/s** (p99 **12.6ms** · p999 **19.1ms**) | **3.89x throughput**, **3.1x** lower p999 |
-| **3-Node RSS after ~680k Writes + `Compact`** | 269.3 MB *(~220k writes)* | **308.9 MB** *(down from 1.1 GB in v0.1)* | **3.5x lower RSS vs v0.1** *(0.21 MB live MVCC hot RAM/node)* |
-| **Real `kube-apiserver v1.37` Quorum GET (c=32)** | 4,926 QPS (p99 26.4ms) | **8,527 QPS** (p99 **9.8ms**) | **+73% QPS**, **2.7x** lower p99 |
-| **Real `kube-apiserver v1.37` CREATE (c=32)** | 763 QPS (p99 97.7ms · RSS 198.7 MB) | **1,820 QPS** (p99 **29.2ms** · RSS **136.8 MB**) | **2.39x QPS**, **3.3x** lower p99, **-31% RSS** |
-| **Real `kube-apiserver v1.37` Quorum LIST (c=16)** | 2,433 QPS (p99 22.2ms) | **3,444 QPS** (p99 **15.1ms**) | **+42% QPS**, **32%** lower p99 |
-| WAN 40ms RTT Write (CURP 1-RTT vs Raft 2-RTT) | 105.2 ms avg (2-RTT) | **49.1 ms avg** (1-RTT, 100% fast) | **2.14x** lower latency |
+| Linearizable `Range` (`retcd-bench`, c=128, Plaintext) | 61,630 QPS (p99 6.64ms) | **939,767 QPS** (p99 **0.324ms**) | **15.25x QPS**, **20.5x** lower p99 |
+| **Linearizable `Range` (`retcd-bench`, c=128, Full mTLS)** | 28,089 QPS (p99 12.19ms) | **816,258 QPS** (p99 **0.373ms**) | **29.06x QPS**, **32.7x** lower p99 *(only -13.1% TLS overhead)* |
+| Linearizable `Range` (Official `benchmark`, c=128, Full mTLS) | 18,182 QPS (p99 30.3ms) | **142,972 QPS** (p99 **5.1ms**) | **7.86x QPS**, **5.9x** lower p99 |
+| High-Concurrency `Put` (c=256, `F_FULLFSYNC`, Plaintext) | 7,639 QPS (p99 67.6ms) | **24,654 QPS** (p99 **24.1ms**) | **3.23x QPS**, **2.8x** lower p99 |
+| **High-Concurrency `Put` (c=256, `F_FULLFSYNC`, Full mTLS)** | 7,337 QPS (p99 70.1ms) | **23,167 QPS** (p99 **26.1ms**) | **3.16x QPS**, **2.7x** lower p99 *(only -6.0% TLS overhead)* |
+| High-Concurrency `Put` (c=512, `F_FULLFSYNC`, Plaintext) | 13,793 QPS (p99 84.9ms) | **38,662 QPS** (p99 **29.3ms**) | **2.80x QPS**, **2.9x** lower p99 |
+| Mixed 80% Linearizable `Range` / 20% `Put` (Plaintext / mTLS) | 4,294 / 4,431 QPS | **42,657 / 41,620 QPS** | **9.93x / 9.39x QPS**, **177x+** lower p50 |
+| `Txn` CAS (c=128, `F_FULLFSYNC`) | 3,993 QPS (avg 32.4ms) | **12,446 QPS** (avg **10.3ms**) | **3.12x QPS** |
+| Compact + Watch Fan-Out (200 watchers × 150 puts) | 7,064 ev/s (p99 59.1ms) | **29,001 ev/s** (p99 **11.7ms**) | **4.11x throughput**, **5.0x** lower p99 |
+| Real `kube-apiserver v1.37` Quorum GET / CREATE / LIST | 4,926 / 763 / 2,433 QPS | **8,527 / 1,820 / 3,444 QPS** | **+73% / 2.39x / +42% QPS**, **-31% RSS** |
+| WAN 40ms RTT Write (CURP 1-RTT vs Raft 2-RTT) | 93.0 ms p50 (2-RTT) | **49.4 ms p50** (1-RTT, 100% fast) | **1.99x QPS**, **1.9x** lower latency |
 
-See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) for the complete 10-round profiling log, real `kube-apiserver` methodology, and honest limitations, and [DECISION_LOG.md](DECISION_LOG.md) for architecture and storage decisions.
+See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) for complete plaintext + full-link mTLS numbers, K8s methodology, and honest limitations, and [DECISION_LOG.md](DECISION_LOG.md) for architecture and safety proofs.
 
 ## Workspace Architecture
 
 | Crate | Responsibility |
 |---|---|
 | `crates/retcd-proto` | Wire-compatible `etcdserverpb` / `mvccpb` / `curppb` protobuf definitions compiled with zero-copy `bytes::Bytes` |
-| `crates/retcd-storage` | Preallocated segmented append-only WAL (`F_FULLFSYNC` / staggered background `F_PREALLOCATE` / hardware CRC32C / adaptive group commit), async-flushed `F_NOCACHE` segmented `ColdLog` with bounded LRU cache & online defragmentation, `IoPacer`, and incremental Full+Delta `SnapshotStore` |
+| `crates/retcd-storage` | Preallocated segmented WAL (`F_FULLFSYNC`, hardware CRC32C, `ClusterConfig` persistence, mid-segment & `payload_len` bit-rot refusal, `ENOSPC` rewind), async-flushed `F_NOCACHE` segmented `ColdLog` (closed-segment startup validation, bounded LRU cache, defragmentation), `IoPacer`, and checksum-verified Full+Delta `SnapshotStore` |
 | `crates/retcd-mvcc` | 64-shard Seqlock hot point-lookup index + hybrid cold/hot MVCC `BTreeMap` history (>4 KiB value & history chunk spilling), exact etcd `Txn` CAS, `Compact`, crash-atomic two-phase `Defragment`, `Alarm` (`NOSPACE`), and `Lease` state |
-| `crates/retcd-consensus` | Sans-IO deterministic Pipelined Raft (PreVote, CheckQuorum, fast backtrack, InstallSnapshot), monotonic drift-guarded 0-RTT `LeaseRead` + Batched `ReadIndex`, CURP 1-RTT speculative pool, and compact binary wire codec |
-| `crates/retcd-server` | `mimalloc`-backed zero-alloc HTTP/2 + RFC 7541 HPACK gRPC server (`h2grpc`/`hpack`) with full RFC 7540 flow control (>4 MiB objects) & HTTP/1.1 `/health`/`/version`/`/metrics` demuxing, isolated Raft Tokio runtime, binary TCP peer transport, 64-shard Watch Hub, Lease expiry tracker, `--quota-backend-bytes`, staggered snapshots, graceful shutdown |
+| `crates/retcd-consensus` | Sans-IO deterministic Pipelined Raft (PreVote, CheckQuorum, fast backtrack, InstallSnapshot, single-step §4.1 membership + Learner catch-up, `TimeoutNow` leadership transfer, clock-jump lease revocation), monotonic drift-guarded 0-RTT `LeaseRead` + Batched `ReadIndex`, CURP 1-RTT speculative pool, and compact binary wire codec |
+| `crates/retcd-server` | `retcd` server (`mimalloc`, zero-alloc HTTP/2 + HPACK gRPC server monomorphized over plaintext & pure-`rustls` TLS/mTLS, HTTP/1.1 & HTTP/2 `/health`/`/version`/`/metrics`, isolated Raft runtime, dynamic peer mTLS transport, 64-shard Watch Hub, `RSDB` streaming `Maintenance.Snapshot`) + **`retcdutl`** offline disaster-recovery CLI |
 | `crates/retcd-client` | Rust gRPC client supporting both standard etcd v3 RPCs and native CURP 1-RTT broadcast + slow-path `WaitSynced` |
-| `crates/retcd-sim` | Deterministic discrete-event fault-injection simulator (340+ seeds: asymmetric partitions, packet drop/reorder/dup, node crash+restart, unsynced cold-tier loss, Full+Delta snapshot chains, `NOSPACE` quota/compact/defrag recovery, historical MVCC verification) + Wing & Gong / Porcupine linearizability checker |
-| `crates/retcd-bench` | Unified pipelined HTTP/2 gRPC, CURP WAN, and >4 MiB `large-kv` verification/benchmark harness with HDRHistogram percentiles |
+| `crates/retcd-sim` | Deterministic discrete-event chaos simulator (**1,070+ seeds**: dynamic membership/mid-ConfChange crashes, `MoveLeader`, `ENOSPC`, extreme clock drift/jumps, real-disk bit-rot refusal, partitions, crashes, cold tier, `NOSPACE` recovery) + exact Wing & Gong linearizability checker |
+| `crates/retcd-bench` | Unified pipelined HTTP/2 gRPC (plaintext + TLS/mTLS), CURP WAN, >4 MiB `large-kv`, and live `chaos-verify` linearizability verifier |
 
-## Supported etcd v3 & Kubernetes Core API
+## Supported etcd v3 & Production Ops API
 
-- **KV**: `Put`, `Range` (single key, prefix, range, `limit`+`more`+`count` pagination, `keys_only`, `count_only`, sorting, MVCC `revision`, `serializable`, linearizable), `RangeStream`, `DeleteRange`, `Txn` (nested `Compare` / `Success` / `Failure`, 0-RTT read-only `Txn` fast path), `Compact` (`physical`), >4 MiB values via RFC 7540 flow control + `ColdLog`.
+- **KV**: `Put`, `Range` (single key, prefix, range, `limit`+`more`+`count` pagination, `keys_only`, `count_only`, sorting, MVCC `revision`, `serializable`, linearizable), `RangeStream`, `DeleteRange`, `Txn`, `Compact` (`physical`), >4 MiB values via RFC 7540 flow control + `ColdLog`.
 - **Watch**: Bidirectional streaming `Watch` (key/prefix/range, `start_revision` replay + gapless live handoff, `Compacted` with unique `watch_id`, `prev_kv`, `filters`, `fragment`, cancel, periodic `progress_notify`).
 - **Lease**: `LeaseGrant`, `LeaseRevoke`, `LeaseKeepAlive`, `LeaseTimeToLive`, `LeaseLeases`, deterministic Raft-replicated expiry + Watch `DELETE`.
-- **Maintenance & Cluster**: `Status` (`dbSize`, `dbSizeInUse`, `dbSizeQuota`, `errors`), `Alarm` (`NOSPACE` quota enforcement & auto-disarm), `Defragment` (crash-atomic online cold-log compaction), `Hash`, `HashKV`, `Snapshot`, `MemberList`, HTTP/1.1 `/health`, `/livez`, `/readyz`, `/version`, Prometheus `/metrics`.
+- **Cluster & Maintenance**: `MemberList`, `MemberAdd` (voting & `--learner`), `MemberRemove`, `MemberPromote`, `MemberUpdate`, `MoveLeader`, `Status`, `Alarm` (`NOSPACE`), `Defragment`, `Hash`, `HashKV`, streaming `Snapshot` (`etcdctl snapshot save` compatible), HTTP/1.1 & HTTP/2 `/health`, `/livez`, `/readyz`, `/version`, `/metrics`.
+- **Disaster Recovery (`retcdutl`)**: `retcdutl snapshot status <file>` and `retcdutl snapshot restore <file> --id <id> --data-dir <dir> --peers <spec>`.
+- **Security**: Pure-`rustls` (`ring`) Client TLS/mTLS & Peer TLS/mTLS (`--cert-file`, `--key-file`, `--trusted-ca-file`, `--client-cert-auth`, `--peer-*`).
 - **CURP Extension**: `retcd.curp.Curp` (`Propose`, `WaitSynced`, `FetchCluster`) for 1-RTT WAN writes.
 
 ## Quickstart & Verification Gates
@@ -50,34 +56,44 @@ See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) for the complete 10-round profili
 # 1. Formatting, strict clippy (-D warnings), and full unit + property + DST tests
 make check
 
-# 2. 340+ seed deterministic fault-injection simulation & linearizability checker (release)
+# 2. 1,070-seed deterministic chaos simulation & linearizability checker (release)
 make sim
 
-# 3. Real etcdctl v3.7.4 end-to-end compatibility suite (including 5 MiB KV & NOSPACE quota/defrag)
+# 3. Real etcdctl v3.7.4 compat suite (KV/Txn/Watch/Lease, 5 MiB KV, NOSPACE, full mTLS,
+#    online member replace over mTLS, offline snapshot DR with retcdutl, bit-rot refusal)
 make compat
 
-# 4. Real Kubernetes kube-apiserver v1.37.0 E2E suite + head-to-head K8s benchmark vs etcd
+# 4. Real multi-process chaos lifecycle (zero-error node replace + MoveLeader + kill -9 leader +
+#    replace + Compact + Snapshot + Wing & Gong linearizability check)
+make chaos
+
+# 5. Real Kubernetes kube-apiserver v1.37.0 E2E suite + head-to-head K8s benchmark vs etcd
 make k8s
 
-# 5. Full 3-node fair benchmark suite against stock Go etcd v3.7.4
+# 6. Full 3-node fair benchmark suite against stock Go etcd v3.7.4 (Plaintext + WAN + Full mTLS)
 make bench
 ```
 
-### Key Production Flags
+### Example Production Launch (Full-Link mTLS)
 
 ```bash
 ./target/release/retcd \
-  --id 1 \
+  --id 1 --name node1 \
   --listen-peer-addr 127.0.0.1:2380 \
   --listen-client-addr 127.0.0.1:2379 \
   --metrics-addr 127.0.0.1:9091 \
-  --data-dir /tmp/r1 \
+  --data-dir /var/lib/retcd/node1 \
   --peers "1=127.0.0.1:2380|127.0.0.1:2379,2=127.0.0.1:22380|127.0.0.1:22379,3=127.0.0.1:32380|127.0.0.1:32379" \
   --wal-sync-mode full \
-  --quota-backend-bytes 2147483648 \
-  --cold-cache-mib 4 \
-  --cold-segment-mib 16 \
-  --snapshot-entries 25000 \
-  --snapshot-rate-mib 16 \
-  --watch-progress-notify-interval-secs 10
+  --cert-file /etc/retcd/pki/node.crt --key-file /etc/retcd/pki/node.key \
+  --trusted-ca-file /etc/retcd/pki/ca.crt --client-cert-auth \
+  --peer-cert-file /etc/retcd/pki/node.crt --peer-key-file /etc/retcd/pki/node.key \
+  --peer-trusted-ca-file /etc/retcd/pki/ca.crt --peer-client-cert-auth
+
+# Disaster recovery from an `etcdctl snapshot save` backup:
+./target/release/retcdutl snapshot status cluster.snap
+./target/release/retcdutl snapshot restore cluster.snap \
+  --id 1 --name node1 --data-dir /var/lib/retcd/restored1 \
+  --peers "1=127.0.0.1:2380|127.0.0.1:2379,2=127.0.0.1:22380|127.0.0.1:22379,3=127.0.0.1:32380|127.0.0.1:32379" \
+  --wal-sync-mode full --peer-tls --client-tls
 ```
