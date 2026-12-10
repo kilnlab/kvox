@@ -5,8 +5,8 @@ use std::sync::Arc;
 use futures::Stream;
 use retcd_consensus::ProposeId;
 use retcd_mvcc::{
-    CommandResult, DeleteRangeCmd, DeleteRangeOutput, KeyRange, MvccError, PutCmd, PutOutput,
-    RangeCmd, RangeOutput, StateMachineCommand, TxnCmd, TxnOpResult, TxnOutput,
+    AlarmAction, AlarmType, CommandResult, DeleteRangeCmd, DeleteRangeOutput, KeyRange, MvccError,
+    PutCmd, PutOutput, RangeCmd, RangeOutput, StateMachineCommand, TxnCmd, TxnOpResult, TxnOutput,
 };
 use retcd_proto::curppb;
 use retcd_proto::curppb::curp_server::Curp;
@@ -16,6 +16,7 @@ use retcd_proto::etcdserverpb::kv_client::KvClient;
 use retcd_proto::etcdserverpb::kv_server::Kv;
 use retcd_proto::etcdserverpb::lease_client::LeaseClient;
 use retcd_proto::etcdserverpb::lease_server::Lease;
+use retcd_proto::etcdserverpb::maintenance_client::MaintenanceClient;
 use retcd_proto::etcdserverpb::maintenance_server::Maintenance;
 use retcd_proto::etcdserverpb::watch_server::Watch;
 use rustc_hash::FxHashMap;
@@ -26,6 +27,60 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::node::{NodeError, RetcdNode};
 use crate::watch::{Watcher, FILTER_NO_DELETE, FILTER_NO_PUT};
+
+const MAX_GRPC_MSG_BYTES: usize = 64 * 1024 * 1024;
+pub const ETCD_COMPAT_VERSION: &str = "3.7.4";
+
+/// Maps internal [`NodeError`] to exact `go.etcd.io/etcd/api/v3/v3rpc/rpctypes` gRPC status
+/// codes and canonical error strings required by Kubernetes `kube-apiserver` and `clientv3`.
+pub fn map_node_err(err: NodeError) -> Status {
+    match err {
+        NodeError::Mvcc(MvccError::EmptyKey) => {
+            Status::invalid_argument("etcdserver: key is not provided")
+        }
+        NodeError::Mvcc(MvccError::Compacted(_)) => {
+            Status::out_of_range("etcdserver: mvcc: required revision has been compacted")
+        }
+        NodeError::Mvcc(MvccError::FutureRev(_)) => {
+            Status::out_of_range("etcdserver: mvcc: required revision is a future revision")
+        }
+        NodeError::Mvcc(MvccError::KeyNotFound) => {
+            Status::invalid_argument("etcdserver: key not found")
+        }
+        NodeError::Mvcc(MvccError::ValueProvided) => {
+            Status::invalid_argument("etcdserver: value is provided")
+        }
+        NodeError::Mvcc(MvccError::LeaseProvided) => {
+            Status::invalid_argument("etcdserver: lease is provided")
+        }
+        NodeError::Mvcc(MvccError::InvalidSortOption) => {
+            Status::invalid_argument("etcdserver: invalid sort option")
+        }
+        NodeError::Mvcc(MvccError::TooManyOps) => {
+            Status::invalid_argument("etcdserver: too many operations in txn request")
+        }
+        NodeError::Mvcc(MvccError::NoSpace) => {
+            Status::resource_exhausted("etcdserver: mvcc: database space exceeded")
+        }
+        NodeError::Mvcc(MvccError::LeaseNotFound(_)) => {
+            Status::not_found("etcdserver: requested lease not found")
+        }
+        NodeError::Mvcc(MvccError::LeaseAlreadyExists(_)) => {
+            Status::failed_precondition("etcdserver: lease already exists")
+        }
+        NodeError::Mvcc(MvccError::LeaseTtlTooLarge) => {
+            Status::out_of_range("etcdserver: too large lease TTL")
+        }
+        NodeError::Mvcc(MvccError::DuplicateKeyInTxn) => {
+            Status::invalid_argument("etcdserver: duplicate key given in txn request")
+        }
+        NodeError::NoLeader => Status::unavailable("etcdserver: no leader"),
+        NodeError::Consensus(_) | NodeError::Canceled => {
+            Status::unavailable("etcdserver: leader changed")
+        }
+        other => Status::internal(other.to_string()),
+    }
+}
 
 #[derive(Clone)]
 pub struct GrpcService {
@@ -48,33 +103,29 @@ impl GrpcService {
     }
 
     fn map_err(err: NodeError) -> Status {
-        match err {
-            NodeError::Mvcc(MvccError::EmptyKey) => {
-                Status::invalid_argument("etcdserver: key is not provided")
-            }
-            NodeError::Mvcc(MvccError::Compacted(_)) => {
-                Status::out_of_range("etcdserver: mvcc: required revision has been compacted")
-            }
-            NodeError::Mvcc(MvccError::FutureRev(_)) => {
-                Status::out_of_range("etcdserver: mvcc: required revision is a future revision")
-            }
-            NodeError::Mvcc(MvccError::KeyNotFound) => {
-                Status::invalid_argument("etcdserver: key not found")
-            }
-            NodeError::Mvcc(MvccError::LeaseNotFound(_)) => {
-                Status::not_found("etcdserver: requested lease not found")
-            }
-            NodeError::Mvcc(MvccError::LeaseAlreadyExists(_)) => {
-                Status::already_exists("etcdserver: lease already exists")
-            }
-            NodeError::Mvcc(MvccError::DuplicateKeyInTxn) => {
-                Status::invalid_argument("etcdserver: duplicate key given in txn request")
-            }
-            NodeError::Consensus(_) | NodeError::NoLeader | NodeError::Canceled => {
-                Status::unavailable(err.to_string())
-            }
-            other => Status::internal(other.to_string()),
-        }
+        map_node_err(err)
+    }
+
+    fn forward_kv_client(ch: tonic::transport::Channel) -> KvClient<tonic::transport::Channel> {
+        KvClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MSG_BYTES)
+    }
+
+    fn forward_lease_client(
+        ch: tonic::transport::Channel,
+    ) -> LeaseClient<tonic::transport::Channel> {
+        LeaseClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MSG_BYTES)
+    }
+
+    fn forward_maint_client(
+        ch: tonic::transport::Channel,
+    ) -> MaintenanceClient<tonic::transport::Channel> {
+        MaintenanceClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MSG_BYTES)
     }
 
     fn convert_range(&self, out: RangeOutput, keys_only: bool) -> etcdserverpb::RangeResponse {
@@ -152,7 +203,7 @@ impl Kv for GrpcService {
 
         if !serializable && !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = KvClient::new(ch);
+            let mut client = Self::forward_kv_client(ch);
             return client.range(req).await;
         }
 
@@ -184,9 +235,14 @@ impl Kv for GrpcService {
         let req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = KvClient::new(ch);
+            let mut client = Self::forward_kv_client(ch);
             return client.put(req).await;
         }
+        let est_cost = 256 + req.key.len() + req.value.len();
+        self.node
+            .enforce_write_quota(est_cost)
+            .await
+            .map_err(Self::map_err)?;
         self.node
             .metrics
             .kv_put_total
@@ -206,7 +262,7 @@ impl Kv for GrpcService {
         let req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = KvClient::new(ch);
+            let mut client = Self::forward_kv_client(ch);
             return client.delete_range(req).await;
         }
         self.node
@@ -230,14 +286,30 @@ impl Kv for GrpcService {
         let req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = KvClient::new(ch);
+            let mut client = Self::forward_kv_client(ch);
             return client.txn(req).await;
         }
         self.node
             .metrics
             .kv_txn_total
             .fetch_add(1, Ordering::Relaxed);
-        let cmd = StateMachineCommand::Txn(TxnCmd::from_proto(req));
+        let txn_cmd = TxnCmd::from_proto(req);
+        if txn_cmd.is_readonly() {
+            let out = self
+                .node
+                .eval_readonly_txn(&txn_cmd)
+                .await
+                .map_err(Self::map_err)?;
+            return Ok(Response::new(self.convert_txn(out)));
+        }
+        let est_cost = txn_cmd.estimated_write_bytes();
+        if est_cost > 0 {
+            self.node
+                .enforce_write_quota(est_cost)
+                .await
+                .map_err(Self::map_err)?;
+        }
+        let cmd = StateMachineCommand::Txn(txn_cmd);
         let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
         match res {
             CommandResult::Txn(out) => Ok(Response::new(self.convert_txn(out))),
@@ -252,17 +324,21 @@ impl Kv for GrpcService {
         let req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = KvClient::new(ch);
+            let mut client = Self::forward_kv_client(ch);
             return client.compact(req).await;
         }
         self.node
             .metrics
             .kv_compact_total
             .fetch_add(1, Ordering::Relaxed);
+        let physical = req.physical;
         let cmd = StateMachineCommand::Compact {
             revision: req.revision,
         };
         let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        if physical {
+            let _ = self.node.mvcc.gc_cold_segments();
+        }
         match res {
             CommandResult::Compact { revision } => {
                 Ok(Response::new(etcdserverpb::CompactionResponse {
@@ -315,7 +391,7 @@ impl Watch for GrpcService {
                         let comp_rev = svc.node.mvcc.compacted_revision();
                         if create.start_revision > 0 && create.start_revision < comp_rev {
                             let cur_rev = svc.node.mvcc.current_revision();
-                            let watch_id = create.watch_id;
+                            let watch_id = svc.node.watch_hub.alloc_watch_id(create.watch_id);
                             let _ = out_tx
                                 .send(Ok(etcdserverpb::WatchResponse {
                                     header: Some(svc.header(cur_rev)),
@@ -335,7 +411,8 @@ impl Watch for GrpcService {
                                     created: false,
                                     canceled: true,
                                     compact_revision: comp_rev,
-                                    cancel_reason: "required revision has been compacted".into(),
+                                    cancel_reason: "mvcc: required revision has been compacted"
+                                        .into(),
                                     fragment: false,
                                     events: Vec::new(),
                                 }))
@@ -428,10 +505,15 @@ impl Watch for GrpcService {
                                         .await;
                                 }
 
-                                // Forward live events strictly > replay_rev (zero gaps, zero duplicates!).
+                                // Forward live events strictly > max(replay_rev, start_rev - 1).
                                 let fwd_out = out_tx.clone();
+                                let start_floor = if create.start_revision > 0 {
+                                    replay_rev.max(create.start_revision - 1)
+                                } else {
+                                    replay_rev
+                                };
                                 let handle = tokio::spawn(async move {
-                                    let mut last_rev = replay_rev;
+                                    let mut last_rev = start_floor;
                                     while let Some(resp) = w_rx.recv().await {
                                         let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
                                         if ev_rev <= last_rev {
@@ -508,9 +590,13 @@ impl Lease for GrpcService {
         let mut req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = LeaseClient::new(ch);
+            let mut client = Self::forward_lease_client(ch);
             return client.lease_grant(req).await;
         }
+        self.node
+            .enforce_write_quota(64)
+            .await
+            .map_err(Self::map_err)?;
         if req.id == 0 {
             req.id = self.node.alloc_lease_id();
         }
@@ -537,7 +623,7 @@ impl Lease for GrpcService {
         let req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = LeaseClient::new(ch);
+            let mut client = Self::forward_lease_client(ch);
             return client.lease_revoke(req).await;
         }
         let cmd = StateMachineCommand::LeaseRevoke { id: req.id };
@@ -605,7 +691,7 @@ impl Lease for GrpcService {
         let req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = LeaseClient::new(ch);
+            let mut client = Self::forward_lease_client(ch);
             return client.lease_time_to_live(req).await;
         }
         let cur_rev = self.node.mvcc.current_revision();
@@ -660,13 +746,67 @@ impl Maintenance for GrpcService {
 
     async fn alarm(
         &self,
-        _request: Request<etcdserverpb::AlarmRequest>,
+        request: Request<etcdserverpb::AlarmRequest>,
     ) -> Result<Response<etcdserverpb::AlarmResponse>, Status> {
-        let cur_rev = self.node.mvcc.current_revision();
-        Ok(Response::new(etcdserverpb::AlarmResponse {
-            header: Some(self.header(cur_rev)),
-            alarms: Vec::new(),
-        }))
+        let req = request.into_inner();
+        let action = AlarmAction::from_i32(req.action);
+        let alarm = AlarmType::from_i32(req.alarm);
+
+        if action == AlarmAction::Get {
+            let cur_rev = self.node.mvcc.current_revision();
+            let alarms = self
+                .node
+                .mvcc
+                .alarms()
+                .into_iter()
+                .filter(|a| {
+                    (req.member_id == 0 || a.member_id == req.member_id)
+                        && (alarm == AlarmType::None || a.alarm == alarm)
+                })
+                .map(|a| etcdserverpb::AlarmMember {
+                    member_id: a.member_id,
+                    alarm: a.alarm as i32,
+                })
+                .collect();
+            return Ok(Response::new(etcdserverpb::AlarmResponse {
+                header: Some(self.header(cur_rev)),
+                alarms,
+            }));
+        }
+
+        if !self.node.is_leader() {
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_maint_client(ch);
+            return client.alarm(req).await;
+        }
+
+        let member_id = if req.member_id == 0 && action == AlarmAction::Activate {
+            self.node.cfg.node_id
+        } else {
+            req.member_id
+        };
+        let cmd = StateMachineCommand::Alarm {
+            action,
+            member_id,
+            alarm,
+        };
+        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        match res {
+            CommandResult::Alarm { revision, alarms } => {
+                let pb_alarms = alarms
+                    .into_iter()
+                    .map(|a| etcdserverpb::AlarmMember {
+                        member_id: a.member_id,
+                        alarm: a.alarm as i32,
+                    })
+                    .collect();
+                Ok(Response::new(etcdserverpb::AlarmResponse {
+                    header: Some(self.header(revision)),
+                    alarms: pb_alarms,
+                }))
+            }
+            _ => Err(Status::internal("unexpected command result for Alarm")),
+        }
     }
 
     async fn status(
@@ -675,19 +815,33 @@ impl Maintenance for GrpcService {
     ) -> Result<Response<etcdserverpb::StatusResponse>, Status> {
         let cur_rev = self.node.mvcc.current_revision();
         let db_size = self.node.mvcc.approx_db_size().max(4096);
+        let db_size_in_use = self.node.mvcc.db_size_in_use().max(4096);
+        let leader = self.node.leader_id().unwrap_or(0);
+        let mut errors = Vec::new();
+        if leader == 0 {
+            errors.push("etcdserver: no leader".to_string());
+        }
+        for a in self.node.mvcc.alarms() {
+            let name = match a.alarm {
+                AlarmType::NoSpace => "NOSPACE",
+                AlarmType::Corrupt => "CORRUPT",
+                AlarmType::None => "NONE",
+            };
+            errors.push(format!("memberID:{} alarm:{} ", a.member_id, name));
+        }
         Ok(Response::new(etcdserverpb::StatusResponse {
             header: Some(self.header(cur_rev)),
-            version: "3.7.4-retcd".into(),
+            version: ETCD_COMPAT_VERSION.into(),
             db_size,
-            leader: self.node.leader_id().unwrap_or(0),
+            leader,
             raft_index: self.node.commit_index(),
             raft_term: self.node.current_term(),
             raft_applied_index: self.node.applied_index(),
-            errors: Vec::new(),
-            db_size_in_use: db_size,
+            errors,
+            db_size_in_use,
             is_learner: false,
             storage_version: "3.7.0".into(),
-            db_size_quota: 2 * 1024 * 1024 * 1024,
+            db_size_quota: self.node.cfg.effective_quota_bytes().unwrap_or(0),
             downgrade_info: None,
         }))
     }
@@ -696,6 +850,7 @@ impl Maintenance for GrpcService {
         &self,
         _request: Request<etcdserverpb::DefragmentRequest>,
     ) -> Result<Response<etcdserverpb::DefragmentResponse>, Status> {
+        let _ = self.node.defragment().await.map_err(Self::map_err)?;
         let cur_rev = self.node.mvcc.current_revision();
         Ok(Response::new(etcdserverpb::DefragmentResponse {
             header: Some(self.header(cur_rev)),
@@ -745,7 +900,7 @@ impl Maintenance for GrpcService {
             header: Some(self.header(cur_rev)),
             remaining_bytes: 0,
             blob: data,
-            version: "3.7.4-retcd".into(),
+            version: ETCD_COMPAT_VERSION.into(),
         };
         Ok(Response::new(Box::pin(tokio_stream::once(Ok(resp)))))
     }

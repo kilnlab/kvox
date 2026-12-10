@@ -58,6 +58,35 @@ pub fn sync_dir(dir: &Path, mode: SyncMode) -> io::Result<()> {
     sync_file(&f, mode)
 }
 
+/// Hints the OS kernel to bypass unified page cache for background sequential writes
+/// (snapshots, cold value log segments) so they do not flood dirty pages and stall
+/// foreground WAL `F_FULLFSYNC` barriers on macOS APFS.
+pub fn set_nocache(file: &File, enabled: bool) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        let flag: libc::c_int = i32::from(enabled);
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `&File`, and
+        // `F_NOCACHE` takes a single `c_int` flag on Darwin.
+        let rc = unsafe { libc::fcntl(fd, libc::F_NOCACHE, flag) };
+        if rc == -1 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOTSUP) && err.raw_os_error() != Some(libc::EINVAL)
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (file, enabled);
+        Ok(())
+    }
+}
+
 /// Preallocates `size` bytes on disk for a newly created WAL segment so sequential
 /// writes avoid per-write extent allocation metadata updates during `F_FULLFSYNC`.
 pub fn preallocate(file: &File, size: u64) -> io::Result<()> {

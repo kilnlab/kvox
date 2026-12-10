@@ -2,18 +2,20 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
+use parking_lot::Mutex;
 
 use crate::codec::{
     decode_record, encode_record, DecodeOutcome, WalCurpSpec, WalEntry, WalHardState, WalRecord,
 };
 use crate::error::{Result, StorageError};
-use crate::fsync::{preallocate, sync_dir, sync_file, SyncMode};
+use crate::fsync::{preallocate, set_nocache, sync_dir, sync_file, SyncMode};
+use crate::pacer::IoPacer;
 
 pub const DEFAULT_SEGMENT_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
 
@@ -24,6 +26,7 @@ pub struct WalConfig {
     pub sync_mode: SyncMode,
     pub max_batch_bytes: usize,
     pub max_batch_reqs: usize,
+    pub pacer: Arc<IoPacer>,
 }
 
 impl WalConfig {
@@ -34,6 +37,7 @@ impl WalConfig {
             sync_mode,
             max_batch_bytes: 4 * 1024 * 1024,
             max_batch_reqs: 512,
+            pacer: Arc::new(IoPacer::new()),
         }
     }
 }
@@ -81,6 +85,12 @@ struct SegmentMeta {
     max_raft_index: u64,
 }
 
+struct PreparedSegment {
+    id: u64,
+    prep_path: PathBuf,
+    file: File,
+}
+
 /// Synchronous segmented append-only WAL.
 pub struct Wal {
     cfg: WalConfig,
@@ -91,12 +101,15 @@ pub struct Wal {
     closed_segments: Vec<SegmentMeta>,
     scratch: Vec<u8>,
     metrics: Arc<WalMetrics>,
+    prepared_next: Arc<Mutex<Option<PreparedSegment>>>,
+    prep_in_flight: Arc<AtomicBool>,
 }
 
 impl Wal {
     /// Opens an existing WAL directory (or creates it) and replays all valid frames.
     pub fn open(cfg: WalConfig) -> Result<(Self, WalRecovery)> {
         fs::create_dir_all(&cfg.dir)?;
+        cleanup_stale_prep_files(&cfg.dir);
         let mut seg_ids = list_segment_ids(&cfg.dir)?;
         seg_ids.sort_unstable();
 
@@ -235,6 +248,8 @@ impl Wal {
             closed_segments,
             scratch: Vec::with_capacity(256 * 1024),
             metrics: Arc::new(WalMetrics::default()),
+            prepared_next: Arc::new(Mutex::new(None)),
+            prep_in_flight: Arc::new(AtomicBool::new(false)),
         };
 
         Ok((wal, recovery))
@@ -242,6 +257,10 @@ impl Wal {
 
     pub fn metrics(&self) -> Arc<WalMetrics> {
         Arc::clone(&self.metrics)
+    }
+
+    pub fn pacer(&self) -> Arc<IoPacer> {
+        Arc::clone(&self.cfg.pacer)
     }
 
     /// Appends a batch of records in a single contiguous write + single fsync barrier.
@@ -267,13 +286,46 @@ impl Wal {
             self.rotate_segment()?;
         }
 
-        self.active_file.write_all(&self.scratch)?;
+        self.cfg.pacer.begin_wal_sync();
+        let write_res = (|| -> Result<u64> {
+            self.active_file.write_all(&self.scratch)?;
+            let t0 = Instant::now();
+            sync_file(&self.active_file, self.cfg.sync_mode)?;
+            Ok(t0.elapsed().as_nanos() as u64)
+        })();
+        self.cfg.pacer.end_wal_sync();
+        let elapsed_ns = write_res?;
+        if elapsed_ns >= 25_000_000 {
+            tracing::debug!(
+                elapsed_ms = elapsed_ns / 1_000_000,
+                bytes = write_len,
+                seg = self.active_id,
+                "slow foreground WAL F_FULLFSYNC"
+            );
+        }
+
         self.active_offset += write_len;
         self.active_max_index = batch_max_idx;
 
-        let t0 = Instant::now();
-        sync_file(&self.active_file, self.cfg.sync_mode)?;
-        let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        // Proactively preallocate the next segment in the background with deterministic
+        // per-directory staggering (40% / 55% / 70%) so co-located nodes never run
+        // 64 MiB F_PREALLOCATE + F_FULLFSYNC simultaneously!
+        let dir_hash: usize = self
+            .cfg
+            .dir
+            .to_string_lossy()
+            .bytes()
+            .fold(0usize, |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(b as usize)
+            });
+        let prealloc_pct: u64 = match dir_hash % 3 {
+            0 => 40,
+            1 => 55,
+            _ => 70,
+        };
+        if self.active_offset >= self.cfg.segment_size.saturating_mul(prealloc_pct) / 100 {
+            self.maybe_spawn_prealloc_next();
+        }
 
         self.metrics.fsync_count.fetch_add(1, Ordering::Relaxed);
         self.metrics
@@ -291,41 +343,133 @@ impl Wal {
         Ok(())
     }
 
+    fn maybe_spawn_prealloc_next(&self) {
+        let next_id = self.active_id + 1;
+        if self
+            .prepared_next
+            .lock()
+            .as_ref()
+            .is_some_and(|p| p.id == next_id)
+        {
+            return;
+        }
+        if self
+            .prep_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let dir = self.cfg.dir.clone();
+        let size = self.cfg.segment_size;
+        let sync_mode = self.cfg.sync_mode;
+        let pacer = Arc::clone(&self.cfg.pacer);
+        let slot = Arc::clone(&self.prepared_next);
+        let flag = Arc::clone(&self.prep_in_flight);
+        let _ = thread::Builder::new()
+            .name("retcd-wal-prealloc".into())
+            .spawn(move || {
+                let prep_path = dir.join(format!("{next_id:020}.wal.prep"));
+                let res = (|| -> Result<File> {
+                    pacer.wait_for_wal_gap(Duration::from_millis(12));
+                    let mut f = OpenOptions::new()
+                        .create(true)
+                        .read(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&prep_path)?;
+                    let _ = set_nocache(&f, true);
+                    preallocate(&f, size)?;
+                    let prep_sync = if sync_mode == SyncMode::None {
+                        SyncMode::None
+                    } else {
+                        // `.wal.prep` has no committed data yet; `rotate_segment()` executes
+                        // `sync_dir(Full)` and the first WAL batch executes `sync_file(Full)`.
+                        SyncMode::Fsync
+                    };
+                    sync_file(&f, prep_sync)?;
+                    let _ = set_nocache(&f, false);
+                    f.seek(SeekFrom::Start(0))?;
+                    Ok(f)
+                })();
+                if let Ok(file) = res {
+                    *slot.lock() = Some(PreparedSegment {
+                        id: next_id,
+                        prep_path,
+                        file,
+                    });
+                } else {
+                    let _ = fs::remove_file(&prep_path);
+                }
+                flag.store(false, Ordering::Release);
+            });
+    }
+
     fn rotate_segment(&mut self) -> Result<()> {
+        let t0 = Instant::now();
         let old_path = segment_path(&self.cfg.dir, self.active_id);
         self.closed_segments.push(SegmentMeta {
             path: old_path,
             max_raft_index: self.active_max_index,
         });
         let next_id = self.active_id + 1;
-        let next_file = create_segment(
-            &self.cfg.dir,
-            next_id,
-            self.cfg.segment_size,
-            self.cfg.sync_mode,
-        )?;
+        let next_file = if let Some(prep) = self.prepared_next.lock().take() {
+            if prep.id == next_id {
+                let final_path = segment_path(&self.cfg.dir, next_id);
+                fs::rename(&prep.prep_path, &final_path)?;
+                sync_dir(&self.cfg.dir, self.cfg.sync_mode)?;
+                prep.file
+            } else {
+                let _ = fs::remove_file(&prep.prep_path);
+                create_segment(
+                    &self.cfg.dir,
+                    next_id,
+                    self.cfg.segment_size,
+                    self.cfg.sync_mode,
+                )?
+            }
+        } else {
+            create_segment(
+                &self.cfg.dir,
+                next_id,
+                self.cfg.segment_size,
+                self.cfg.sync_mode,
+            )?
+        };
         self.active_id = next_id;
         self.active_file = next_file;
         self.active_offset = 0;
         self.active_max_index = 0;
+        let rot_ms = t0.elapsed().as_millis();
+        if rot_ms >= 15 {
+            tracing::debug!(rot_ms, next_id, "slow WAL segment rotation");
+        }
         Ok(())
     }
 
     /// Removes closed segments whose entries are all `<= snapshot_index`.
+    /// Unlinking obsolete segments runs off the foreground WAL I/O thread so `sync_dir`
+    /// never stalls active commits (crash recovery safely skips entries `<= snapshot_index`).
     pub fn purge_before(&mut self, snapshot_index: u64) -> Result<usize> {
-        let mut removed = 0usize;
+        let mut to_remove = Vec::new();
         let mut retained = Vec::with_capacity(self.closed_segments.len());
         for seg in self.closed_segments.drain(..) {
             if seg.max_raft_index > 0 && seg.max_raft_index <= snapshot_index {
-                let _ = fs::remove_file(&seg.path);
-                removed += 1;
+                to_remove.push(seg.path);
             } else {
                 retained.push(seg);
             }
         }
         self.closed_segments = retained;
+        let removed = to_remove.len();
         if removed > 0 {
-            sync_dir(&self.cfg.dir, self.cfg.sync_mode)?;
+            let _ = thread::Builder::new()
+                .name("retcd-wal-unlink".into())
+                .spawn(move || {
+                    for p in to_remove {
+                        let _ = fs::remove_file(p);
+                    }
+                });
         }
         Ok(removed)
     }
@@ -363,6 +507,7 @@ enum WalCmd {
 pub struct GroupCommitWal {
     tx: Sender<WalCmd>,
     metrics: Arc<WalMetrics>,
+    pacer: Arc<IoPacer>,
     _thread: Arc<WalThreadGuard>,
 }
 
@@ -384,6 +529,7 @@ impl GroupCommitWal {
     pub fn open(cfg: WalConfig) -> Result<(Self, WalRecovery)> {
         let max_batch_reqs = cfg.max_batch_reqs;
         let max_batch_bytes = cfg.max_batch_bytes;
+        let pacer = Arc::clone(&cfg.pacer);
         let (wal, recovery) = Wal::open(cfg)?;
         let metrics = wal.metrics();
         let (tx, rx) = crossbeam_channel::bounded::<WalCmd>(4096);
@@ -402,6 +548,7 @@ impl GroupCommitWal {
             Self {
                 tx,
                 metrics,
+                pacer,
                 _thread: guard,
             },
             recovery,
@@ -410,6 +557,10 @@ impl GroupCommitWal {
 
     pub fn metrics(&self) -> Arc<WalMetrics> {
         Arc::clone(&self.metrics)
+    }
+
+    pub fn pacer(&self) -> Arc<IoPacer> {
+        Arc::clone(&self.pacer)
     }
 
     /// Submits records for durable group-committed persistence and returns a receiver
@@ -546,6 +697,18 @@ fn estimate_records_bytes(records: &[WalRecord]) -> usize {
         .sum()
 }
 
+fn cleanup_stale_prep_files(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(s) = entry.file_name().to_str() {
+                if s.ends_with(".wal.prep") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
 fn segment_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:020}.wal"))
 }
@@ -591,13 +754,10 @@ mod tests {
     #[test]
     fn test_wal_roundtrip_truncate_and_curp_recovery() {
         let dir = tempdir().expect("tempdir");
-        let cfg = WalConfig {
-            dir: dir.path().to_path_buf(),
-            segment_size: 4096,
-            sync_mode: SyncMode::Fsync,
-            max_batch_bytes: 1024 * 1024,
-            max_batch_reqs: 64,
-        };
+        let mut cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_size = 4096;
+        cfg.max_batch_bytes = 1024 * 1024;
+        cfg.max_batch_reqs = 64;
 
         {
             let (mut wal, rec) = Wal::open(cfg.clone()).expect("open fresh");
@@ -674,13 +834,10 @@ mod tests {
     #[test]
     fn test_wal_torn_tail_recovery() {
         let dir = tempdir().expect("tempdir");
-        let cfg = WalConfig {
-            dir: dir.path().to_path_buf(),
-            segment_size: 8192,
-            sync_mode: SyncMode::Fsync,
-            max_batch_bytes: 1024 * 1024,
-            max_batch_reqs: 64,
-        };
+        let mut cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_size = 8192;
+        cfg.max_batch_bytes = 1024 * 1024;
+        cfg.max_batch_reqs = 64;
 
         let tail_offset;
         {

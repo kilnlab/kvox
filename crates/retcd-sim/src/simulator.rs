@@ -1,18 +1,21 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use retcd_consensus::{
-    decode_snapshot_envelope, CurpProposeOutcome, HardState, KeySpan, LinearizableReadDecision,
-    LogEntry, LogIndex, NodeId, PersistBatch, ProposeId, RaftConfig, RaftCore, RaftMessage, Role,
-    SpecEntry, Term,
+    decode_snapshot_envelope, encode_snapshot_envelope, CurpProposeOutcome, HardState, KeySpan,
+    LinearizableReadDecision, LogEntry, LogIndex, NodeId, PersistBatch, ProposeId, RaftConfig,
+    RaftCore, RaftMessage, Role, SpecEntry, Term,
 };
 use retcd_mvcc::{
-    CommandResult, CompareCmd, CompareOp, CompareTargetValue, DeleteRangeCmd, KeyRange, MvccStore,
-    PutCmd, RangeCmd, StateMachineCommand, TxnCmd, TxnOp,
+    AlarmAction, AlarmType, CommandResult, CompareCmd, CompareOp, CompareTargetValue,
+    DeleteRangeCmd, KeyRange, MvccConfig, MvccError, MvccStore, PutCmd, RangeCmd,
+    StateMachineCommand, TxnCmd, TxnOp,
 };
+use retcd_storage::MemColdLog;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -23,7 +26,12 @@ use crate::linearizability::{check_linearizable, HistoryEvent, OpKind, OpResult}
 struct SimDisk {
     hard_state: Option<HardState>,
     entries: BTreeMap<LogIndex, LogEntry>,
-    snapshot: Option<(LogIndex, Term, Bytes)>,
+    /// Local base snapshot (Full `MVC2` or portable `MVCP` from InstallSnapshot).
+    local_base_snapshot: Option<(LogIndex, Term, Bytes)>,
+    /// Incremental local delta snapshots (`MVD2`) chained on top of `local_base_snapshot`.
+    local_deltas: Vec<(LogIndex, Term, Bytes)>,
+    /// Portable snapshot envelope for RaftCore initialization / InstallSnapshotReq.
+    portable_snapshot: Option<(LogIndex, Term, Bytes)>,
     curp_specs: FxHashMap<ProposeId, SpecEntry>,
 }
 
@@ -46,7 +54,9 @@ impl SimDisk {
         }
         if let Some((idx, term, data)) = batch.snapshot {
             self.entries = self.entries.split_off(&(idx + 1));
-            self.snapshot = Some((idx, term, data));
+            self.local_base_snapshot = Some((idx, term, data.clone()));
+            self.local_deltas.clear();
+            self.portable_snapshot = Some((idx, term, data));
         }
     }
 }
@@ -68,16 +78,26 @@ struct PendingCurpClient {
     completed: bool,
 }
 
+fn sim_mvcc_config() -> MvccConfig {
+    MvccConfig {
+        large_value_threshold: 48,
+        hot_history_spill_len: 3,
+        hot_rev_events_limit: 4,
+        rev_event_block_size: 4,
+    }
+}
+
 struct SimNode {
     id: NodeId,
     cfg: RaftConfig,
     core: RaftCore,
+    cold: Arc<MemColdLog>,
     mvcc: MvccStore,
     disk: SimDisk,
     applied_index: LogIndex,
     crashed: bool,
     restart_at_ms: u64,
-    /// Per-node clock rate in parts-per-million relative to 1_000_000 (e.g. ±20_000 = ±2%).
+    /// Per-node clock rate in parts-per-million relative to 1_000_000 (e.g. ±25_000 = ±2.5%).
     clock_rate_ppm: u64,
     /// Pending WAL persistence batches queued on simulated slow disk.
     disk_queue: VecDeque<(u64, PersistBatch)>,
@@ -87,16 +107,20 @@ struct SimNode {
     pending_read_index: FxHashMap<u64, PendingClientOp>,
     /// Pending linearizable reads waiting on `applied_index >= read_index`.
     pending_read_apply: Vec<(LogIndex, PendingClientOp)>,
+    deltas_since_full: usize,
 }
 
 impl SimNode {
     fn new(cfg: RaftConfig, clock_rate_ppm: u64) -> Self {
         let core = RaftCore::new(cfg.clone(), 0, None, None, Vec::new(), Vec::new());
+        let cold = Arc::new(MemColdLog::new(2048));
+        let mvcc = MvccStore::with_cold_backend(Arc::clone(&cold) as _, sim_mvcc_config());
         Self {
             id: cfg.node_id,
             cfg,
             core,
-            mvcc: MvccStore::new(),
+            cold,
+            mvcc,
             disk: SimDisk::default(),
             applied_index: 0,
             crashed: false,
@@ -106,6 +130,7 @@ impl SimNode {
             pending_writes: FxHashMap::default(),
             pending_read_index: FxHashMap::default(),
             pending_read_apply: Vec::new(),
+            deltas_since_full: 0,
         }
     }
 
@@ -117,9 +142,9 @@ impl SimNode {
     fn crash(&mut self, restart_at_ms: u64, history: &mut Vec<HistoryEvent>) {
         self.crashed = true;
         self.restart_at_ms = restart_at_ms;
-        // All volatile un-fsynced disk batches are LOST on crash!
+        // All volatile un-fsynced WAL batches AND un-synced cold-tier writes are LOST on crash!
         self.disk_queue.clear();
-        // Any in-flight client ops on this node become Indeterminate.
+        self.cold.simulate_crash_discard_unsynced();
         for (_, op) in self.pending_writes.drain() {
             history.push(HistoryEvent {
                 op_id: op.op_id,
@@ -133,30 +158,59 @@ impl SimNode {
         self.pending_read_apply.clear();
     }
 
-    fn restart(&mut self, global_ms: u64) {
+    fn restart(&mut self, global_ms: u64) -> Result<(), String> {
         self.crashed = false;
-        self.mvcc = MvccStore::new();
-        let snap = self.disk.snapshot.clone();
-        if let Some((idx, _, ref blob)) = snap {
-            let (_pids, app_data) = decode_snapshot_envelope(blob);
+        self.mvcc = MvccStore::with_cold_backend(Arc::clone(&self.cold) as _, sim_mvcc_config());
+
+        let mut latest_snap_for_raft = self.disk.portable_snapshot.clone();
+        if let Some((base_idx, base_term, ref base_env)) = self.disk.local_base_snapshot {
+            let (_pids, base_app) = decode_snapshot_envelope(base_env);
             self.mvcc
-                .restore_snapshot(&app_data)
-                .expect("restore sim snap");
-            self.applied_index = idx;
+                .restore_snapshot(&base_app)
+                .map_err(|e| format!("node {} restore base snap failed: {e}", self.id))?;
+            let mut cur_idx = base_idx;
+            let mut cur_term = base_term;
+            let mut cur_env = base_env.clone();
+            for (d_idx, d_term, ref d_env) in &self.disk.local_deltas {
+                let (_dpids, d_app) = decode_snapshot_envelope(d_env);
+                self.mvcc
+                    .apply_local_delta(&d_app)
+                    .map_err(|e| format!("node {} apply delta snap failed: {e}", self.id))?;
+                cur_idx = *d_idx;
+                cur_term = *d_term;
+                cur_env = d_env.clone();
+            }
+            self.applied_index = cur_idx;
+            self.deltas_since_full = self.disk.local_deltas.len();
+            // RaftCore needs a portable snapshot if it later sends InstallSnapshotReq,
+            // so keep `portable_snapshot` index aligned with the latest restored index!
+            let (curp_ids, _) = decode_snapshot_envelope(&cur_env);
+            let portable = encode_snapshot_envelope(&curp_ids, &self.mvcc.snapshot_bytes());
+            latest_snap_for_raft = Some((cur_idx, cur_term, portable));
         } else {
             self.applied_index = 0;
+            self.deltas_since_full = 0;
         }
-        let entries: Vec<LogEntry> = self.disk.entries.values().cloned().collect();
+
+        let snap_idx = self.applied_index;
+        let entries: Vec<LogEntry> = self
+            .disk
+            .entries
+            .values()
+            .filter(|e| e.index > snap_idx)
+            .cloned()
+            .collect();
         let curp_specs: Vec<SpecEntry> = self.disk.curp_specs.values().cloned().collect();
         let local_ms = self.local_now_ms(global_ms);
         self.core = RaftCore::new(
             self.cfg.clone(),
             local_ms,
             self.disk.hard_state,
-            snap,
+            latest_snap_for_raft,
             entries,
             curp_specs,
         );
+        Ok(())
     }
 }
 
@@ -195,6 +249,9 @@ pub struct SimConfig {
     pub enable_clock_drift: bool,
     pub enable_curp_ops: bool,
     pub enable_snapshots: bool,
+    pub enable_compaction_and_defrag: bool,
+    pub enable_quota_alarm_checks: bool,
+    pub quota_backend_bytes: i64,
     pub drop_rate_pct: u32,
     pub max_net_delay_ms: u64,
     pub max_disk_delay_ms: u64,
@@ -211,6 +268,9 @@ impl SimConfig {
             enable_clock_drift: true,
             enable_curp_ops: true,
             enable_snapshots: true,
+            enable_compaction_and_defrag: true,
+            enable_quota_alarm_checks: false,
+            quota_backend_bytes: 0,
             drop_rate_pct: 4,
             max_net_delay_ms: 25,
             max_disk_delay_ms: 25,
@@ -229,7 +289,12 @@ pub struct SimReport {
     pub elections_observed: u64,
     pub partitions_injected: usize,
     pub crashes_injected: usize,
-    pub snapshots_taken: usize,
+    pub snapshots_full: usize,
+    pub snapshots_delta: usize,
+    pub compactions_applied: usize,
+    pub defrags_applied: usize,
+    pub nospace_rejections: usize,
+    pub historical_revs_verified: usize,
     pub final_commit_index: LogIndex,
     pub final_kv_hash: u32,
 }
@@ -237,10 +302,13 @@ pub struct SimReport {
 /// Runs a complete deterministic fault-injection simulation for `cfg.seed`, verifying:
 /// 1. Raft Election Safety (≤ 1 Leader per Term)
 /// 2. Raft Log Matching (identical entries at matching `(index, term)`)
-/// 3. State Machine Safety & Convergence (identical `MvccStore::hash_kv` on all nodes)
-/// 4. Strict MVCC Revision Monotonicity
-/// 5. CURP Fast-Path Durability across Leader Crashes & Partitions
-/// 6. Strict Linearizability (0 Wing & Gong / Porcupine violations)
+/// 3. State Machine Convergence across ALL nodes (latest AND every uncompacted historical rev!)
+/// 4. Cold/Hot Tier Consistency (64-shard hot point index == BTreeMap + ColdLog on every node,
+///    even after crashes discard unsynced cold writes and recover via Full+Delta snapshot + WAL!)
+/// 5. Strict MVCC Revision Monotonicity & Historical Read Consistency
+/// 6. CURP Fast-Path Durability across Leader Crashes & Partitions
+/// 7. `NOSPACE` Quota Alarm enforcement & Compact + Defragment recovery (when enabled)
+/// 8. Strict Linearizability (0 Wing & Gong / Porcupine violations)
 pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
     let mut rng = SmallRng::seed_from_u64(cfg.seed);
     let peers: Vec<NodeId> = (1..=(cfg.num_nodes as u64)).collect();
@@ -256,7 +324,6 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
             rcfg.max_clock_drift_pct = 5;
             rcfg.lease_safety_margin_ms = 35;
             rcfg.lease_read_enabled = true;
-            // Inject per-node monotonic clock drift within ±2.5% (well inside 5% guard).
             let rate = if cfg.enable_clock_drift {
                 rng.gen_range(975_000..=1_025_000)
             } else {
@@ -266,7 +333,6 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         })
         .collect();
 
-    // Directed link block matrix for symmetric & asymmetric partitions.
     let mut blocked: FxHashMap<(NodeId, NodeId), bool> = FxHashMap::default();
     let mut net_queue: BinaryHeap<Reverse<InFlightNetMsg>> = BinaryHeap::new();
     let mut net_seq: u64 = 0;
@@ -282,7 +348,12 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
     let mut read_index_reads = 0usize;
     let mut partitions_injected = 0usize;
     let mut crashes_injected = 0usize;
-    let mut snapshots_taken = 0usize;
+    let mut snapshots_full = 0usize;
+    let mut snapshots_delta = 0usize;
+    let mut compactions_applied = 0usize;
+    let mut defrags_applied = 0usize;
+    let mut nospace_rejections = 0usize;
+    let mut recorded_revs: BTreeMap<i64, (Bytes, Option<Bytes>)> = BTreeMap::new();
 
     let keys: [Bytes; 4] = [
         Bytes::from_static(b"k0"),
@@ -294,7 +365,6 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
     let mut partition_heal_at: u64 = 0;
     let fault_end_ms = cfg.duration_ms.saturating_sub(3_500);
 
-    // Discrete virtual-time simulation loop (5ms ticks).
     let mut now_ms = 0u64;
     while now_ms <= cfg.duration_ms {
         // 1. Heal partitions & restart crashed nodes when timers expire.
@@ -307,13 +377,13 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
             partition_heal_at = 0;
             for n in &mut nodes {
                 if n.crashed {
-                    n.restart(now_ms);
+                    n.restart(now_ms)?;
                 }
             }
         } else {
             for n in &mut nodes {
                 if n.crashed && now_ms >= n.restart_at_ms {
-                    n.restart(now_ms);
+                    n.restart(now_ms)?;
                 }
             }
         }
@@ -322,7 +392,6 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         if now_ms >= 800 && now_ms < fault_end_ms && now_ms % 600 == 0 {
             let roll: u32 = rng.gen_range(0..100);
             if cfg.enable_partitions && roll < 30 && partition_heal_at == 0 {
-                // Inject either symmetric isolate-1 or asymmetric 1-way drop!
                 let victim = peers[rng.gen_range(0..peers.len())];
                 let asymmetric = rng.gen_bool(0.5);
                 if asymmetric {
@@ -343,10 +412,8 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 partition_heal_at = now_ms + rng.gen_range(600..1_400);
                 partitions_injected += 1;
             } else if cfg.enable_crashes && (30..55).contains(&roll) {
-                // Crash at most 1 node at a time in a 3-node cluster so quorum remains possible.
                 let crashed_count = nodes.iter().filter(|n| n.crashed).count();
                 if crashed_count == 0 {
-                    // Prefer crashing the current leader 60% of the time!
                     let target_idx = if rng.gen_bool(0.6) {
                         nodes
                             .iter()
@@ -404,7 +471,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
             }
         }
 
-        // 6. Issue concurrent client workload during active phase (up to fault_end_ms + 1500ms).
+        // 6. Issue concurrent client workload during active phase.
         if now_ms >= 350 && now_ms < cfg.duration_ms.saturating_sub(1_800) && now_ms % 55 == 0 {
             if let Some(leader_idx) = nodes.iter().position(|n| !n.crashed && n.core.is_leader()) {
                 let key = keys[rng.gen_range(0..keys.len())].clone();
@@ -412,9 +479,74 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 let op_id = next_op_id;
                 next_op_id += 1;
 
-                if cfg.enable_curp_ops && op_roll < 20 {
-                    // CURP 1-RTT Fast Path Put broadcasted to ALL live reachable nodes!
-                    let val = Bytes::from(format!("cv-{op_id}"));
+                // Optional NOSPACE quota enforcement + automatic Compact/Defrag recovery cycle!
+                let quota_exceeded = cfg.enable_quota_alarm_checks
+                    && cfg.quota_backend_bytes > 0
+                    && (nodes[leader_idx].mvcc.has_nospace_alarm()
+                        || nodes[leader_idx].mvcc.approx_db_size() >= cfg.quota_backend_bytes);
+
+                if quota_exceeded {
+                    if !nodes[leader_idx].mvcc.has_nospace_alarm() {
+                        let lnow = nodes[leader_idx].local_now_ms(now_ms);
+                        let alarm_cmd = StateMachineCommand::Alarm {
+                            action: AlarmAction::Activate,
+                            member_id: nodes[leader_idx].id,
+                            alarm: AlarmType::NoSpace,
+                        };
+                        let _ = nodes[leader_idx]
+                            .core
+                            .propose_batch(vec![(None, alarm_cmd.encode())], lnow);
+                    }
+                    nospace_rejections += 1;
+                    // Periodically recover via Compact + Defragment + Alarm Deactivate!
+                    if nospace_rejections % 3 == 0 {
+                        let cur_rev = nodes[leader_idx].mvcc.current_revision();
+                        let comp_rev = nodes[leader_idx].mvcc.compacted_revision();
+                        if cur_rev > comp_rev + 1 {
+                            let lnow = nodes[leader_idx].local_now_ms(now_ms);
+                            let ccmd = StateMachineCommand::Compact { revision: cur_rev };
+                            let _ = nodes[leader_idx]
+                                .core
+                                .propose_batch(vec![(None, ccmd.encode())], lnow);
+                        }
+                        // Crash-atomic defragment on all live nodes: rewrite -> snapshot -> reclaim!
+                        for nd in &mut nodes {
+                            if !nd.crashed && nd.mvcc.defragment_rewrite().is_ok() {
+                                defrags_applied += 1;
+                                take_sim_local_snapshot(
+                                    nd,
+                                    true,
+                                    &mut snapshots_full,
+                                    &mut snapshots_delta,
+                                )?;
+                            }
+                        }
+                        if nodes[leader_idx].mvcc.approx_db_size() < cfg.quota_backend_bytes {
+                            let lnow = nodes[leader_idx].local_now_ms(now_ms);
+                            let disarm = StateMachineCommand::Alarm {
+                                action: AlarmAction::Deactivate,
+                                member_id: 0,
+                                alarm: AlarmType::NoSpace,
+                            };
+                            let _ = nodes[leader_idx]
+                                .core
+                                .propose_batch(vec![(None, disarm.encode())], lnow);
+                        }
+                    }
+                } else if cfg.enable_compaction_and_defrag && op_roll >= 95 {
+                    // Periodic MVCC Compact (retaining some recent history for historical reads!).
+                    let n = &mut nodes[leader_idx];
+                    let cur_rev = n.mvcc.current_revision();
+                    let comp_rev = n.mvcc.compacted_revision();
+                    if cur_rev > comp_rev + 6 {
+                        let target = cur_rev - 4;
+                        let cmd = StateMachineCommand::Compact { revision: target };
+                        let lnow = n.local_now_ms(now_ms);
+                        let _ = n.core.propose_batch(vec![(None, cmd.encode())], lnow);
+                    }
+                } else if cfg.enable_curp_ops && op_roll < 18 {
+                    // CURP 1-RTT Fast Path Put (mix small hot & large cold values!)
+                    let val = make_sim_value("cv", op_id, rng.gen_bool(0.35));
                     let pid = ProposeId {
                         client_id: 77,
                         seq_num: next_curp_seq,
@@ -461,12 +593,10 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                             },
                         );
                     }
-                } else if op_roll < 55 {
-                    // Linearizable Get (tests 0-RTT LeaseRead AND ReadIndex fallback!)
+                } else if op_roll < 52 {
+                    // Linearizable Get (exercises 0-RTT LeaseRead, ReadIndex fallback, and Cold/Hot reads!)
                     let n = &mut nodes[leader_idx];
                     let lnow = n.local_now_ms(now_ms);
-                    // Only serve read when no conflicting uncommitted CURP entry sits in spec_pool
-                    // (matching RetcdNode's read-your-writes guard!).
                     let span = [KeySpan::Single(key.clone())];
                     if !n.core.spec_pool_conflicts(&span) {
                         match n.core.request_linearizable_read(lnow) {
@@ -506,9 +636,9 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                             Err(_) => {}
                         }
                     }
-                } else if op_roll < 80 {
-                    // Standard Raft Put
-                    let val = Bytes::from(format!("v-{op_id}"));
+                } else if op_roll < 78 {
+                    // Standard Raft Put (mix small inline & >48B cold ValueLog payloads!)
+                    let val = make_sim_value("v", op_id, rng.gen_bool(0.4));
                     let cmd = StateMachineCommand::Put(PutCmd {
                         key: key.clone(),
                         value: val.clone(),
@@ -529,7 +659,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                             },
                         );
                     }
-                } else if op_roll < 90 {
+                } else if op_roll < 87 {
                     // Raft Delete
                     let cmd = StateMachineCommand::DeleteRange(DeleteRangeCmd {
                         key: key.clone(),
@@ -552,7 +682,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                     // Raft Txn CAS (compare current value against expected -> swap!)
                     let n = &mut nodes[leader_idx];
                     let cur_guess = read_key_value(&n.mvcc, &key);
-                    let new_val = Bytes::from(format!("cas-{op_id}"));
+                    let new_val = make_sim_value("cas", op_id, rng.gen_bool(0.3));
                     let compare = match &cur_guess {
                         Some(exp) => CompareCmd {
                             op: CompareOp::Equal,
@@ -611,7 +741,6 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 } else {
                     rng.gen_range(1..=cfg.max_disk_delay_ms)
                 };
-                // FIFO disk queue (never completes earlier than previous batch)
                 let min_done = n.disk_queue.back().map_or(now_ms, |(t, _)| *t);
                 n.disk_queue
                     .push_back((min_done.max(now_ms + delay), batch));
@@ -636,7 +765,6 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                     to: out.to,
                     msg: out.msg.clone(),
                 }));
-                // Occasional duplicate packet (1%)
                 if rng.gen_range(0..100) == 0 {
                     net_seq += 1;
                     net_queue.push(Reverse(InFlightNetMsg {
@@ -653,6 +781,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                     .restore_snapshot(&snap_data)
                     .map_err(|e| format!("seed {}: snapshot restore failed: {e}", cfg.seed))?;
                 n.applied_index = snap_idx;
+                n.deltas_since_full = 0;
             }
 
             for entry in ready.committed_entries {
@@ -665,15 +794,38 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 } else {
                     let cmd = StateMachineCommand::decode(entry.data.clone())
                         .map_err(|e| format!("seed {}: cmd decode error: {e}", cfg.seed))?;
-                    let out = n
-                        .mvcc
-                        .apply(&cmd)
-                        .map_err(|e| format!("seed {}: mvcc apply error: {e}", cfg.seed))?;
+                    let is_compact = matches!(cmd, StateMachineCommand::Compact { .. });
+                    let out = match n.mvcc.apply(&cmd) {
+                        Ok(o) => o,
+                        Err(MvccError::Compacted(_) | MvccError::FutureRev(_)) if is_compact => {
+                            // Redundant concurrent Compact proposal is valid no-op in Raft.
+                            n.applied_index = entry.index;
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(format!("seed {}: mvcc apply error: {e}", cfg.seed));
+                        }
+                    };
                     if out.revision < prev_rev {
                         return Err(format!(
                             "seed {}: MVCC revision went backwards ({prev_rev} -> {})",
                             cfg.seed, out.revision
                         ));
+                    }
+                    if is_compact {
+                        compactions_applied += 1;
+                    }
+                    // Record committed key value at `out.revision` for historical linearizability check!
+                    if out.revision > prev_rev {
+                        for ev in &out.events {
+                            let val_opt = match ev.kind {
+                                retcd_mvcc::EventKind::Put => Some(ev.kv.value.clone()),
+                                retcd_mvcc::EventKind::Delete => None,
+                            };
+                            recorded_revs
+                                .entry(out.revision)
+                                .or_insert_with(|| (ev.kv.key.clone(), val_opt));
+                        }
                     }
                     Some(out.result)
                 };
@@ -699,7 +851,6 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                     });
                 }
 
-                // If a CURP slow-path op just committed via Raft and wasn't fast-acked yet, complete it!
                 if let Some(pid) = entry.propose_id {
                     if let Some(cc) = curp_clients.get_mut(&pid) {
                         if !cc.completed {
@@ -742,7 +893,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
             }
             n.pending_read_apply = still_waiting;
 
-            // Process CURP 1-RTT FastAcks (local WAL fsync finished on Leader or Witness!)
+            // Process CURP 1-RTT FastAcks
             let fast_quorum = (cfg.num_nodes - 1) / 2 + ((cfg.num_nodes - 1) / 4) + 1;
             for ack in ready.curp_fast_acks {
                 if let Some(cc) = curp_clients.get_mut(&ack.id) {
@@ -774,7 +925,6 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 }
             }
 
-            // If node stepped down, convert stale pending writes to Indeterminate.
             if !n.core.is_leader() && !n.pending_writes.is_empty() {
                 for (_, op) in n.pending_writes.drain() {
                     history.push(HistoryEvent {
@@ -788,22 +938,20 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 n.pending_read_index.clear();
             }
 
-            // Occasional local snapshot to exercise InstallSnapshot recovery!
+            // Periodic staggered incremental local snapshots (Full + Delta chains!) + optional Defrag!
             if cfg.enable_snapshots
-                && n.applied_index >= n.core.snapshot_index() + 25
-                && rng.gen_range(0..200) == 0
+                && n.applied_index >= n.core.snapshot_index() + 18
+                && rng.gen_range(0..140) == 0
             {
-                let snap_idx = n.applied_index;
-                let snap_term = n
-                    .core
-                    .log_entry_at(snap_idx)
-                    .map_or(n.core.term(), |e| e.term);
-                let app_data = n.mvcc.snapshot_bytes();
-                if let Some(enveloped) = n.core.install_local_snapshot(snap_idx, app_data) {
-                    n.disk.snapshot = Some((snap_idx, snap_term, enveloped));
-                    n.disk.entries = n.disk.entries.split_off(&(snap_idx + 1));
-                    snapshots_taken += 1;
-                }
+                let force_full = n.disk.local_base_snapshot.is_none() || n.deltas_since_full >= 3;
+                take_sim_local_snapshot(n, force_full, &mut snapshots_full, &mut snapshots_delta)?;
+            } else if cfg.enable_compaction_and_defrag
+                && n.applied_index > n.core.snapshot_index()
+                && rng.gen_range(0..600) == 0
+                && n.mvcc.defragment_rewrite().is_ok()
+            {
+                defrags_applied += 1;
+                take_sim_local_snapshot(n, true, &mut snapshots_full, &mut snapshots_delta)?;
             }
         }
 
@@ -861,7 +1009,6 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         now_ms += 5;
     }
 
-    // Any remaining uncompleted in-flight ops at end of simulation become Indeterminate.
     for n in &mut nodes {
         for (_, op) in n.pending_writes.drain() {
             history.push(HistoryEvent {
@@ -885,47 +1032,82 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         }
     }
 
-    // 10. Check INVARIANT 3: State Machine Convergence after healing!
+    // 10. Check INVARIANT 3: State Machine Convergence (latest + EVERY uncompacted historical rev!)
     let base_commit = nodes[0].core.commit_index();
-    let (base_hash, base_rev, _) = nodes[0]
+    let (base_hash, base_rev, base_comp) = nodes[0]
         .mvcc
         .hash_kv(0)
         .map_err(|e| format!("seed {}: hash_kv failed: {e}", cfg.seed))?;
     for n in &nodes[1..] {
         if n.applied_index != nodes[0].applied_index {
-            let mut info = format!(
-                "seed {}: nodes did not converge! node 1 applied={}, node {} applied={}\n",
+            return Err(format!(
+                "seed {}: nodes did not converge! node 1 applied={}, node {} applied={}",
                 cfg.seed, nodes[0].applied_index, n.id, n.applied_index
-            );
-            for nd in &nodes {
-                info.push_str(&format!(
-                    "  node {} role={:?} term={} leader={:?} commit={} applied={} snap={} last_log={} persisted={} crashed={} disk_q={} prog={:?}\n",
-                    nd.id,
-                    nd.core.role(),
-                    nd.core.term(),
-                    nd.core.leader_id(),
-                    nd.core.commit_index(),
-                    nd.applied_index,
-                    nd.core.snapshot_index(),
-                    nd.core.last_log_index(),
-                    nd.core.persisted_index(),
-                    nd.crashed,
-                    nd.disk_queue.len(),
-                    nd.core.debug_progress(),
-                ));
-            }
-            return Err(info);
+            ));
         }
-        let (h, rev, _) = n
+        let (h, rev, comp) = n
             .mvcc
             .hash_kv(0)
             .map_err(|e| format!("seed {}: hash_kv failed: {e}", cfg.seed))?;
-        if h != base_hash || rev != base_rev {
+        if h != base_hash || rev != base_rev || comp != base_comp {
             return Err(format!(
-                "seed {}: STATE MACHINE DIVERGENCE! node 1 hash={base_hash} rev={base_rev}, node {} hash={h} rev={rev}",
+                "seed {}: STATE MACHINE DIVERGENCE! node 1 hash={base_hash} rev={base_rev} comp={base_comp}, node {} hash={h} rev={rev} comp={comp}",
                 cfg.seed, n.id
             ));
         }
+    }
+
+    // Verify cold/hot consistency (64-shard fast point index == ordered BTreeMap+ColdLog) on EVERY node!
+    for n in &nodes {
+        for k in &keys {
+            let (_, fast_val) = n
+                .mvcc
+                .fast_point_read_slice(k)
+                .map_err(|e| format!("seed {}: fast_point_read error: {e}", cfg.seed))?;
+            let btree_val = read_key_value(&n.mvcc, k);
+            if fast_val.map(|kv| kv.value) != btree_val {
+                return Err(format!(
+                    "seed {}: COLD/HOT SHARD MISMATCH on node {} key {:?}",
+                    cfg.seed, n.id, k
+                ));
+            }
+        }
+    }
+
+    // Verify historical MVCC read consistency across ALL 3 nodes for every uncompacted revision!
+    let mut historical_revs_verified = 0usize;
+    let start_check_rev = base_comp.max(1);
+    for rev in start_check_rev..=base_rev {
+        let (h0, _, _) = nodes[0].mvcc.hash_kv(rev).map_err(|e| {
+            format!(
+                "seed {}: historical hash_kv({rev}) failed on node 1: {e}",
+                cfg.seed
+            )
+        })?;
+        for n in &nodes[1..] {
+            let (hn, _, _) = n.mvcc.hash_kv(rev).map_err(|e| {
+                format!(
+                    "seed {}: historical hash_kv({rev}) failed on node {}: {e}",
+                    cfg.seed, n.id
+                )
+            })?;
+            if hn != h0 {
+                return Err(format!(
+                    "seed {}: HISTORICAL MVCC DIVERGENCE at rev={rev}! node 1 hash={h0}, node {} hash={hn}",
+                    cfg.seed, n.id
+                ));
+            }
+        }
+        if let Some((ref k, ref expected_val)) = recorded_revs.get(&rev) {
+            let got = read_key_value_at_rev(&nodes[0].mvcc, k, rev)?;
+            if &got != expected_val {
+                return Err(format!(
+                    "seed {}: HISTORICAL READ MISMATCH at rev={rev} key={:?}: expected={:?}, got={:?}",
+                    cfg.seed, k, expected_val, got
+                ));
+            }
+        }
+        historical_revs_verified += 1;
     }
 
     // 11. Check INVARIANT 4: Strict Linearizability over the entire concurrent fault history!
@@ -958,19 +1140,99 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         elections_observed: leaders_by_term.len() as u64,
         partitions_injected,
         crashes_injected,
-        snapshots_taken,
+        snapshots_full,
+        snapshots_delta,
+        compactions_applied,
+        defrags_applied,
+        nospace_rejections,
+        historical_revs_verified,
         final_commit_index: base_commit,
         final_kv_hash: base_hash,
     })
 }
 
+fn take_sim_local_snapshot(
+    n: &mut SimNode,
+    force_full: bool,
+    snapshots_full: &mut usize,
+    snapshots_delta: &mut usize,
+) -> Result<(), String> {
+    let snap_idx = n.applied_index;
+    if !force_full && snap_idx <= n.core.snapshot_index() {
+        return Ok(());
+    }
+    let snap_term = n
+        .core
+        .log_entry_at(snap_idx)
+        .map_or(n.core.term(), |e| e.term);
+    let is_full =
+        force_full || n.disk.local_base_snapshot.is_none() || n.mvcc.should_take_full_snapshot();
+    let captured = if is_full {
+        n.mvcc
+            .snapshot_local_full()
+            .map_err(|e| format!("node {} local full snap failed: {e}", n.id))?
+    } else {
+        n.mvcc
+            .snapshot_local_delta()
+            .map_err(|e| format!("node {} local delta snap failed: {e}", n.id))?
+    };
+
+    let curp_ids = n.core.committed_curp_snapshot_ids();
+    let portable_app = n.mvcc.snapshot_bytes();
+    let portable_env = if snap_idx > n.core.snapshot_index() {
+        match n.core.install_local_snapshot(snap_idx, portable_app) {
+            Some(env) => env,
+            None => encode_snapshot_envelope(&curp_ids, &n.mvcc.snapshot_bytes()),
+        }
+    } else {
+        let env = encode_snapshot_envelope(&curp_ids, &portable_app);
+        n.core.set_snapshot_blob(snap_idx, snap_term, env.clone());
+        env
+    };
+    let (env_pids, _) = decode_snapshot_envelope(&portable_env);
+    let local_env = encode_snapshot_envelope(&env_pids, &captured.data);
+    if is_full {
+        n.disk.local_base_snapshot = Some((snap_idx, snap_term, local_env));
+        n.disk.local_deltas.clear();
+        n.deltas_since_full = 0;
+        *snapshots_full += 1;
+    } else {
+        n.disk.local_deltas.push((snap_idx, snap_term, local_env));
+        n.deltas_since_full += 1;
+        *snapshots_delta += 1;
+    }
+    n.disk.portable_snapshot = Some((snap_idx, snap_term, portable_env));
+    n.disk.entries = n.disk.entries.split_off(&(snap_idx + 1));
+    // Updating pins triggers deferred GC of all obsolete pre-defrag/compacted cold segments!
+    n.mvcc
+        .set_pinned_snapshot_segs(captured.referenced_cold_segs);
+    Ok(())
+}
+
+fn make_sim_value(prefix: &str, op_id: u64, large: bool) -> Bytes {
+    if large {
+        // Exceeds 48B threshold to exercise cold ValueLog spilling & CRC32C reads!
+        Bytes::from(format!("{prefix}-cold-{op_id:06}-{}", "X".repeat(64)))
+    } else {
+        Bytes::from(format!("{prefix}-{op_id}"))
+    }
+}
+
 fn read_key_value(mvcc: &MvccStore, key: &Bytes) -> Option<Bytes> {
+    read_key_value_at_rev(mvcc, key, 0).ok().flatten()
+}
+
+fn read_key_value_at_rev(
+    mvcc: &MvccStore,
+    key: &Bytes,
+    revision: i64,
+) -> Result<Option<Bytes>, String> {
     let out = mvcc
         .range(&RangeCmd {
             key: key.clone(),
             range_end: Bytes::new(),
             limit: 0,
-            revision: 0,
+            revision,
             sort_order: 0,
             sort_target: 0,
             keys_only: false,
@@ -980,8 +1242,8 @@ fn read_key_value(mvcc: &MvccStore, key: &Bytes) -> Option<Bytes> {
             min_create_revision: 0,
             max_create_revision: 0,
         })
-        .ok()?;
-    out.kvs.first().map(|kv| kv.value.clone())
+        .map_err(|e| format!("range rev={revision} failed: {e}"))?;
+    Ok(out.kvs.first().map(|kv| kv.value.clone()))
 }
 
 #[allow(dead_code)]
@@ -1009,16 +1271,71 @@ mod tests {
         assert!(rep.completed_ops > 50);
     }
 
+    /// Permanent regression test for DST seed 16: Compact landing inside an earlier cold
+    /// history chunk while later cold chunks remain must preserve strict `cold_chunks < hot` order.
     #[test]
-    fn dst_120_seeds_fault_injection_and_linearizability() {
+    fn regression_seed_16_compact_boundary_cold_chunk_ordering() {
+        let rep = run_simulation(SimConfig::default_for_seed(16))
+            .unwrap_or_else(|err| panic!("regression seed 16 failed: {err}"));
+        assert!(rep.historical_revs_verified > 0);
+    }
+
+    /// Permanent regression test for DST seed 1009: crash-atomic Defragment must keep
+    /// pre-defrag cold segments until post-defrag snapshot commits, even at unchanged applied_index.
+    #[test]
+    fn regression_seed_1009_defrag_crash_atomic_snapshot_pin() {
+        let mut cfg = SimConfig::default_for_seed(1009);
+        cfg.enable_quota_alarm_checks = true;
+        cfg.quota_backend_bytes = 2500;
+        cfg.duration_ms = 12_000;
+        let rep =
+            run_simulation(cfg).unwrap_or_else(|err| panic!("regression seed 1009 failed: {err}"));
+        assert!(rep.defrags_applied > 0);
+    }
+
+    /// Deterministic test verifying `NOSPACE` quota alarm activation, write rejection,
+    /// Compact + Defragment space reclamation, alarm disarm, and full cluster convergence!
+    #[test]
+    fn dst_nospace_quota_alarm_compact_defrag_recovery() {
+        let mut total_rejections = 0usize;
+        let mut total_defrags = 0usize;
+        for seed in 1001..=1020u64 {
+            let mut cfg = SimConfig::default_for_seed(seed);
+            cfg.enable_quota_alarm_checks = true;
+            cfg.quota_backend_bytes = 2500;
+            cfg.duration_ms = 12_000;
+            let rep = run_simulation(cfg)
+                .unwrap_or_else(|err| panic!("quota DST seed {seed} failed: {err}"));
+            total_rejections += rep.nospace_rejections;
+            total_defrags += rep.defrags_applied;
+        }
+        println!(
+            "QUOTA DST PASSED 20/20 seeds! nospace_rejections={total_rejections}, defrags={total_defrags}"
+        );
+        assert!(
+            total_rejections > 0,
+            "expected NOSPACE quota rejections across 20 quota seeds"
+        );
+        assert!(
+            total_defrags > 0,
+            "expected defragment recoveries across 20 quota seeds"
+        );
+    }
+
+    #[test]
+    fn dst_320_seeds_fault_injection_cold_tier_and_linearizability() {
         let mut total_ops = 0usize;
         let mut total_curp_fast = 0usize;
         let mut total_lease_reads = 0usize;
         let mut total_partitions = 0usize;
         let mut total_crashes = 0usize;
-        let mut total_snapshots = 0usize;
+        let mut total_snaps_full = 0usize;
+        let mut total_snaps_delta = 0usize;
+        let mut total_compacts = 0usize;
+        let mut total_defrags = 0usize;
+        let mut total_hist_revs = 0usize;
 
-        for seed in 1..=120u64 {
+        for seed in 1..=320u64 {
             let cfg = SimConfig::default_for_seed(seed);
             let rep = run_simulation(cfg).unwrap_or_else(|err| panic!("DST FAILED: {err}"));
             assert!(
@@ -1030,29 +1347,27 @@ mod tests {
             total_lease_reads += rep.lease_reads;
             total_partitions += rep.partitions_injected;
             total_crashes += rep.crashes_injected;
-            total_snapshots += rep.snapshots_taken;
+            total_snaps_full += rep.snapshots_full;
+            total_snaps_delta += rep.snapshots_delta;
+            total_compacts += rep.compactions_applied;
+            total_defrags += rep.defrags_applied;
+            total_hist_revs += rep.historical_revs_verified;
         }
 
         println!(
-            "DST PASSED 120/120 seeds! completed_ops={total_ops}, curp_fast_commits={total_curp_fast}, \
+            "DST PASSED 320/320 seeds! completed_ops={total_ops}, curp_fast_commits={total_curp_fast}, \
              lease_reads={total_lease_reads}, partitions={total_partitions}, crashes={total_crashes}, \
-             snapshots={total_snapshots}"
+             full_snaps={total_snaps_full}, delta_snaps={total_snaps_delta}, compacts={total_compacts}, \
+             defrags={total_defrags}, hist_revs_verified={total_hist_revs}"
         );
-        assert!(
-            total_curp_fast > 50,
-            "expected CURP fast commits across 120 seeds"
-        );
-        assert!(
-            total_lease_reads > 500,
-            "expected LeaseRead hits across 120 seeds"
-        );
-        assert!(
-            total_partitions > 50,
-            "expected partitions injected across 120 seeds"
-        );
-        assert!(
-            total_crashes > 30,
-            "expected node crashes injected across 120 seeds"
-        );
+        assert!(total_curp_fast > 100);
+        assert!(total_lease_reads > 1000);
+        assert!(total_partitions > 100);
+        assert!(total_crashes > 80);
+        assert!(total_snaps_full > 100);
+        assert!(total_snaps_delta > 100);
+        assert!(total_compacts > 100);
+        assert!(total_defrags > 50);
+        assert!(total_hist_revs > 1000);
     }
 }

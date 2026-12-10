@@ -6,15 +6,88 @@ use crate::error::{MvccError, Result};
 use crate::key_range::KeyRange;
 use crate::store::{MvccEvent, StoredKv};
 
+/// Alarm type matching `etcdserverpb.AlarmType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum AlarmType {
+    None = 0,
+    NoSpace = 1,
+    Corrupt = 2,
+}
+
+impl AlarmType {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::NoSpace,
+            2 => Self::Corrupt,
+            _ => Self::None,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::NoSpace,
+            2 => Self::Corrupt,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Alarm action matching `etcdserverpb.AlarmRequest.AlarmAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AlarmAction {
+    Get = 0,
+    Activate = 1,
+    Deactivate = 2,
+}
+
+impl AlarmAction {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::Activate,
+            2 => Self::Deactivate,
+            _ => Self::Get,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Activate,
+            2 => Self::Deactivate,
+            _ => Self::Get,
+        }
+    }
+}
+
+/// Active alarm associated with a cluster member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AlarmMember {
+    pub member_id: u64,
+    pub alarm: AlarmType,
+}
+
 /// Deterministic replicated state machine command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateMachineCommand {
     Put(PutCmd),
     DeleteRange(DeleteRangeCmd),
     Txn(TxnCmd),
-    Compact { revision: i64 },
-    LeaseGrant { id: i64, ttl: i64 },
-    LeaseRevoke { id: i64 },
+    Compact {
+        revision: i64,
+    },
+    LeaseGrant {
+        id: i64,
+        ttl: i64,
+    },
+    LeaseRevoke {
+        id: i64,
+    },
+    Alarm {
+        action: AlarmAction,
+        member_id: u64,
+        alarm: AlarmType,
+    },
     Noop,
 }
 
@@ -145,6 +218,32 @@ impl RangeCmd {
 }
 
 impl TxnCmd {
+    /// Returns true if every branch (including nested txns) contains only `Range` operations.
+    pub fn is_readonly(&self) -> bool {
+        fn ops_readonly(ops: &[TxnOp]) -> bool {
+            ops.iter().all(|op| match op {
+                TxnOp::Range(_) => true,
+                TxnOp::Txn(nested) => nested.is_readonly(),
+                TxnOp::Put(_) | TxnOp::DeleteRange(_) => false,
+            })
+        }
+        ops_readonly(&self.success) && ops_readonly(&self.failure)
+    }
+
+    /// Estimated write cost in bytes for backend space quota enforcement (matching etcd `costTxn`).
+    pub fn estimated_write_bytes(&self) -> usize {
+        fn ops_cost(ops: &[TxnOp]) -> usize {
+            ops.iter()
+                .map(|op| match op {
+                    TxnOp::Put(p) => 256 + p.key.len() + p.value.len(),
+                    TxnOp::Txn(nested) => nested.estimated_write_bytes(),
+                    TxnOp::Range(_) | TxnOp::DeleteRange(_) => 0,
+                })
+                .sum()
+        }
+        ops_cost(&self.success).max(ops_cost(&self.failure))
+    }
+
     pub fn from_proto(req: etcdserverpb::TxnRequest) -> Self {
         let compare = req
             .compare
@@ -221,7 +320,10 @@ impl StateMachineCommand {
                 out.push(KeyRange::from_etcd(d.key.clone(), d.range_end.clone()));
             }
             Self::Txn(t) => collect_txn_ranges(t, &mut out),
-            Self::Compact { .. } | Self::LeaseGrant { .. } | Self::LeaseRevoke { .. } => {
+            Self::Compact { .. }
+            | Self::LeaseGrant { .. }
+            | Self::LeaseRevoke { .. }
+            | Self::Alarm { .. } => {
                 out.push(KeyRange::all());
             }
             Self::Noop => {}
@@ -264,6 +366,16 @@ impl StateMachineCommand {
                 buf.put_u8(6);
                 buf.put_i64_le(*id);
             }
+            Self::Alarm {
+                action,
+                member_id,
+                alarm,
+            } => {
+                buf.put_u8(7);
+                buf.put_u8(*action as u8);
+                buf.put_u64_le(*member_id);
+                buf.put_u8(*alarm as u8);
+            }
         }
     }
 
@@ -283,6 +395,16 @@ impl StateMachineCommand {
                 ttl: cur.get_i64()?,
             }),
             6 => Ok(Self::LeaseRevoke { id: cur.get_i64()? }),
+            7 => {
+                let action = AlarmAction::from_u8(cur.get_u8()?);
+                let member_id = cur.get_i64()? as u64;
+                let alarm = AlarmType::from_u8(cur.get_u8()?);
+                Ok(Self::Alarm {
+                    action,
+                    member_id,
+                    alarm,
+                })
+            }
             other => Err(MvccError::Codec(format!("unknown command tag {other}"))),
         }
     }
@@ -598,10 +720,24 @@ pub enum CommandResult {
     Put(PutOutput),
     DeleteRange(DeleteRangeOutput),
     Txn(TxnOutput),
-    Compact { revision: i64 },
-    LeaseGrant { id: i64, ttl: i64, revision: i64 },
-    LeaseRevoke { revision: i64 },
-    Noop { revision: i64 },
+    Compact {
+        revision: i64,
+    },
+    LeaseGrant {
+        id: i64,
+        ttl: i64,
+        revision: i64,
+    },
+    LeaseRevoke {
+        revision: i64,
+    },
+    Alarm {
+        revision: i64,
+        alarms: Vec<AlarmMember>,
+    },
+    Noop {
+        revision: i64,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -109,6 +109,15 @@ enum BenchCmd {
         #[arg(long, default_value_t = 40)]
         ops_per_client: usize,
     },
+    /// Verify >4 MiB large-object Put / Linearizable Get / Delete round-trip across cluster nodes.
+    LargeKv {
+        /// Value size in bytes (default 5 MiB).
+        #[arg(long, default_value_t = 5 * 1024 * 1024)]
+        size_bytes: usize,
+        /// Key to write, verify, and delete.
+        #[arg(long, default_value = "large/obj/5m")]
+        key: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -727,6 +736,69 @@ async fn main() -> anyhow::Result<()> {
             let label = format!("wan-{mode}-{}ms-rtt", one_way_ms * 2);
             let s = build_summary(&label, &total, errors.load(Ordering::Relaxed), elapsed, fp);
             print_summary(&s, cli.json);
+        }
+        BenchCmd::LargeKv { size_bytes, key } => {
+            let pool = connect_pool(&endpoints, endpoints.len().max(1)).await?;
+            let max_msg = (size_bytes * 2).max(64 * 1024 * 1024);
+            let put_idx = if pool.len() > 1 { 1 } else { 0 };
+            let get_idx = if pool.len() > 2 { 2 } else { 0 };
+
+            let mut payload = Vec::with_capacity(size_bytes);
+            for i in 0..size_bytes {
+                payload.push(((i.wrapping_mul(31) ^ (i >> 8)) & 0xFF) as u8);
+            }
+            let payload_bytes = Bytes::from(payload);
+
+            let mut put_kv = KvClient::new(pool[put_idx].clone())
+                .max_encoding_message_size(max_msg)
+                .max_decoding_message_size(max_msg);
+            let put_resp = put_kv
+                .put(etcdserverpb::PutRequest {
+                    key: Bytes::from(key.clone()),
+                    value: payload_bytes.clone(),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            let put_rev = put_resp.header.as_ref().map_or(0, |h| h.revision);
+
+            let mut get_kv = KvClient::new(pool[get_idx].clone())
+                .max_encoding_message_size(max_msg)
+                .max_decoding_message_size(max_msg);
+            let get_resp = get_kv
+                .range(etcdserverpb::RangeRequest {
+                    key: Bytes::from(key.clone()),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            anyhow::ensure!(
+                get_resp.kvs.len() == 1,
+                "expected 1 kv for large key '{key}', got {}",
+                get_resp.kvs.len()
+            );
+            anyhow::ensure!(
+                get_resp.kvs[0].value == payload_bytes,
+                "large value byte mismatch: expected {} bytes, got {} bytes",
+                payload_bytes.len(),
+                get_resp.kvs[0].value.len()
+            );
+
+            let mut del_kv = KvClient::new(pool[0].clone())
+                .max_encoding_message_size(max_msg)
+                .max_decoding_message_size(max_msg);
+            let del_resp = del_kv
+                .delete_range(etcdserverpb::DeleteRangeRequest {
+                    key: Bytes::from(key.clone()),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            anyhow::ensure!(del_resp.deleted == 1, "expected deleted=1 for '{key}'");
+            println!(
+                "[large-kv] OK key={key} size={} bytes rev={put_rev} put_ep={} get_ep={}",
+                size_bytes, endpoints[put_idx], endpoints[get_idx]
+            );
         }
     }
 

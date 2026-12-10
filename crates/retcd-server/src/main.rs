@@ -6,6 +6,12 @@ use retcd_server::{run_server, ServerConfig};
 use retcd_storage::SyncMode;
 use tokio::sync::watch;
 
+/// High-performance mimalloc global allocator with aggressive OS page return
+/// (`MADV_FREE_REUSABLE` on macOS Darwin), ensuring RSS immediately drops after
+/// MVCC Compaction & cold-tier spilling instead of lingering in system heap arenas.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "retcd",
@@ -36,7 +42,7 @@ struct Args {
     #[arg(long)]
     metrics_addr: Option<SocketAddr>,
 
-    /// Data directory for WAL segments and snapshots.
+    /// Data directory for WAL segments, cold ValueLog, and snapshots.
     #[arg(long, default_value = "./retcd-data")]
     data_dir: PathBuf,
 
@@ -64,8 +70,8 @@ struct Args {
     #[arg(long, default_value_t = 50)]
     heartbeat_interval_ms: u64,
 
-    /// Trigger background snapshot & WAL purge every N applied Raft entries (0 disables).
-    #[arg(long, default_value_t = 100_000)]
+    /// Trigger staggered background incremental snapshot & WAL purge every N applied Raft entries (0 disables).
+    #[arg(long, default_value_t = 25_000)]
     snapshot_entries: u64,
 
     /// Enable 0-RTT monotonic-clock LeaseRead on the leader.
@@ -75,6 +81,26 @@ struct Args {
     /// Artificial one-way latency injected on peer TCP links (ms) for WAN benchmarks.
     #[arg(long, default_value_t = 0)]
     peer_latency_ms: u64,
+
+    /// Backend storage space quota in bytes (default 2 GiB; 0 uses default; <0 disables).
+    #[arg(long, default_value_t = 2 * 1024 * 1024 * 1024)]
+    quota_backend_bytes: i64,
+
+    /// Bounded LRU cache budget in MiB for cold ValueLog reads.
+    #[arg(long, default_value_t = 4)]
+    cold_cache_mib: usize,
+
+    /// Cold ValueLog segment size in MiB.
+    #[arg(long, default_value_t = 16)]
+    cold_segment_mib: u32,
+
+    /// Rate limit in MiB/s for background snapshot writes (0 disables).
+    #[arg(long, default_value_t = 16)]
+    snapshot_rate_mib: u64,
+
+    /// Periodic interval (seconds) for Watch streams created with `progress_notify = true`.
+    #[arg(long, default_value_t = 10)]
+    watch_progress_notify_interval_secs: u64,
 }
 
 #[tokio::main]
@@ -113,6 +139,11 @@ async fn main() -> anyhow::Result<()> {
         snapshot_entries: args.snapshot_entries,
         lease_read_enabled: args.lease_read,
         peer_latency_ms: args.peer_latency_ms,
+        quota_backend_bytes: args.quota_backend_bytes,
+        cold_cache_bytes: args.cold_cache_mib * 1024 * 1024,
+        cold_segment_bytes: args.cold_segment_mib * 1024 * 1024,
+        snapshot_rate_bytes_per_sec: args.snapshot_rate_mib * 1024 * 1024,
+        watch_progress_notify_interval_secs: args.watch_progress_notify_interval_secs,
     };
 
     let (sd_tx, sd_rx) = watch::channel(false);

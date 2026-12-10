@@ -26,6 +26,11 @@ pub struct ServerMetrics {
     pub raft_is_leader: AtomicU64,
     pub mvcc_revision: AtomicI64,
     pub mvcc_db_size_bytes: AtomicI64,
+    pub mvcc_hot_ram_bytes: AtomicI64,
+    pub mvcc_cold_disk_bytes: AtomicI64,
+    pub mvcc_nospace_alarm: AtomicU64,
+    pub snapshots_full_total: AtomicU64,
+    pub snapshots_delta_total: AtomicU64,
     pub watch_active_watchers: AtomicU64,
     pub watch_events_sent_total: AtomicU64,
 }
@@ -69,6 +74,16 @@ impl ServerMetrics {
              retcd_mvcc_revision {}\n\
              # TYPE retcd_mvcc_db_size_bytes gauge\n\
              retcd_mvcc_db_size_bytes {}\n\
+             # TYPE retcd_mvcc_hot_ram_bytes gauge\n\
+             retcd_mvcc_hot_ram_bytes {}\n\
+             # TYPE retcd_mvcc_cold_disk_bytes gauge\n\
+             retcd_mvcc_cold_disk_bytes {}\n\
+             # TYPE retcd_mvcc_nospace_alarm gauge\n\
+             retcd_mvcc_nospace_alarm {}\n\
+             # TYPE retcd_snapshots_full_total counter\n\
+             retcd_snapshots_full_total {}\n\
+             # TYPE retcd_snapshots_delta_total counter\n\
+             retcd_snapshots_delta_total {}\n\
              # TYPE retcd_wal_fsync_total counter\n\
              retcd_wal_fsync_total {}\n\
              # TYPE retcd_wal_bytes_written_total counter\n\
@@ -96,6 +111,11 @@ impl ServerMetrics {
             self.raft_is_leader.load(Ordering::Relaxed),
             self.mvcc_revision.load(Ordering::Relaxed),
             self.mvcc_db_size_bytes.load(Ordering::Relaxed),
+            self.mvcc_hot_ram_bytes.load(Ordering::Relaxed),
+            self.mvcc_cold_disk_bytes.load(Ordering::Relaxed),
+            self.mvcc_nospace_alarm.load(Ordering::Relaxed),
+            self.snapshots_full_total.load(Ordering::Relaxed),
+            self.snapshots_delta_total.load(Ordering::Relaxed),
             w.fsync_count,
             w.bytes_written,
             (w.total_fsync_ns as f64) / 1e9,

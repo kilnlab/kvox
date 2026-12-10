@@ -92,6 +92,14 @@ impl WatchHub {
         self.events_sent.load(Ordering::Relaxed)
     }
 
+    pub fn alloc_watch_id(&self, requested_id: i64) -> i64 {
+        if requested_id != 0 {
+            requested_id
+        } else {
+            self.next_watch_id.fetch_add(1, Ordering::Relaxed)
+        }
+    }
+
     pub fn register(
         &self,
         requested_id: i64,
@@ -101,11 +109,7 @@ impl WatchHub {
         progress_notify: bool,
         tx: mpsc::Sender<WatchResponse>,
     ) -> Arc<Watcher> {
-        let watch_id = if requested_id != 0 {
-            requested_id
-        } else {
-            self.next_watch_id.fetch_add(1, Ordering::Relaxed)
-        };
+        let watch_id = self.alloc_watch_id(requested_id);
         let watcher = Arc::new(Watcher {
             watch_id,
             range: range.clone(),

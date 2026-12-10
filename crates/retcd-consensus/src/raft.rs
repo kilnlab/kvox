@@ -662,6 +662,11 @@ impl RaftCore {
         self.latest_snapshot = Some((last_index, last_term, enveloped));
     }
 
+    /// Drops any in-memory cached snapshot blob after persistence to keep RAM minimal.
+    pub fn clear_cached_snapshot(&mut self) {
+        self.latest_snapshot = None;
+    }
+
     /// Returns peer IDs that need a snapshot (`next_index <= snapshot_index`) when
     /// `latest_snapshot` is not currently resident in RAM.
     pub fn peers_needing_snapshot(&self) -> Vec<NodeId> {

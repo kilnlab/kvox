@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RETCD="$ROOT/target/release/retcd"
+RETCD_BENCH="$ROOT/target/release/retcd-bench"
 ETCDCTL="$ROOT/.tools/etcd/etcdctl"
 TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/retcd-compat.XXXXXX")"
 PIDS=()
@@ -15,9 +16,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -x "$RETCD" ]]; then
-  echo "Building retcd release binary..."
-  cargo build --release --bin retcd
+if [[ ! -x "$RETCD" || ! -x "$RETCD_BENCH" ]]; then
+  echo "Building retcd and retcd-bench release binaries..."
+  cargo build --release --bin retcd --bin retcd-bench
 fi
 if [[ ! -x "$ETCDCTL" ]]; then
   echo "ERROR: $ETCDCTL not found" >&2
@@ -191,5 +192,62 @@ start_node 3
 sleep 1.2
 RECOVERED=$("$ETCDCTL" --endpoints=127.0.0.1:24203 get durable/after-crash --consistency=s --print-value-only)
 [[ "$RECOVERED" == "survived" ]] || { echo "FAIL: node 3 did not recover durable key, got '$RECOVERED'"; exit 1; }
+
+echo "=== 9. Large Object (>4 MiB) and Quota NOSPACE + Compact/Defrag Auto-Disarm ==="
+# Large 5 MiB value round-trip (verifies RFC 7540 HTTP/2 flow control + ColdLog across follower->leader->follower;
+# etcdctl client hardcodes a 2 MiB send cap, so we use tonic KvClient via retcd-bench with 64 MiB limit).
+"$RETCD_BENCH" --endpoints="$EPS" large-kv --size-bytes=5242880 --key="big/5m"
+
+# Verify --quota-backend-bytes triggers NOSPACE Alarm, rejects Puts, and Compact + Defrag auto-disarms!
+for p in "${PIDS[@]:-}"; do
+  kill -9 "$p" 2>/dev/null || true
+  wait "$p" 2>/dev/null || true
+done
+PIDS=()
+
+Q_PEERS="1=127.0.0.1:24401|127.0.0.1:24501,2=127.0.0.1:24402|127.0.0.1:24502,3=127.0.0.1:24403|127.0.0.1:24503"
+Q_EPS="127.0.0.1:24501,127.0.0.1:24502,127.0.0.1:24503"
+for id in 1 2 3; do
+  "$RETCD" \
+    --id "$id" \
+    --listen-peer-addr "127.0.0.1:$((24400 + id))" \
+    --listen-client-addr "127.0.0.1:$((24500 + id))" \
+    --data-dir "$TMPDIR/qnode${id}" \
+    --peers "$Q_PEERS" \
+    --wal-sync-mode full \
+    --quota-backend-bytes 131072 \
+    --cold-segment-mib 1 \
+    >"$TMPDIR/qnode${id}.log" 2>&1 &
+  PIDS[$id]=$!
+done
+for _ in $(seq 1 50); do
+  if "$ETCDCTL" --endpoints="$Q_EPS" endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# Fill beyond 128 KiB quota with 24 KiB values (spilled straight to ColdLog!)
+Q_PAYLOAD=$(python3 -c "print('Q' * 24576)")
+GOT_NOSPACE=0
+for i in $(seq 1 12); do
+  OUT=$("$ETCDCTL" --endpoints="$Q_EPS" put "quota/k" "$Q_PAYLOAD" 2>&1 || true)
+  if echo "$OUT" | grep -q "database space exceeded"; then
+    GOT_NOSPACE=1
+    break
+  fi
+done
+[[ "$GOT_NOSPACE" == "1" ]] || { echo "FAIL: expected NOSPACE error under 128 KiB quota"; exit 1; }
+"$ETCDCTL" --endpoints="$Q_EPS" alarm list | grep -q "NOSPACE" || { echo "FAIL: alarm list missing NOSPACE"; exit 1; }
+
+# Delete + Compact + Defragment across cluster -> must auto-disarm NOSPACE!
+"$ETCDCTL" --endpoints="$Q_EPS" del quota/k >/dev/null
+Q_REV=$("$ETCDCTL" --endpoints=127.0.0.1:24501 endpoint status --write-out=json | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['Status']['header']['revision'])")
+"$ETCDCTL" --endpoints="$Q_EPS" compact "$Q_REV" --physical >/dev/null
+"$ETCDCTL" --endpoints="$Q_EPS" defrag >/dev/null
+ALARMS_AFTER=$("$ETCDCTL" --endpoints="$Q_EPS" alarm list)
+[[ -z "$ALARMS_AFTER" ]] || { echo "FAIL: expected NOSPACE auto-disarm after Compact+Defrag, got: $ALARMS_AFTER"; exit 1; }
+"$ETCDCTL" --endpoints="$Q_EPS" put quota/recovered "ok" >/dev/null
+[[ "$("$ETCDCTL" --endpoints="$Q_EPS" get quota/recovered --print-value-only)" == "ok" ]]
 
 echo "=== ALL REAL etcdctl COMPATIBILITY TESTS PASSED 100%! ==="

@@ -131,5 +131,38 @@ Before writing code, we audited stock **`etcd v3.7.4`** source (`server/storage/
 6. **Hard Engineering Gates**:
    - `cargo fmt --all -- --check` == 0 diff
    - `cargo clippy --workspace --all-targets -- -D warnings` == 0 warnings
-   - `#![deny(unsafe_code)]` workspace-wide (only one tiny isolated `retcd-storage/src/fsync.rs` module allowed `unsafe` for `libc::fcntl(F_FULLFSYNC)` / `F_PREALLOCATE` with explicit safety invariants and unit tests)
+   - `#![deny(unsafe_code)]` workspace-wide (only one tiny isolated `retcd-storage/src/fsync.rs` module allowed `unsafe` for `libc::fcntl(F_FULLFSYNC)` / `F_PREALLOCATE` / `F_NOCACHE` with explicit safety invariants and unit tests)
    - Zero `unwrap()`/`expect()` on request hot paths; `thiserror` typed error hierarchy; `tracing` logs; Prometheus `/metrics`; graceful shutdown.
+
+---
+
+## 7. v0.2 Architecture Evolution: Production Storage Tiering, Tail-Latency Elimination & Kubernetes Compatibility
+
+After v0.1 proved ~1M QPS linearizable reads and 3x+ write throughput under strict `F_FULLFSYNC`, empirical profiling exposed three production-readiness gaps: (1) ~822 MB–1.1 GB 3-node RSS after ~650k uncompacted writes, (2) 84–196 ms `p999` write latency spikes during simultaneous snapshots and WAL rotations, and (3) untested compatibility with a real Kubernetes `kube-apiserver`. v0.2 resolves all three without relaxing `F_FULLFSYNC` durability or regressing hot-path throughput.
+
+### 7.1 Cold/Hot Hybrid MVCC Engine & Memory Ceiling Control
+1. **Segmented CRC32C Cold Value & History Log (`retcd-storage/src/cold_log.rs`)**:
+   - Abstracts cold storage behind `ColdBackend` (`DiskColdLog` in production, `MemColdLog` with unsynced crash-loss simulation in `retcd-sim`).
+   - **Zero-syscall foreground `append()`**: Appends purely into a 256 KiB userspace buffer; a dedicated `retcd-cold-flush` thread asynchronously writes rotated buffers to 16 MiB `.vlog` files with `F_NOCACHE` + `IoPacer` WAL-gap pacing. Reads check LRU cache -> active buffer -> in-flight queue -> lock-free positional `pread` + hardware CRC32C in strict causal order.
+   - **Lock-free `sync()`**: Hands off the active tail in <5 µs, drains the flusher, and on macOS APFS uses POSIX `fsync` on prefix dirty segments followed by a single final `F_FULLFSYNC` barrier so every dirty cold segment is persisted to NAND before any snapshot references it without stalling foreground `apply_batch()`.
+2. **Tiered `MvccStore` (`retcd-mvcc/src/store.rs`)**:
+   - Retains the 64-shard Seqlock point-lookup map (`HotPointEntry::{Inline, Cold}`) so small latest-revision `Range` reads stay ~970k QPS while large values (> 4 KiB) spill directly to `ColdBackend` without bloating RAM.
+   - Detaches small values from parent network buffers and reuses canonical key `Bytes` on overwrite, preventing follower `AppendEntries` frames from pinning multi-kilobyte slabs.
+   - Spills per-key historical versions beyond `hot_history_spill_len = 12` into compact `ColdChunkMeta` records and spills `rev_events` in blocks of 256 revisions into `RevBlockMeta` records (`hot_ram_bytes` drops to ~220 KiB after `Compact`).
+   - `Compact` reads boundary chunks via `read_uncached()` and evicts the cold LRU cache (`clear_cache()`), preventing compaction from populating 3 × cache budget with dead historical data.
+3. **Allocator & Quota Enforcement (`mimalloc`, `--quota-backend-bytes`, `NOSPACE`)**:
+   - Integrated `mimalloc` as `#[global_allocator]` in `retcd-server` (preserving workspace-wide `#![deny(unsafe_code)]`) for aggressive OS page purging.
+   - Implemented `--quota-backend-bytes` (default 2 GiB) aligned with etcd `Alarm` RPCs (`AlarmType::NoSpace`), write rejection (`ResourceExhausted: etcdserver: mvcc: database space exceeded`) on `Put`/`Txn`/`LeaseGrant`, and automatic `NOSPACE` disarming once `Compact` + crash-atomic two-phase `Defragment` (`defragment_rewrite` -> full local snapshot -> `set_pinned_snapshot_segs` GC) brings storage below quota.
+
+### 7.2 Non-Blocking Incremental Snapshots & `p999` Spike Elimination
+1. **MVCC-Pinned Micro-Batch Full+Delta Snapshots (`MVC2` / `MVD2`)**:
+   - Captures `inner.keys` in 256-key micro-batches (<30 µs read-lock grabs) pinned at `snapshot_pin_rev` so concurrent `Compact` never destroys versions needed by an in-flight snapshot.
+   - Incremental `Delta` snapshots serialize only keys dirty since the previous snapshot (~200–400 KiB), chaining up to 16 deltas onto a `Full` base (`SnapshotStore::load_latest_chain()`).
+2. **Staggered Scheduling & `IoPacer` Barrier Spacing**:
+   - Per-node staggered snapshot thresholds (`slot = (node_id - 1) % num_peers`, default `--snapshot-entries=25000`, keeping `RaftLog`'s `VecDeque` strictly under the $2^{15}$ = 32,768 allocation cliff) prevent co-located nodes from snapshotting simultaneously while capping in-memory `RaftLog` size.
+   - `SnapshotStore::save_paced()` writes with `F_NOCACHE` in 64 KiB rate-limited chunks (`--snapshot-rate-mib=16`), spaces background `F_FULLFSYNC` barriers with a 30 ms WAL-busy breather + `IoPacer::wait_for_background_sync_slot`, and `Wal` staggers background `.wal.prep` preallocation (40%/55%/70%) and unlinks purged WAL segments off the WAL I/O thread.
+
+### 7.3 Kubernetes `kube-apiserver` v1.37 Compatibility & Verification
+- Audited `.tools/etcd-src` (`v3.7.4`) and aligned all `kube-apiserver` dependencies: exact `rpctypes` gRPC status codes and error messages, HTTP/1.1 `/health`/`/livez`/`/readyz`/`/version`/`/metrics` demuxing on the client port, full RFC 7540 outbound/inbound HTTP/2 flow control (`H2FlowState` with continuous drain loop and per-stream `WINDOW_UPDATE` supporting >4 MiB objects), `Watch` (`ProgressNotify`, `Compacted` with unique `watch_id`, `PrevKV`, `Filters`, `Fragment`), `Range` pagination (`limit`+`more`+`count`), `Txn` (`Compare_VALUE` on missing key = `false`, nested pre-txn compare evaluation, 0-RTT read-only `Txn` fast path), `Maintenance.Defragment`, and `Alarm`.
+- Expanded `retcd-sim` DST to **340 random seeds** (320 fault-injection cold-tier + snapshot-chain + historical-MVCC-read seeds + 20 `NOSPACE` quota/compact/defrag recovery seeds, plus permanent regression tests for Seed 16 cold-chunk compact boundary ordering and Seed 1009 crash-atomic defrag snapshot pinning) — 0 violations.
+- Added `scripts/test-k8s-apiserver.sh` (`make k8s`) verifying real `kube-apiserver v1.37.0` E2E functionality and head-to-head K8s API performance against 3-node stock `etcd v3.7.4`.

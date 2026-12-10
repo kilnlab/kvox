@@ -164,6 +164,9 @@ impl RaftLog {
         for _ in 0..drop_count {
             self.entries.pop_front();
         }
+        if self.entries.capacity() > self.entries.len().saturating_mul(2).max(2048) {
+            self.entries.shrink_to_fit();
+        }
         self.snapshot_index = compact_index;
         self.snapshot_term = term;
     }

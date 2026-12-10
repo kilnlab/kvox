@@ -1,4 +1,6 @@
-//! Zero-allocation, lock-free, connection-owned HTTP/2 + gRPC server.
+//! Zero-allocation, lock-free, connection-owned HTTP/2 + gRPC server (with HTTP/1.1
+//! `/health`, `/version`, `/metrics` multiplexing on the client port and full RFC 7540
+//! flow control for multi-MiB Kubernetes objects).
 //!
 //! Eliminates `tonic`/`hyper`/`axum`/`h2` cross-thread mutex contention and per-frame
 //! `writev` syscalls:
@@ -6,11 +8,14 @@
 //! - Single-key latest `KV/Range` requests execute **completely inline** on the connection task
 //!   with zero heap allocations, zero `tokio::spawn`, zero `HeaderMap`, and direct protobuf encoding.
 //! - All ready responses (both inline `Range` and completed async `Put`/`Txn`/stream frames) are
-//!   coalesced into a single batched `write_all` syscall per loop turn.
+//!   coalesced into a single batched `write_all` syscall per loop turn while strictly respecting
+//!   HTTP/2 connection & per-stream flow-control windows.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use prost::Message;
@@ -31,7 +36,7 @@ use tokio::sync::{mpsc, watch as tokio_watch};
 use tokio_stream::StreamExt;
 use tonic::{Request, Status};
 
-use crate::grpc::GrpcService;
+use crate::grpc::{map_node_err, GrpcService, ETCD_COMPAT_VERSION};
 use crate::hpack::{
     encode_grpc_error_headers, HpackDecoder, RpcMethod, GRPC_OK_TRAILERS, GRPC_RESP_HEADERS,
 };
@@ -56,10 +61,12 @@ const FLAG_END_HEADERS: u8 = 0x04;
 const FLAG_PADDED: u8 = 0x08;
 const FLAG_PRIORITY: u8 = 0x20;
 
-const INITIAL_RECV_WINDOW: u32 = 4 * 1024 * 1024;
-const CONN_WINDOW_INC: u32 = 16 * 1024 * 1024;
+const INITIAL_RECV_WINDOW: u32 = 16 * 1024 * 1024; // 16 MiB per stream (supports >4MiB K8s objects!)
+const CONN_WINDOW_INC: u32 = 32 * 1024 * 1024; // 32 MiB connection window
+const WATCH_FRAGMENT_BYTES: usize = 1_500_000; // Split large watch responses when `fragment = true`
+const MAX_FORWARD_MSG_BYTES: usize = 64 * 1024 * 1024;
 
-/// Serves gRPC over HTTP/2 on `listen_addr` until `shutdown` fires.
+/// Serves gRPC over HTTP/2 (plus HTTP/1.1 `/health`, `/version`, `/metrics`) on `listen_addr`.
 pub async fn serve_h2_grpc(
     listen_addr: SocketAddr,
     node: Arc<RetcdNode>,
@@ -132,16 +139,313 @@ struct ActiveStream {
     recv_unacked: u32,
 }
 
+struct PendingOutItem {
+    stream_id: u32,
+    /// Remaining gRPC-framed bytes (5-byte gRPC prefix + protobuf body) to send via DATA frames.
+    remaining: Bytes,
+    /// Optional trailing HEADERS (`END_STREAM`) to emit once `remaining` drains completely.
+    trailers: Option<(u32, String)>,
+}
+
+/// RFC 7540 outbound connection & per-stream flow-control tracker.
+///
+/// Zero-overhead fast path for normal small responses: checks 3 integers and writes directly.
+/// For large (>64 KiB / multi-MiB) responses, chunks DATA frames respecting both peer
+/// `MAX_FRAME_SIZE` and peer flow-control windows, queuing remainders until `WINDOW_UPDATE`.
+struct H2FlowState {
+    peer_conn_window: i64,
+    peer_initial_stream_window: i64,
+    peer_max_frame_size: usize,
+    stream_windows: FxHashMap<u32, i64>,
+    pending: VecDeque<PendingOutItem>,
+}
+
+impl H2FlowState {
+    fn new() -> Self {
+        Self {
+            peer_conn_window: 65_535,
+            peer_initial_stream_window: 65_535,
+            peer_max_frame_size: 16_384,
+            stream_windows: FxHashMap::default(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    fn stream_window(&self, stream_id: u32) -> i64 {
+        if self.stream_windows.is_empty() {
+            return self.peer_initial_stream_window;
+        }
+        self.stream_windows
+            .get(&stream_id)
+            .copied()
+            .unwrap_or(self.peer_initial_stream_window)
+    }
+
+    #[inline]
+    fn has_pending_for(&self, stream_id: u32) -> bool {
+        !self.pending.is_empty() && self.pending.iter().any(|p| p.stream_id == stream_id)
+    }
+
+    #[inline]
+    fn can_send_inline(&self, stream_id: u32, data_len: usize) -> bool {
+        data_len <= self.peer_max_frame_size
+            && self.pending.is_empty()
+            && self.peer_conn_window >= data_len as i64
+            && self.stream_window(stream_id) >= data_len as i64
+    }
+
+    #[inline]
+    fn consume_inline_complete(&mut self, stream_id: u32, data_len: usize) {
+        self.peer_conn_window -= data_len as i64;
+        if !self.stream_windows.is_empty() {
+            self.stream_windows.remove(&stream_id);
+        }
+    }
+
+    fn on_peer_initial_window(&mut self, new_init: i64) {
+        let delta = new_init - self.peer_initial_stream_window;
+        self.peer_initial_stream_window = new_init;
+        for w in self.stream_windows.values_mut() {
+            *w += delta;
+        }
+    }
+
+    fn on_window_update(&mut self, stream_id: u32, inc: u32) {
+        if stream_id == 0 {
+            self.peer_conn_window = self.peer_conn_window.saturating_add(inc as i64);
+        } else {
+            let entry = self
+                .stream_windows
+                .entry(stream_id)
+                .or_insert(self.peer_initial_stream_window);
+            *entry = entry.saturating_add(inc as i64);
+        }
+    }
+
+    fn on_stream_reset(&mut self, stream_id: u32) {
+        self.stream_windows.remove(&stream_id);
+        self.pending.retain(|p| p.stream_id != stream_id);
+    }
+
+    fn send_grpc_payload(
+        &mut self,
+        stream_id: u32,
+        proto_bytes: &[u8],
+        trailers: Option<(u32, String)>,
+        dst: &mut BytesMut,
+    ) {
+        let total = 5 + proto_bytes.len();
+        // Fast path: no backlog on this stream and window covers the entire message.
+        if !self.has_pending_for(stream_id)
+            && self.peer_conn_window >= total as i64
+            && self.stream_window(stream_id) >= total as i64
+        {
+            write_grpc_data_chunked(dst, stream_id, proto_bytes, self.peer_max_frame_size);
+            self.peer_conn_window -= total as i64;
+            if let Some((code, msg)) = trailers {
+                write_trailers(dst, stream_id, code, &msg);
+                self.stream_windows.remove(&stream_id);
+            } else {
+                let sw = self
+                    .stream_windows
+                    .entry(stream_id)
+                    .or_insert(self.peer_initial_stream_window);
+                *sw -= total as i64;
+            }
+            return;
+        }
+
+        // Slow/large path: build gRPC-framed Bytes and queue into flow-controlled sender.
+        let mut framed = BytesMut::with_capacity(total);
+        framed.put_u8(0);
+        framed.put_u32(proto_bytes.len() as u32);
+        framed.put_slice(proto_bytes);
+        self.pending.push_back(PendingOutItem {
+            stream_id,
+            remaining: framed.freeze(),
+            trailers,
+        });
+        self.flush_pending(dst);
+    }
+
+    fn send_stream_end(&mut self, stream_id: u32, code: u32, message: String, dst: &mut BytesMut) {
+        if self.has_pending_for(stream_id) {
+            self.pending.push_back(PendingOutItem {
+                stream_id,
+                remaining: Bytes::new(),
+                trailers: Some((code, message)),
+            });
+            self.flush_pending(dst);
+        } else {
+            write_trailers(dst, stream_id, code, &message);
+            self.stream_windows.remove(&stream_id);
+        }
+    }
+
+    #[inline]
+    fn has_sendable_pending(&self) -> bool {
+        if self.pending.is_empty() {
+            return false;
+        }
+        self.pending.iter().any(|item| {
+            item.remaining.is_empty()
+                || (self.peer_conn_window > 0 && self.stream_window(item.stream_id) > 0)
+        })
+    }
+
+    /// Emits as many queued DATA chunks & trailing HEADERS as current flow-control windows allow.
+    fn flush_pending(&mut self, dst: &mut BytesMut) {
+        let mut rotated = VecDeque::with_capacity(self.pending.len());
+        while let Some(mut item) = self.pending.pop_front() {
+            while !item.remaining.is_empty() {
+                let sw = self.stream_window(item.stream_id);
+                let avail = self.peer_conn_window.min(sw);
+                if avail <= 0 {
+                    break;
+                }
+                let to_send = item
+                    .remaining
+                    .len()
+                    .min(self.peer_max_frame_size)
+                    .min(avail as usize);
+                if to_send == 0 {
+                    break;
+                }
+                let chunk = item.remaining.split_to(to_send);
+                write_frame_header(dst, chunk.len(), FRAME_DATA, 0, item.stream_id);
+                dst.put_slice(&chunk);
+                self.peer_conn_window -= to_send as i64;
+                let entry = self
+                    .stream_windows
+                    .entry(item.stream_id)
+                    .or_insert(self.peer_initial_stream_window);
+                *entry -= to_send as i64;
+                if dst.len() >= 512 * 1024 {
+                    break;
+                }
+            }
+
+            if item.remaining.is_empty() {
+                if let Some((code, msg)) = item.trailers.take() {
+                    write_trailers(dst, item.stream_id, code, &msg);
+                    self.stream_windows.remove(&item.stream_id);
+                }
+            } else {
+                rotated.push_back(item);
+                if self.peer_conn_window <= 0 || dst.len() >= 512 * 1024 {
+                    // Preserve FIFO ordering of remaining items.
+                    while let Some(rest) = self.pending.pop_front() {
+                        rotated.push_back(rest);
+                    }
+                    break;
+                }
+            }
+        }
+        self.pending = rotated;
+    }
+}
+
+async fn flush_write_buf(
+    tcp: &mut TcpStream,
+    write_buf: &mut BytesMut,
+    flow: &mut H2FlowState,
+) -> std::io::Result<()> {
+    loop {
+        if !write_buf.is_empty() {
+            tcp.write_all(write_buf).await?;
+            write_buf.clear();
+        }
+        if !flow.has_sendable_pending() {
+            break;
+        }
+        flow.flush_pending(write_buf);
+        if write_buf.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Handles HTTP/1.1 probes (`/health`, `/livez`, `/readyz`, `/version`, `/metrics`) on the
+/// client port so `kube-apiserver` health checks work out of the box without interfering
+/// with HTTP/2 gRPC connections.
+async fn handle_http1_request(
+    mut tcp: TcpStream,
+    first4: [u8; 4],
+    node: &RetcdNode,
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(1024);
+    buf.extend_from_slice(&first4);
+    let mut tmp = [0u8; 1024];
+    let n = tokio::time::timeout(Duration::from_millis(500), tcp.read(&mut tmp))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0);
+    buf.extend_from_slice(&tmp[..n]);
+    let req = String::from_utf8_lossy(&buf);
+    let path = req
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+    let path_clean = path.split('?').next().unwrap_or(path);
+
+    let (status, content_type, body) = match path_clean {
+        "/health" => {
+            if node.leader_id().is_some() {
+                (
+                    "200 OK",
+                    "application/json",
+                    "{\"health\":\"true\",\"reason\":\"\"}\n".to_string(),
+                )
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "application/json",
+                    "{\"health\":\"false\",\"reason\":\"no leader\"}\n".to_string(),
+                )
+            }
+        }
+        "/livez" | "/readyz" => ("200 OK", "text/plain", "ok\n".to_string()),
+        "/version" => (
+            "200 OK",
+            "application/json",
+            format!(
+                "{{\"etcdserver\":\"{ETCD_COMPAT_VERSION}\",\"etcdcluster\":\"3.7.0\",\"storage\":\"3.7.0\"}}\n"
+            ),
+        ),
+        "/metrics" => (
+            "200 OK",
+            "text/plain; version=0.0.4",
+            node.metrics.render_prometheus(&node.wal_metrics),
+        ),
+        _ => ("404 Not Found", "text/plain", "404 page not found\n".to_string()),
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = tcp.write_all(resp.as_bytes()).await;
+    Ok(())
+}
+
 async fn handle_connection(
     mut tcp: TcpStream,
     node: Arc<RetcdNode>,
     svc: GrpcService,
     mut shutdown: tokio_watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    // 1. Validate HTTP/2 client connection preface.
-    let mut preface = [0u8; 24];
-    tcp.read_exact(&mut preface).await?;
-    if &preface != CLIENT_PREFACE {
+    // 1. Demux HTTP/2 client preface vs HTTP/1.1 health/version probes on client port!
+    let mut first4 = [0u8; 4];
+    tcp.read_exact(&mut first4).await?;
+    if &first4 != b"PRI " {
+        return handle_http1_request(tcp, first4, &node).await;
+    }
+    let mut rest_preface = [0u8; 20];
+    tcp.read_exact(&mut rest_preface).await?;
+    if rest_preface != CLIENT_PREFACE[4..] {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid HTTP/2 client preface",
@@ -152,7 +456,7 @@ async fn handle_connection(
     let mut write_buf = BytesMut::with_capacity(128 * 1024);
     let mut hpack = HpackDecoder::new(4096);
     let mut streams: FxHashMap<u32, ActiveStream> = FxHashMap::default();
-    let mut peer_max_frame_size: usize = 16_384;
+    let mut flow = H2FlowState::new();
     let mut conn_recv_unacked: u32 = 0;
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ConnOut>();
@@ -188,7 +492,7 @@ async fn handle_connection(
                     member_id,
                     term,
                     res,
-                    peer_max_frame_size,
+                    &mut flow,
                     &mut write_buf,
                 );
                 // Greedily coalesce ALL completed Put/Txn replies from the committed wave into ONE write_all!
@@ -200,7 +504,7 @@ async fn handle_connection(
                             member_id,
                             term2,
                             res2,
-                            peer_max_frame_size,
+                            &mut flow,
                             &mut write_buf,
                         ),
                         Err(_) => break,
@@ -209,27 +513,24 @@ async fn handle_connection(
                         break;
                     }
                 }
-                if !write_buf.is_empty() {
-                    tcp.write_all(&write_buf).await?;
-                    write_buf.clear();
+                if !write_buf.is_empty() || flow.has_sendable_pending() {
+                    flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
                 }
             }
 
             Some(msg) = out_rx.recv() => {
-                encode_conn_out(msg, peer_max_frame_size, &mut write_buf);
-                // Greedily coalesce all ready async responses into ONE write_all!
+                encode_conn_out(msg, &mut flow, &mut write_buf);
                 for _ in 0..512 {
                     match out_rx.try_recv() {
-                        Ok(m) => encode_conn_out(m, peer_max_frame_size, &mut write_buf),
+                        Ok(m) => encode_conn_out(m, &mut flow, &mut write_buf),
                         Err(_) => break,
                     }
                     if write_buf.len() >= 256 * 1024 {
                         break;
                     }
                 }
-                if !write_buf.is_empty() {
-                    tcp.write_all(&write_buf).await?;
-                    write_buf.clear();
+                if !write_buf.is_empty() || flow.has_sendable_pending() {
+                    flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
                 }
             }
 
@@ -261,7 +562,6 @@ async fn handle_connection(
                     match frame_type {
                         FRAME_SETTINGS => {
                             if (flags & FLAG_ACK) == 0 {
-                                // Parse peer settings (especially MAX_FRAME_SIZE = 0x05)
                                 let mut pos = 0;
                                 while pos + 6 <= payload.len() {
                                     let id = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
@@ -271,12 +571,15 @@ async fn handle_connection(
                                         payload[pos + 4],
                                         payload[pos + 5],
                                     ]);
-                                    if id == 0x05 && (16_384..=16_777_215).contains(&val) {
-                                        peer_max_frame_size = val as usize;
+                                    if id == 0x04 {
+                                        flow.on_peer_initial_window(val as i64);
+                                    } else if id == 0x05 && (16_384..=16_777_215).contains(&val) {
+                                        flow.peer_max_frame_size = val as usize;
                                     }
                                     pos += 6;
                                 }
                                 write_settings_ack(&mut write_buf);
+                                flow.flush_pending(&mut write_buf);
                             }
                         }
 
@@ -287,7 +590,22 @@ async fn handle_connection(
                             }
                         }
 
-                        FRAME_WINDOW_UPDATE | FRAME_PRIORITY => {}
+                        FRAME_WINDOW_UPDATE => {
+                            if payload.len() == 4 {
+                                let inc = u32::from_be_bytes([
+                                    payload[0] & 0x7f,
+                                    payload[1],
+                                    payload[2],
+                                    payload[3],
+                                ]);
+                                if inc > 0 {
+                                    flow.on_window_update(stream_id, inc);
+                                    flow.flush_pending(&mut write_buf);
+                                }
+                            }
+                        }
+
+                        FRAME_PRIORITY => {}
 
                         FRAME_GOAWAY => {
                             return Ok(());
@@ -295,6 +613,7 @@ async fn handle_connection(
 
                         FRAME_RST_STREAM => {
                             streams.remove(&stream_id);
+                            flow.on_stream_reset(stream_id);
                         }
 
                         FRAME_HEADERS => {
@@ -321,15 +640,10 @@ async fn handle_connection(
                                         }
                                     }
                                 } else if end_stream {
-                                    // Unary with empty DATA (e.g. StatusRequest, MemberListRequest)
                                     dispatch_unary(
                                         stream_id,
                                         method,
                                         Bytes::new(),
-                                        cluster_id,
-                                        member_id,
-                                        peer_max_frame_size,
-                                        &node,
                                         &svc,
                                         &out_tx,
                                         &mut write_buf,
@@ -396,7 +710,7 @@ async fn handle_connection(
                         FRAME_DATA => {
                             let raw_len = payload.len() as u32;
                             conn_recv_unacked = conn_recv_unacked.saturating_add(raw_len);
-                            if conn_recv_unacked >= 2 * 1024 * 1024 {
+                            if conn_recv_unacked >= 4 * 1024 * 1024 {
                                 write_window_update(&mut write_buf, 0, conn_recv_unacked);
                                 conn_recv_unacked = 0;
                             }
@@ -408,11 +722,10 @@ async fn handle_connection(
                                 if st.method.is_streaming() {
                                     st.data_buf.extend_from_slice(data_slice);
                                     st.recv_unacked = st.recv_unacked.saturating_add(raw_len);
-                                    if st.recv_unacked >= 1024 * 1024 {
+                                    if st.recv_unacked >= 2 * 1024 * 1024 {
                                         write_window_update(&mut write_buf, stream_id, st.recv_unacked);
                                         st.recv_unacked = 0;
                                     }
-                                    // Extract all complete 5-byte length-prefixed gRPC messages!
                                     while st.data_buf.len() >= 5 {
                                         let msg_len = u32::from_be_bytes([
                                             st.data_buf[1],
@@ -446,7 +759,7 @@ async fn handle_connection(
                                                     body,
                                                     cluster_id,
                                                     member_id,
-                                                    peer_max_frame_size,
+                                                    &mut flow,
                                                     &node,
                                                     &mut write_buf,
                                                 ) {
@@ -454,7 +767,7 @@ async fn handle_connection(
                                                 }
                                             }
                                         }
-                                        // ZERO-SPAWN DIRECT SUBMISSION for KV/Put and KV/Txn on Leader!
+                                        // ZERO-SPAWN DIRECT SUBMISSION for mutating KV/Put and KV/Txn on Leader!
                                         if (st.method == RpcMethod::KvPut || st.method == RpcMethod::KvTxn)
                                             && node.is_leader()
                                         {
@@ -478,10 +791,6 @@ async fn handle_connection(
                                             stream_id,
                                             st.method,
                                             body_bytes,
-                                            cluster_id,
-                                            member_id,
-                                            peer_max_frame_size,
-                                            &node,
                                             &svc,
                                             &out_tx,
                                             &mut write_buf,
@@ -493,17 +802,20 @@ async fn handle_connection(
                                             stream_id,
                                             st.method,
                                             body_bytes,
-                                            cluster_id,
-                                            member_id,
-                                            peer_max_frame_size,
-                                            &node,
                                             &svc,
                                             &out_tx,
                                             &mut write_buf,
                                         );
                                     }
                                 } else {
+                                    // Multi-DATA unary request (e.g. >4 MiB K8s object Put!):
+                                    // replenish per-stream recv window so large requests never stall!
                                     st.data_buf.extend_from_slice(data_slice);
+                                    st.recv_unacked = st.recv_unacked.saturating_add(raw_len);
+                                    if st.recv_unacked >= 2 * 1024 * 1024 {
+                                        write_window_update(&mut write_buf, stream_id, st.recv_unacked);
+                                        st.recv_unacked = 0;
+                                    }
                                     streams.insert(stream_id, st);
                                 }
                             }
@@ -513,7 +825,7 @@ async fn handle_connection(
                     }
                 }
 
-                // Also drain any immediately ready async/direct responses before single batched write!
+                // Drain any immediately ready async/direct responses before single batched write!
                 while let Ok((sid2, term2, res2)) = direct_rx.try_recv() {
                     encode_direct_cmd_result(
                         sid2,
@@ -521,7 +833,7 @@ async fn handle_connection(
                         member_id,
                         term2,
                         res2,
-                        peer_max_frame_size,
+                        &mut flow,
                         &mut write_buf,
                     );
                     if write_buf.len() >= 256 * 1024 {
@@ -529,16 +841,19 @@ async fn handle_connection(
                     }
                 }
                 while let Ok(m) = out_rx.try_recv() {
-                    encode_conn_out(m, peer_max_frame_size, &mut write_buf);
+                    encode_conn_out(m, &mut flow, &mut write_buf);
                     if write_buf.len() >= 256 * 1024 {
                         break;
                     }
                 }
+                if !flow.pending.is_empty() && write_buf.len() < 256 * 1024 {
+                    flow.flush_pending(&mut write_buf);
+                }
 
-                // ONE batched write_all syscall for ALL responses processed from this read!
-                if !write_buf.is_empty() {
-                    tcp.write_all(&write_buf).await?;
-                    write_buf.clear();
+                // ONE batched write_all syscall for ALL responses processed from this read
+                // (plus chunked drain of any large multi-MiB flow-controlled pending frames).
+                if !write_buf.is_empty() || flow.has_sendable_pending() {
+                    flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
                 }
             }
         }
@@ -550,15 +865,13 @@ async fn handle_connection(
 /// Attempts to handle `/etcdserverpb.KV/Range` **completely inline** with ZERO heap allocation,
 /// ZERO `tokio::spawn`, ZERO `RangeRequest`/`RangeResponse` struct allocation, and direct
 /// protobuf serialization straight into `write_buf`!
-///
-/// Returns `true` if handled inline, or `false` to fall back to the full async `GrpcService::range`.
 #[inline]
 fn try_handle_inline_range(
     stream_id: u32,
     proto: &[u8],
     cluster_id: u64,
     member_id: u64,
-    peer_max_frame_size: usize,
+    flow: &mut H2FlowState,
     node: &RetcdNode,
     write_buf: &mut BytesMut,
 ) -> bool {
@@ -572,7 +885,6 @@ fn try_handle_inline_range(
     match res {
         Ok((rev, kv_opt)) => {
             let raft_term = node.current_term();
-            // Compute exact encoded protobuf size so we write directly into `write_buf`!
             let hdr_len = pb_response_header_len(cluster_id, member_id, rev, raft_term);
             let mut resp_len = 1 + varint_len(hdr_len as u64) + hdr_len;
             let kv_len = match &kv_opt {
@@ -589,9 +901,32 @@ fn try_handle_inline_range(
             }
 
             let grpc_frame_len = 5 + resp_len;
-            if grpc_frame_len > peer_max_frame_size {
-                // Rare >16 KiB single value -> let chunked async path handle frame splitting.
-                return false;
+            if !flow.can_send_inline(stream_id, grpc_frame_len) {
+                // Large response or exhausted flow-control window -> use flow-controlled queue!
+                let mut proto_buf = BytesMut::with_capacity(resp_len);
+                proto_buf.put_u8(0x0a);
+                put_varint(&mut proto_buf, hdr_len as u64);
+                write_pb_response_header(&mut proto_buf, cluster_id, member_id, rev, raft_term);
+                if let Some(ref kv) = kv_opt {
+                    if !req.count_only {
+                        proto_buf.put_u8(0x12);
+                        put_varint(&mut proto_buf, kv_len as u64);
+                        write_pb_kv(&mut proto_buf, kv, req.keys_only);
+                    }
+                }
+                if count != 0 {
+                    proto_buf.put_u8(0x20);
+                    put_varint(&mut proto_buf, count as u64);
+                }
+                encode_conn_out(
+                    ConnOut::UnaryOk {
+                        stream_id,
+                        proto_bytes: proto_buf.freeze(),
+                    },
+                    flow,
+                    write_buf,
+                );
+                return true;
             }
 
             // 1. Response HEADERS frame (static 20 bytes)
@@ -609,12 +944,10 @@ fn try_handle_inline_range(
             write_buf.put_u8(0); // compressed = false
             write_buf.put_u32(resp_len as u32); // big-endian gRPC length
 
-            // Field 1: ResponseHeader
             write_buf.put_u8(0x0a);
             put_varint(write_buf, hdr_len as u64);
             write_pb_response_header(write_buf, cluster_id, member_id, rev, raft_term);
 
-            // Field 2: repeated KeyValue kvs
             if let Some(ref kv) = kv_opt {
                 if !req.count_only {
                     write_buf.put_u8(0x12);
@@ -623,7 +956,6 @@ fn try_handle_inline_range(
                 }
             }
 
-            // Field 4: int64 count
             if count != 0 {
                 write_buf.put_u8(0x20);
                 put_varint(write_buf, count as u64);
@@ -638,10 +970,11 @@ fn try_handle_inline_range(
                 stream_id,
             );
             write_buf.put_slice(GRPC_OK_TRAILERS);
+            flow.consume_inline_complete(stream_id, grpc_frame_len);
             true
         }
         Err(e) => {
-            let status = status_from_node_err(e);
+            let status = map_node_err(e);
             write_unary_error(write_buf, stream_id, status.code() as u32, status.message());
             true
         }
@@ -655,8 +988,6 @@ struct SimpleRangeReq<'a> {
     count_only: bool,
 }
 
-/// Zero-allocation protobuf parser for simple single-key latest `etcdserverpb.RangeRequest`.
-/// Returns `None` if `range_end`, `revision`, `limit`, `sort_*`, or rev filters are present.
 #[inline]
 fn parse_simple_range_req(buf: &[u8]) -> Option<SimpleRangeReq<'_>> {
     let mut pos = 0usize;
@@ -684,14 +1015,14 @@ fn parse_simple_range_req(buf: &[u8]) -> Option<SimpleRangeReq<'_>> {
                     return None;
                 }
                 if len > 0 {
-                    return None; // range_end non-empty -> general scan path
+                    return None;
                 }
                 pos += len;
             }
             (3, 0) | (4, 0) | (5, 0) | (6, 0) | (10, 0) | (11, 0) | (12, 0) | (13, 0) => {
                 let v = read_varint(buf, &mut pos)?;
                 if v != 0 {
-                    return None; // historical / sorted / filtered -> general path
+                    return None;
                 }
             }
             (7, 0) => {
@@ -717,15 +1048,10 @@ fn parse_simple_range_req(buf: &[u8]) -> Option<SimpleRangeReq<'_>> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_unary(
     stream_id: u32,
     method: RpcMethod,
     body: Bytes,
-    _cluster_id: u64,
-    _member_id: u64,
-    _peer_max_frame_size: usize,
-    _node: &Arc<RetcdNode>,
     svc: &GrpcService,
     out_tx: &mpsc::UnboundedSender<ConnOut>,
     write_buf: &mut BytesMut,
@@ -976,7 +1302,7 @@ fn start_streaming_rpc(
                     header: Some(make_header(&node, rev)),
                     remaining_bytes: 0,
                     blob: data,
-                    version: "3.7.4-retcd".into(),
+                    version: ETCD_COMPAT_VERSION.into(),
                 };
                 let mut buf = BytesMut::with_capacity(resp.encoded_len());
                 if resp.encode(&mut buf).is_ok() {
@@ -1005,6 +1331,65 @@ fn start_streaming_rpc(
     }
 }
 
+fn send_watch_response_maybe_fragmented(
+    stream_id: u32,
+    tx: &mpsc::UnboundedSender<ConnOut>,
+    resp: etcdserverpb::WatchResponse,
+    fragment: bool,
+) -> bool {
+    if !fragment || resp.events.len() <= 1 || resp.encoded_len() <= WATCH_FRAGMENT_BYTES {
+        let mut buf = BytesMut::with_capacity(resp.encoded_len());
+        if resp.encode(&mut buf).is_ok() {
+            return tx
+                .send(ConnOut::StreamData {
+                    stream_id,
+                    proto_bytes: buf.freeze(),
+                })
+                .is_ok();
+        }
+        return true;
+    }
+
+    let mut idx = 0usize;
+    let total = resp.events.len();
+    while idx < total {
+        let mut chunk_events = Vec::new();
+        let mut approx = 64usize;
+        while idx < total {
+            let ev_len = resp.events[idx].encoded_len() + 4;
+            if !chunk_events.is_empty() && approx + ev_len > WATCH_FRAGMENT_BYTES {
+                break;
+            }
+            approx += ev_len;
+            chunk_events.push(resp.events[idx].clone());
+            idx += 1;
+        }
+        let is_frag = idx < total;
+        let part = etcdserverpb::WatchResponse {
+            header: resp.header,
+            watch_id: resp.watch_id,
+            created: resp.created,
+            canceled: resp.canceled,
+            compact_revision: resp.compact_revision,
+            cancel_reason: resp.cancel_reason.clone(),
+            fragment: is_frag,
+            events: chunk_events,
+        };
+        let mut buf = BytesMut::with_capacity(part.encoded_len());
+        if part.encode(&mut buf).is_ok()
+            && tx
+                .send(ConnOut::StreamData {
+                    stream_id,
+                    proto_bytes: buf.freeze(),
+                })
+                .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 async fn run_watch_stream(
     stream_id: u32,
     node: Arc<RetcdNode>,
@@ -1013,6 +1398,7 @@ async fn run_watch_stream(
 ) {
     let mut active: FxHashMap<i64, (Arc<Watcher>, tokio::task::JoinHandle<()>)> =
         FxHashMap::default();
+    let progress_secs = node.cfg.watch_progress_notify_interval_secs.max(1);
 
     let send_resp = |tx: &mpsc::UnboundedSender<ConnOut>, resp: &etcdserverpb::WatchResponse| {
         let mut buf = BytesMut::with_capacity(resp.encoded_len());
@@ -1044,11 +1430,12 @@ async fn run_watch_stream(
                 let comp_rev = node.mvcc.compacted_revision();
                 if create.start_revision > 0 && create.start_revision < comp_rev {
                     let cur_rev = node.mvcc.current_revision();
+                    let watch_id = node.watch_hub.alloc_watch_id(create.watch_id);
                     send_resp(
                         &out_tx,
                         &etcdserverpb::WatchResponse {
                             header: Some(make_header(&node, cur_rev)),
-                            watch_id: create.watch_id,
+                            watch_id,
                             created: true,
                             ..Default::default()
                         },
@@ -1057,10 +1444,10 @@ async fn run_watch_stream(
                         &out_tx,
                         &etcdserverpb::WatchResponse {
                             header: Some(make_header(&node, cur_rev)),
-                            watch_id: create.watch_id,
+                            watch_id,
                             canceled: true,
                             compact_revision: comp_rev,
-                            cancel_reason: "required revision has been compacted".into(),
+                            cancel_reason: "mvcc: required revision has been compacted".into(),
                             ..Default::default()
                         },
                     );
@@ -1097,9 +1484,18 @@ async fn run_watch_stream(
                             &etcdserverpb::WatchResponse {
                                 header: Some(make_header(&node, cur_rev)),
                                 watch_id,
+                                created: true,
+                                ..Default::default()
+                            },
+                        );
+                        send_resp(
+                            &out_tx,
+                            &etcdserverpb::WatchResponse {
+                                header: Some(make_header(&node, cur_rev)),
+                                watch_id,
                                 canceled: true,
                                 compact_revision: crev,
-                                cancel_reason: "required revision has been compacted".into(),
+                                cancel_reason: "mvcc: required revision has been compacted".into(),
                                 ..Default::default()
                             },
                         );
@@ -1124,36 +1520,77 @@ async fn run_watch_stream(
                             .map(|ev| ev.to_proto(create.prev_kv))
                             .collect();
                         if !proto_hist.is_empty() {
-                            send_resp(
+                            let _ = send_watch_response_maybe_fragmented(
+                                stream_id,
                                 &out_tx,
-                                &etcdserverpb::WatchResponse {
+                                etcdserverpb::WatchResponse {
                                     header: Some(make_header(&node, replay_rev)),
                                     watch_id,
                                     events: proto_hist,
                                     ..Default::default()
                                 },
+                                create.fragment,
                             );
                         }
 
                         let fwd_tx = out_tx.clone();
+                        let fwd_node = Arc::clone(&node);
+                        let progress_notify = create.progress_notify;
+                        let fragment = create.fragment;
+                        let start_floor = if create.start_revision > 0 {
+                            replay_rev.max(create.start_revision - 1)
+                        } else {
+                            replay_rev
+                        };
                         let handle = tokio::spawn(async move {
-                            let mut last_rev = replay_rev;
-                            while let Some(resp) = w_rx.recv().await {
-                                let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
-                                if ev_rev <= last_rev {
-                                    continue;
-                                }
-                                last_rev = ev_rev;
-                                let mut buf = BytesMut::with_capacity(resp.encoded_len());
-                                if resp.encode(&mut buf).is_ok()
-                                    && fwd_tx
-                                        .send(ConnOut::StreamData {
+                            let mut last_rev = start_floor;
+                            let mut sent_since_tick = false;
+                            let mut ticker =
+                                tokio::time::interval(Duration::from_secs(progress_secs));
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            ticker.tick().await; // consume initial immediate tick
+
+                            loop {
+                                tokio::select! {
+                                    maybe_resp = w_rx.recv() => {
+                                        let Some(resp) = maybe_resp else { break };
+                                        let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
+                                        if ev_rev <= last_rev {
+                                            continue;
+                                        }
+                                        last_rev = ev_rev;
+                                        sent_since_tick = true;
+                                        if !send_watch_response_maybe_fragmented(
                                             stream_id,
-                                            proto_bytes: buf.freeze(),
-                                        })
-                                        .is_err()
-                                {
-                                    break;
+                                            &fwd_tx,
+                                            resp,
+                                            fragment,
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                    _ = ticker.tick(), if progress_notify => {
+                                        if !sent_since_tick {
+                                            let cur_rev = fwd_node.mvcc.current_revision();
+                                            let prog = etcdserverpb::WatchResponse {
+                                                header: Some(make_header(&fwd_node, cur_rev)),
+                                                watch_id,
+                                                ..Default::default()
+                                            };
+                                            let mut buf = BytesMut::with_capacity(prog.encoded_len());
+                                            if prog.encode(&mut buf).is_ok()
+                                                && fwd_tx
+                                                    .send(ConnOut::StreamData {
+                                                        stream_id,
+                                                        proto_bytes: buf.freeze(),
+                                                    })
+                                                    .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        sent_since_tick = false;
+                                    }
                                 }
                             }
                         });
@@ -1215,7 +1652,9 @@ async fn run_lease_keepalive_stream(
         };
         if !node.is_leader() {
             if let Ok(ch) = node.leader_channel().await {
-                let mut client = LeaseClient::new(ch);
+                let mut client = LeaseClient::new(ch)
+                    .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                    .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
                 let single = tokio_stream::once(req);
                 if let Ok(resp_stream) = client.lease_keep_alive(single).await {
                     let mut inner = resp_stream.into_inner();
@@ -1234,7 +1673,7 @@ async fn run_lease_keepalive_stream(
             let _ = out_tx.send(ConnOut::StreamEnd {
                 stream_id,
                 code: 14, // UNAVAILABLE
-                message: "leader unavailable".into(),
+                message: "etcdserver: no leader".into(),
             });
             return;
         }
@@ -1270,7 +1709,7 @@ fn make_header(node: &RetcdNode, revision: i64) -> etcdserverpb::ResponseHeader 
     }
 }
 
-fn encode_conn_out(msg: ConnOut, peer_max_frame_size: usize, dst: &mut BytesMut) {
+fn encode_conn_out(msg: ConnOut, flow: &mut H2FlowState, dst: &mut BytesMut) {
     match msg {
         ConnOut::UnaryOk {
             stream_id,
@@ -1284,15 +1723,7 @@ fn encode_conn_out(msg: ConnOut, peer_max_frame_size: usize, dst: &mut BytesMut)
                 stream_id,
             );
             dst.put_slice(GRPC_RESP_HEADERS);
-            write_grpc_data_chunked(dst, stream_id, &proto_bytes, peer_max_frame_size);
-            write_frame_header(
-                dst,
-                GRPC_OK_TRAILERS.len(),
-                FRAME_HEADERS,
-                FLAG_END_STREAM | FLAG_END_HEADERS,
-                stream_id,
-            );
-            dst.put_slice(GRPC_OK_TRAILERS);
+            flow.send_grpc_payload(stream_id, &proto_bytes, Some((0, String::new())), dst);
         }
         ConnOut::UnaryErr {
             stream_id,
@@ -1300,6 +1731,7 @@ fn encode_conn_out(msg: ConnOut, peer_max_frame_size: usize, dst: &mut BytesMut)
             message,
         } => {
             write_unary_error(dst, stream_id, code, &message);
+            flow.stream_windows.remove(&stream_id);
         }
         ConnOut::StreamHeaders { stream_id } => {
             write_frame_header(
@@ -1315,35 +1747,39 @@ fn encode_conn_out(msg: ConnOut, peer_max_frame_size: usize, dst: &mut BytesMut)
             stream_id,
             proto_bytes,
         } => {
-            write_grpc_data_chunked(dst, stream_id, &proto_bytes, peer_max_frame_size);
+            flow.send_grpc_payload(stream_id, &proto_bytes, None, dst);
         }
         ConnOut::StreamEnd {
             stream_id,
             code,
             message,
         } => {
-            if code == 0 {
-                write_frame_header(
-                    dst,
-                    GRPC_OK_TRAILERS.len(),
-                    FRAME_HEADERS,
-                    FLAG_END_STREAM | FLAG_END_HEADERS,
-                    stream_id,
-                );
-                dst.put_slice(GRPC_OK_TRAILERS);
-            } else {
-                let mut hdr = BytesMut::with_capacity(64);
-                encode_grpc_error_headers(&mut hdr, false, code, &message);
-                write_frame_header(
-                    dst,
-                    hdr.len(),
-                    FRAME_HEADERS,
-                    FLAG_END_STREAM | FLAG_END_HEADERS,
-                    stream_id,
-                );
-                dst.put_slice(&hdr);
-            }
+            flow.send_stream_end(stream_id, code, message, dst);
         }
+    }
+}
+
+fn write_trailers(dst: &mut BytesMut, stream_id: u32, code: u32, message: &str) {
+    if code == 0 {
+        write_frame_header(
+            dst,
+            GRPC_OK_TRAILERS.len(),
+            FRAME_HEADERS,
+            FLAG_END_STREAM | FLAG_END_HEADERS,
+            stream_id,
+        );
+        dst.put_slice(GRPC_OK_TRAILERS);
+    } else {
+        let mut hdr = BytesMut::with_capacity(64);
+        encode_grpc_error_headers(&mut hdr, false, code, message);
+        write_frame_header(
+            dst,
+            hdr.len(),
+            FRAME_HEADERS,
+            FLAG_END_STREAM | FLAG_END_HEADERS,
+            stream_id,
+        );
+        dst.put_slice(&hdr);
     }
 }
 
@@ -1361,7 +1797,6 @@ fn write_grpc_data_chunked(
         dst.put_slice(proto_bytes);
         return;
     }
-    // Chunk across multiple DATA frames respecting `peer_max_frame_size`.
     let first_body = (max_frame - 5).min(proto_bytes.len());
     write_frame_header(dst, 5 + first_body, FRAME_DATA, 0, stream_id);
     dst.put_u8(0);
@@ -1398,6 +1833,9 @@ fn try_submit_direct_write(
 ) -> bool {
     let cmd = match method {
         RpcMethod::KvPut => {
+            if !node.write_quota_fast_ok(body.len() + 256) {
+                return false;
+            }
             let Ok(req) = etcdserverpb::PutRequest::decode(body.clone()) else {
                 return false;
             };
@@ -1408,8 +1846,17 @@ fn try_submit_direct_write(
             let Ok(req) = etcdserverpb::TxnRequest::decode(body.clone()) else {
                 return false;
             };
+            let txn_cmd = TxnCmd::from_proto(req);
+            if txn_cmd.is_readonly() {
+                // Read-only Txn takes the 0-RTT linearizable fast path in `svc.txn`!
+                return false;
+            }
+            let est = txn_cmd.estimated_write_bytes();
+            if est > 0 && !node.write_quota_fast_ok(est) {
+                return false;
+            }
             node.metrics.kv_txn_total.fetch_add(1, Ordering::Relaxed);
-            StateMachineCommand::Txn(TxnCmd::from_proto(req))
+            StateMachineCommand::Txn(txn_cmd)
         }
         _ => return false,
     };
@@ -1423,40 +1870,48 @@ fn encode_direct_cmd_result(
     member_id: u64,
     raft_term: u64,
     res: crate::node::NodeResult<CommandResult>,
-    peer_max_frame_size: usize,
+    flow: &mut H2FlowState,
     write_buf: &mut BytesMut,
 ) {
     match res {
         Ok(CommandResult::Put(out)) => {
-            // Fast direct protobuf encoding for PutResponse when prev_kv is None (99.9% case)!
             if out.prev_kv.is_none() {
                 let hdr_len =
                     pb_response_header_len(cluster_id, member_id, out.revision, raft_term);
                 let resp_len = 1 + varint_len(hdr_len as u64) + hdr_len;
                 let grpc_len = 5 + resp_len;
-                write_frame_header(
-                    write_buf,
-                    GRPC_RESP_HEADERS.len(),
-                    FRAME_HEADERS,
-                    FLAG_END_HEADERS,
-                    stream_id,
-                );
-                write_buf.put_slice(GRPC_RESP_HEADERS);
-                write_frame_header(write_buf, grpc_len, FRAME_DATA, 0, stream_id);
-                write_buf.put_u8(0);
-                write_buf.put_u32(resp_len as u32);
-                write_buf.put_u8(0x0a);
-                put_varint(write_buf, hdr_len as u64);
-                write_pb_response_header(write_buf, cluster_id, member_id, out.revision, raft_term);
-                write_frame_header(
-                    write_buf,
-                    GRPC_OK_TRAILERS.len(),
-                    FRAME_HEADERS,
-                    FLAG_END_STREAM | FLAG_END_HEADERS,
-                    stream_id,
-                );
-                write_buf.put_slice(GRPC_OK_TRAILERS);
-                return;
+                if flow.can_send_inline(stream_id, grpc_len) {
+                    write_frame_header(
+                        write_buf,
+                        GRPC_RESP_HEADERS.len(),
+                        FRAME_HEADERS,
+                        FLAG_END_HEADERS,
+                        stream_id,
+                    );
+                    write_buf.put_slice(GRPC_RESP_HEADERS);
+                    write_frame_header(write_buf, grpc_len, FRAME_DATA, 0, stream_id);
+                    write_buf.put_u8(0);
+                    write_buf.put_u32(resp_len as u32);
+                    write_buf.put_u8(0x0a);
+                    put_varint(write_buf, hdr_len as u64);
+                    write_pb_response_header(
+                        write_buf,
+                        cluster_id,
+                        member_id,
+                        out.revision,
+                        raft_term,
+                    );
+                    write_frame_header(
+                        write_buf,
+                        GRPC_OK_TRAILERS.len(),
+                        FRAME_HEADERS,
+                        FLAG_END_STREAM | FLAG_END_HEADERS,
+                        stream_id,
+                    );
+                    write_buf.put_slice(GRPC_OK_TRAILERS);
+                    flow.consume_inline_complete(stream_id, grpc_len);
+                    return;
+                }
             }
             let resp = etcdserverpb::PutResponse {
                 header: Some(etcdserverpb::ResponseHeader {
@@ -1472,7 +1927,7 @@ fn encode_direct_cmd_result(
                     stream_id,
                     proto_bytes: Bytes::from(resp.encode_to_vec()),
                 },
-                peer_max_frame_size,
+                flow,
                 write_buf,
             );
         }
@@ -1483,7 +1938,7 @@ fn encode_direct_cmd_result(
                     stream_id,
                     proto_bytes: Bytes::from(resp.encode_to_vec()),
                 },
-                peer_max_frame_size,
+                flow,
                 write_buf,
             );
         }
@@ -1491,7 +1946,7 @@ fn encode_direct_cmd_result(
             write_unary_error(write_buf, stream_id, 13, "unexpected direct command result");
         }
         Err(e) => {
-            let st = status_from_node_err(e);
+            let st = map_node_err(e);
             write_unary_error(write_buf, stream_id, st.code() as u32, st.message());
         }
     }
@@ -1557,33 +2012,6 @@ fn convert_txn_direct(
     }
 }
 
-fn status_from_node_err(err: crate::node::NodeError) -> Status {
-    match err {
-        crate::node::NodeError::Mvcc(MvccError::EmptyKey) => {
-            Status::invalid_argument("etcdserver: key is not provided")
-        }
-        crate::node::NodeError::Mvcc(MvccError::Compacted(_)) => {
-            Status::out_of_range("etcdserver: mvcc: required revision has been compacted")
-        }
-        crate::node::NodeError::Mvcc(MvccError::FutureRev(_)) => {
-            Status::out_of_range("etcdserver: mvcc: required revision is a future revision")
-        }
-        crate::node::NodeError::Mvcc(MvccError::KeyNotFound) => {
-            Status::invalid_argument("etcdserver: key not found")
-        }
-        crate::node::NodeError::Mvcc(MvccError::LeaseNotFound(_)) => {
-            Status::not_found("etcdserver: requested lease not found")
-        }
-        crate::node::NodeError::Mvcc(MvccError::LeaseAlreadyExists(_)) => {
-            Status::already_exists("etcdserver: lease already exists")
-        }
-        crate::node::NodeError::Mvcc(MvccError::DuplicateKeyInTxn) => {
-            Status::invalid_argument("etcdserver: duplicate key given in txn request")
-        }
-        other => Status::unavailable(other.to_string()),
-    }
-}
-
 #[inline]
 fn write_frame_header(dst: &mut BytesMut, len: usize, ftype: u8, flags: u8, stream_id: u32) {
     dst.put_u8(((len >> 16) & 0xff) as u8);
@@ -1600,7 +2028,7 @@ fn write_server_settings(dst: &mut BytesMut) {
     // MAX_CONCURRENT_STREAMS (0x03) = 4096
     dst.put_u16(0x03);
     dst.put_u32(4096);
-    // INITIAL_WINDOW_SIZE (0x04) = 4 MiB
+    // INITIAL_WINDOW_SIZE (0x04) = 16 MiB
     dst.put_u16(0x04);
     dst.put_u32(INITIAL_RECV_WINDOW);
     // MAX_FRAME_SIZE (0x05) = 1 MiB
@@ -1837,7 +2265,6 @@ mod tests {
 
     #[test]
     fn test_direct_protobuf_range_roundtrip_matches_prost() {
-        // 1. Parse RangeRequest encoded by prost
         let req = etcdserverpb::RangeRequest {
             key: Bytes::from_static(b"bench/key/00000042"),
             serializable: false,
@@ -1851,7 +2278,6 @@ mod tests {
         assert_eq!(parsed.key, b"bench/key/00000042");
         assert!(!parsed.serializable);
 
-        // 2. Encode RangeResponse directly and decode via prost!
         let kv = StoredKv {
             key: Bytes::from_static(b"bench/key/00000042"),
             value: Bytes::from_static(b"hello-zero-alloc-world"),
@@ -1886,5 +2312,28 @@ mod tests {
         assert_eq!(decoded.kvs[0].mod_revision, 12);
         assert_eq!(decoded.kvs[0].version, 3);
         assert_eq!(decoded.kvs[0].lease, 99);
+    }
+
+    #[test]
+    fn test_h2_flow_control_large_payload_respects_window_updates() {
+        let mut flow = H2FlowState::new();
+        let mut dst = BytesMut::new();
+        // Send a 200 KiB payload when initial window is 65,535 bytes -> must stop at 65,535!
+        let payload = vec![0x42u8; 200 * 1024];
+        flow.send_grpc_payload(1, &payload, Some((0, String::new())), &mut dst);
+        assert_eq!(flow.peer_conn_window, 0);
+        assert!(!flow.pending.is_empty());
+
+        // Replenish window in 2 steps and verify complete drainage including trailers!
+        flow.on_window_update(0, 100 * 1024);
+        flow.on_window_update(1, 100 * 1024);
+        flow.flush_pending(&mut dst);
+        assert!(!flow.pending.is_empty());
+
+        flow.on_window_update(0, 200 * 1024);
+        flow.on_window_update(1, 200 * 1024);
+        flow.flush_pending(&mut dst);
+        assert!(flow.pending.is_empty());
+        assert!(!flow.stream_windows.contains_key(&1));
     }
 }

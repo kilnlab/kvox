@@ -11,12 +11,12 @@ use retcd_consensus::{
     RaftConfig, RaftCore, RaftMessage, Role, SpecEntry, SystemClock,
 };
 use retcd_mvcc::{
-    CommandResult, KeyRange, MvccError, MvccStore, RangeCmd, RangeOutput, StateMachineCommand,
-    StoredKv,
+    AlarmAction, AlarmType, CommandResult, KeyRange, MvccConfig, MvccError, MvccStore, RangeCmd,
+    RangeOutput, StateMachineCommand, StoredKv, TxnCmd, TxnOutput,
 };
 use retcd_storage::{
-    GroupCommitWal, Snapshot, SnapshotStore, WalConfig, WalCurpSpec, WalEntry, WalHardState,
-    WalMetrics, WalRecord,
+    ColdLogConfig, DiskColdLog, GroupCommitWal, IoPacer, Snapshot, SnapshotStore, WalConfig,
+    WalCurpSpec, WalEntry, WalHardState, WalMetrics, WalRecord,
 };
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -135,6 +135,7 @@ pub struct RetcdNode {
     proposal_tx: mpsc::UnboundedSender<ProposalReq>,
     read_tx: mpsc::UnboundedSender<ReadIndexReq>,
     curp_tx: mpsc::UnboundedSender<CurpReq>,
+    defrag_snap_tx: mpsc::UnboundedSender<oneshot::Sender<NodeResult<()>>>,
     applied_rx: watch::Receiver<LogIndex>,
     next_lease_id: AtomicI64,
     peer_channels: RwLock<FxHashMap<NodeId, Channel>>,
@@ -154,27 +155,50 @@ impl Drop for RetcdNode {
 impl RetcdNode {
     pub fn start(cfg: ServerConfig, shutdown: watch::Receiver<bool>) -> NodeResult<Arc<Self>> {
         let clock = Arc::new(SystemClock::new());
-        let mvcc = Arc::new(MvccStore::new());
         let watch_hub = Arc::new(WatchHub::new());
         let lease_tracker = Arc::new(LeaseTracker::new());
         let metrics = Arc::new(ServerMetrics::default());
 
         let wal_dir = cfg.data_dir.join("wal");
         let snap_dir = cfg.data_dir.join("snap");
-        let snap_store = SnapshotStore::open(snap_dir, cfg.wal_sync_mode)?;
-        let latest_snap = snap_store.load_latest()?;
+        let cold_dir = cfg.data_dir.join("cold");
 
         let mut wal_cfg = WalConfig::new(wal_dir, cfg.wal_sync_mode);
         wal_cfg.segment_size = cfg.wal_segment_size;
+        let pacer = Arc::clone(&wal_cfg.pacer);
+
+        let mut cold_cfg = ColdLogConfig::new(cold_dir, cfg.wal_sync_mode);
+        cold_cfg.segment_bytes = cfg.cold_segment_bytes;
+        cold_cfg.cache_bytes = cfg.cold_cache_bytes;
+        cold_cfg.pacer = Some(Arc::clone(&pacer));
+        let cold_log = Arc::new(DiskColdLog::open(cold_cfg)?);
+        let mvcc = Arc::new(MvccStore::with_cold_backend(
+            cold_log,
+            MvccConfig::default(),
+        ));
+
+        let snap_store = SnapshotStore::open(snap_dir, cfg.wal_sync_mode)?;
+        let snap_chain = snap_store.load_latest_chain()?;
+
         let (wal, recovery) = GroupCommitWal::open(wal_cfg)?;
         let wal_metrics = wal.metrics();
 
         let mut initial_snapshot: Option<(LogIndex, u64, Bytes)> = None;
-        if let Some(snap) = latest_snap {
-            let (_pids, app_data) = decode_snapshot_envelope(&snap.data);
-            mvcc.restore_snapshot(&app_data)?;
+        let mut last_full_snap_index: LogIndex = 0;
+        let mut deltas_since_full: usize = 0;
+        if let Some((base, deltas)) = snap_chain {
+            let (_pids, base_app) = decode_snapshot_envelope(&base.data);
+            mvcc.restore_snapshot(&base_app)?;
+            last_full_snap_index = base.last_index;
+            deltas_since_full = deltas.len();
+            let mut latest_meta = (base.last_index, base.last_term, base.data);
+            for d in deltas {
+                let (_dpids, d_app) = decode_snapshot_envelope(&d.data);
+                mvcc.apply_local_delta(&d_app)?;
+                latest_meta = (d.last_index, d.last_term, d.data);
+            }
             lease_tracker.reset_all_from_store(&mvcc.list_leases());
-            initial_snapshot = Some((snap.last_index, snap.last_term, snap.data));
+            initial_snapshot = Some(latest_meta);
         }
 
         let snap_idx = initial_snapshot.as_ref().map_or(0, |(i, _, _)| *i);
@@ -217,7 +241,7 @@ impl RetcdNode {
         rcfg.lease_read_enabled = cfg.lease_read_enabled;
 
         let now_ms = clock.now_ms();
-        let core = RaftCore::new(
+        let mut core = RaftCore::new(
             rcfg,
             now_ms,
             hard_state,
@@ -225,6 +249,9 @@ impl RetcdNode {
             entries,
             recovered_curp,
         );
+        // Never retain raw snapshot blob in RAM; portable snapshots are generated on demand
+        // only when a lagging follower requires InstallSnapshotReq.
+        core.clear_cached_snapshot();
 
         // Dedicated 2-thread Tokio runtime isolating Raft consensus & peer TCP I/O
         // from client gRPC worker threads.
@@ -251,6 +278,7 @@ impl RetcdNode {
         let (proposal_tx, proposal_rx) = mpsc::unbounded_channel();
         let (read_tx, read_rx) = mpsc::unbounded_channel();
         let (curp_tx, curp_rx) = mpsc::unbounded_channel();
+        let (defrag_snap_tx, defrag_snap_rx) = mpsc::unbounded_channel();
         let (applied_tx, applied_rx) = watch::channel(snap_idx);
 
         let shared = Arc::new(SharedRaftState {
@@ -280,6 +308,7 @@ impl RetcdNode {
             proposal_tx,
             read_tx,
             curp_tx,
+            defrag_snap_tx,
             applied_rx,
             next_lease_id: AtomicI64::new(init_lease_base),
             peer_channels: RwLock::new(FxHashMap::default()),
@@ -310,7 +339,19 @@ impl RetcdNode {
                 }
             });
 
-        let (snap_done_tx, snap_done_rx) = mpsc::unbounded_channel::<LogIndex>();
+        let (snap_done_tx, snap_done_rx) = mpsc::unbounded_channel::<SnapDoneMsg>();
+
+        // Deterministic per-node snapshot stagger so 3 nodes NEVER flush snapshots simultaneously,
+        // starting within the first window `(slot + 1) / N` so no node ever exceeds `snapshot_entries`
+        // (keeping `RaftLog`'s `VecDeque` strictly below the next power-of-two allocation cliff!).
+        let num_peers = cfg.peers.len().max(1) as u64;
+        let stagger_slot = cfg.node_id.saturating_sub(1) % num_peers;
+        let next_snapshot_at = if cfg.snapshot_entries > 0 {
+            let first = (cfg.snapshot_entries * (stagger_slot + 1)) / num_peers;
+            snap_idx + first.max(1)
+        } else {
+            u64::MAX
+        };
 
         // Spawn Raft consensus driver on the dedicated isolated Raft runtime.
         let driver_node = Arc::clone(&node);
@@ -320,11 +361,15 @@ impl RetcdNode {
                 core,
                 transport,
                 wal,
+                pacer,
                 snap_store,
                 persist_wait_tx,
                 applied_tx,
                 applied_index: snap_idx,
                 last_snapshot_index: snap_idx,
+                last_full_snap_index,
+                deltas_since_full,
+                next_snapshot_at,
                 snapshot_in_progress: false,
                 snap_done_tx,
                 last_submitted_batch_id: 0,
@@ -348,6 +393,7 @@ impl RetcdNode {
                     inbound_rx,
                     persist_done_rx,
                     snap_done_rx,
+                    defrag_snap_rx,
                     shutdown,
                 )
                 .await;
@@ -523,6 +569,138 @@ impl RetcdNode {
         Ok(self.mvcc.range(req)?)
     }
 
+    /// Executes a read-only `Txn` via the 0-RTT LeaseRead / Batched ReadIndex linearizable
+    /// path without proposing to Raft or incurring a WAL `F_FULLFSYNC`.
+    pub async fn eval_readonly_txn(&self, txn: &TxnCmd) -> NodeResult<TxnOutput> {
+        if !self.is_leader() {
+            return Err(NodeError::Consensus(ConsensusError::NotLeader {
+                leader_id: self.leader_id(),
+            }));
+        }
+        let now_ms = self.clock.now_ms();
+        let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
+        let single_node = self.cfg.peers.len() == 1;
+        let lease_ok = self.shared.lease_read_enabled
+            && self.shared.is_leader.load(Ordering::Acquire)
+            && (single_node || now_ms < valid_until);
+
+        let required_index = if lease_ok {
+            self.metrics
+                .lease_read_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+            let mut idx = self.shared.commit_index.load(Ordering::Acquire);
+            if self.shared.spec_pool_active.load(Ordering::Acquire) > 0 {
+                idx = idx.max(self.shared.max_curp_log_index.load(Ordering::Acquire));
+            }
+            idx
+        } else {
+            self.metrics
+                .read_index_fallbacks_total
+                .fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = oneshot::channel();
+            self.read_tx
+                .send(ReadIndexReq { reply: tx })
+                .map_err(|_| NodeError::Canceled)?;
+            rx.await.map_err(|_| NodeError::Canceled)??
+        };
+
+        if self.shared.applied_index.load(Ordering::Acquire) < required_index {
+            let mut watch_rx = self.applied_rx.clone();
+            let _ = watch_rx.wait_for(|&idx| idx >= required_index).await;
+        }
+
+        Ok(self.mvcc.eval_readonly_txn(txn)?)
+    }
+
+    /// Lock-free fast check used on the direct HTTP/2 write path: returns `false` if NOSPACE
+    /// alarm is active or backend usage would exceed `--quota-backend-bytes`.
+    #[inline]
+    pub fn write_quota_fast_ok(&self, estimated_cost: usize) -> bool {
+        if self.mvcc.has_nospace_alarm() {
+            return false;
+        }
+        if let Some(quota) = self.cfg.effective_quota_bytes() {
+            if self.mvcc.approx_db_size() + estimated_cost as i64 >= quota {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Enforces `--quota-backend-bytes` and `NOSPACE` alarm semantics (matching etcd v3).
+    /// When the quota is exceeded, activates the replicated `NOSPACE` alarm and returns `NoSpace`.
+    pub async fn enforce_write_quota(&self, estimated_cost: usize) -> NodeResult<()> {
+        if self.mvcc.has_nospace_alarm() {
+            return Err(NodeError::Mvcc(MvccError::NoSpace));
+        }
+        if let Some(quota) = self.cfg.effective_quota_bytes() {
+            if self.mvcc.approx_db_size() + estimated_cost as i64 >= quota {
+                let alarm_cmd = StateMachineCommand::Alarm {
+                    action: AlarmAction::Activate,
+                    member_id: self.cfg.node_id,
+                    alarm: AlarmType::NoSpace,
+                };
+                if self.is_leader() {
+                    let _ = self.propose(alarm_cmd).await;
+                }
+                return Err(NodeError::Mvcc(MvccError::NoSpace));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs crash-atomic online backend defragmentation:
+    /// 1. Rewrites live cold records into fresh synced segments (old segments kept intact).
+    /// 2. Atomically commits a fresh post-defrag local full snapshot pointing ONLY to new segments.
+    /// 3. Immediately reclaims all obsolete pre-defrag cold segments via `set_pinned_snapshot_segs`.
+    /// 4. Auto-disarms `NOSPACE` if backend size drops below `--quota-backend-bytes`.
+    pub async fn defragment(&self) -> NodeResult<i64> {
+        let mvcc = Arc::clone(&self.mvcc);
+        tokio::task::spawn_blocking(move || mvcc.defragment_rewrite())
+            .await
+            .map_err(|_| NodeError::Canceled)??;
+
+        // Commit a fresh full local snapshot atomically BEFORE old segments are deleted!
+        let (tx, rx) = oneshot::channel();
+        if self.defrag_snap_tx.send(tx).is_ok() {
+            let _ = rx.await;
+        }
+        // Ensure GC ran even if applied_index == 0.
+        let _ = self.mvcc.gc_cold_segments();
+        let new_size = self.mvcc.approx_db_size();
+
+        // Auto-disarm NOSPACE alarm if defragmentation freed enough space below quota.
+        if self.mvcc.has_nospace_alarm() {
+            let below_quota = self
+                .cfg
+                .effective_quota_bytes()
+                .is_none_or(|q| new_size < q);
+            if below_quota {
+                let disarm_cmd = StateMachineCommand::Alarm {
+                    action: AlarmAction::Deactivate,
+                    member_id: 0,
+                    alarm: AlarmType::NoSpace,
+                };
+                if self.is_leader() {
+                    let _ = self.propose(disarm_cmd).await;
+                } else if let Ok(ch) = self.leader_channel().await {
+                    let mut client =
+                        retcd_proto::etcdserverpb::maintenance_client::MaintenanceClient::new(ch);
+                    let _ = client
+                        .alarm(retcd_proto::etcdserverpb::AlarmRequest {
+                            action:
+                                retcd_proto::etcdserverpb::alarm_request::AlarmAction::Deactivate
+                                    as i32,
+                            member_id: 0,
+                            alarm: retcd_proto::etcdserverpb::AlarmType::Nospace as i32,
+                        })
+                        .await;
+                }
+            }
+        }
+        Ok(new_size)
+    }
+
     /// Non-blocking zero-spawn submission directly from the HTTP/2 connection loop.
     /// Returns `Err` if this node is not leader (caller falls back to forwarding).
     #[inline]
@@ -595,19 +773,31 @@ impl RetcdNode {
 
 type CurpSyncWaiter = oneshot::Sender<NodeResult<(u64, CommandResult)>>;
 
+struct SnapDoneMsg {
+    snap_idx: LogIndex,
+    is_full: bool,
+    succeeded: bool,
+    referenced_segs: rustc_hash::FxHashSet<u32>,
+    notify: Option<oneshot::Sender<NodeResult<()>>>,
+}
+
 struct RaftDriver {
     node: Arc<RetcdNode>,
     core: RaftCore,
     transport: PeerTransport,
     wal: GroupCommitWal,
+    pacer: Arc<IoPacer>,
     snap_store: SnapshotStore,
     persist_wait_tx:
         crossbeam_channel::Sender<(u64, crossbeam_channel::Receiver<retcd_storage::Result<()>>)>,
     applied_tx: watch::Sender<LogIndex>,
     applied_index: LogIndex,
     last_snapshot_index: LogIndex,
+    last_full_snap_index: LogIndex,
+    deltas_since_full: usize,
+    next_snapshot_at: LogIndex,
     snapshot_in_progress: bool,
-    snap_done_tx: mpsc::UnboundedSender<LogIndex>,
+    snap_done_tx: mpsc::UnboundedSender<SnapDoneMsg>,
     last_submitted_batch_id: u64,
     last_persisted_batch_id: u64,
     staged_proposals: Vec<ProposalReq>,
@@ -634,7 +824,8 @@ impl RaftDriver {
         mut curp_rx: mpsc::UnboundedReceiver<CurpReq>,
         mut inbound_rx: mpsc::UnboundedReceiver<RaftMessage>,
         mut persist_done_rx: mpsc::UnboundedReceiver<u64>,
-        mut snap_done_rx: mpsc::UnboundedReceiver<LogIndex>,
+        mut snap_done_rx: mpsc::UnboundedReceiver<SnapDoneMsg>,
+        mut defrag_snap_rx: mpsc::UnboundedReceiver<oneshot::Sender<NodeResult<()>>>,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let mut tick_int = tokio::time::interval(Duration::from_millis(10));
@@ -745,10 +936,40 @@ impl RaftDriver {
                     self.process_ready(now);
                 }
 
-                Some(snap_idx) = snap_done_rx.recv() => {
+                Some(done) = snap_done_rx.recv() => {
                     self.snapshot_in_progress = false;
-                    self.core.compact_log_only(snap_idx);
-                    self.last_snapshot_index = snap_idx;
+                    if done.succeeded {
+                        self.node.mvcc.set_pinned_snapshot_segs(done.referenced_segs);
+                        self.core.compact_log_only(done.snap_idx);
+                        self.last_snapshot_index = done.snap_idx;
+                        if done.is_full {
+                            self.last_full_snap_index = done.snap_idx;
+                            self.deltas_since_full = 0;
+                            self.node
+                                .metrics
+                                .snapshots_full_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            self.deltas_since_full += 1;
+                            self.node
+                                .metrics
+                                .snapshots_delta_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        if self.node.cfg.snapshot_entries > 0 {
+                            while self.next_snapshot_at <= self.applied_index {
+                                self.next_snapshot_at =
+                                    self.next_snapshot_at.saturating_add(self.node.cfg.snapshot_entries);
+                            }
+                        }
+                    }
+                    if let Some(tx) = done.notify {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+
+                Some(notify_tx) = defrag_snap_rx.recv() => {
+                    self.take_local_snapshot(true, Some(notify_tx));
                 }
 
                 _ = tick_int.tick() => {
@@ -975,13 +1196,19 @@ impl RaftDriver {
     }
 
     fn process_ready(&mut self, now_ms: u64) {
-        // Lazily load snapshot blob from disk ONLY if a lagging follower needs InstallSnapshot.
+        // Lazily synthesize a self-contained portable snapshot ONLY if a lagging follower
+        // falls behind our compacted Raft log and needs InstallSnapshotReq.
         if !self.core.peers_needing_snapshot().is_empty() {
-            if let Ok(Some(snap)) = self.snap_store.load_latest() {
-                self.core
-                    .set_snapshot_blob(snap.last_index, snap.last_term, snap.data);
-                self.core.tick(now_ms);
-            }
+            let snap_idx = self.applied_index;
+            let snap_term = self
+                .core
+                .log_entry_at(snap_idx)
+                .map_or(self.core.term(), |e| e.term);
+            let curp_ids = self.core.committed_curp_snapshot_ids();
+            let portable_app = self.node.mvcc.snapshot_bytes();
+            let enveloped = retcd_consensus::encode_snapshot_envelope(&curp_ids, &portable_app);
+            self.core.set_snapshot_blob(snap_idx, snap_term, enveloped);
+            self.core.tick(now_ms);
         }
         let ready = self.core.take_ready();
 
@@ -1006,6 +1233,9 @@ impl RaftDriver {
                     .reset_all_from_store(&self.node.mvcc.list_leases());
                 self.applied_index = snap_idx;
                 self.last_snapshot_index = snap_idx;
+                self.last_full_snap_index = snap_idx;
+                self.deltas_since_full = 0;
+                self.core.clear_cached_snapshot();
                 let _ = self.applied_tx.send(snap_idx);
             }
         }
@@ -1043,7 +1273,17 @@ impl RaftDriver {
             }
 
             let emit_events = self.node.watch_hub.active_count() > 0;
+            let apply_t0 = std::time::Instant::now();
             let batch_outputs = self.node.mvcc.apply_batch(&valid_cmds, emit_events);
+            let apply_ms = apply_t0.elapsed().as_millis();
+            if apply_ms >= 20 {
+                tracing::debug!(
+                    apply_ms,
+                    entries = valid_cmds.len(),
+                    node_id = member_id,
+                    "slow MVCC apply_batch"
+                );
+            }
             let mut out_iter = batch_outputs.into_iter();
 
             for (entry, maybe_cmd) in to_apply.into_iter().zip(decoded_cmds.into_iter()) {
@@ -1162,14 +1402,13 @@ impl RaftDriver {
 
         self.sync_shared_state();
 
-        // 8. Periodic background snapshot & WAL segment reclamation (100% off-thread so
-        //    the Raft driver never pauses during snapshot serialization!).
+        // 8. Staggered non-blocking incremental background snapshot & WAL segment reclamation!
         if !self.snapshot_in_progress
             && self.node.cfg.snapshot_entries > 0
-            && self.applied_index.saturating_sub(self.last_snapshot_index)
-                >= self.node.cfg.snapshot_entries
+            && self.applied_index >= self.next_snapshot_at
+            && self.applied_index > self.last_snapshot_index
         {
-            self.take_periodic_snapshot();
+            self.take_local_snapshot(false, None);
         }
     }
 
@@ -1205,11 +1444,10 @@ impl RaftDriver {
 
     fn submit_persist_batch(&self, batch: PersistBatch) {
         if let Some((snap_idx, snap_term, snap_data)) = batch.snapshot {
-            if let Err(e) = self.snap_store.save(&Snapshot {
-                last_index: snap_idx,
-                last_term: snap_term,
-                data: snap_data,
-            }) {
+            if let Err(e) = self
+                .snap_store
+                .save(&Snapshot::full(snap_idx, snap_term, snap_data))
+            {
                 tracing::error!(snap_idx, error = %e, "failed to persist received snapshot");
             }
         }
@@ -1321,6 +1559,18 @@ impl RaftDriver {
             .store(self.node.mvcc.approx_db_size(), Ordering::Relaxed);
         self.node
             .metrics
+            .mvcc_hot_ram_bytes
+            .store(self.node.mvcc.hot_ram_bytes() as i64, Ordering::Relaxed);
+        self.node
+            .metrics
+            .mvcc_cold_disk_bytes
+            .store(self.node.mvcc.cold_disk_bytes() as i64, Ordering::Relaxed);
+        self.node
+            .metrics
+            .mvcc_nospace_alarm
+            .store(self.node.mvcc.has_nospace_alarm() as u64, Ordering::Relaxed);
+        self.node
+            .metrics
             .watch_active_watchers
             .store(self.node.watch_hub.active_count(), Ordering::Relaxed);
         self.node
@@ -1329,7 +1579,11 @@ impl RaftDriver {
             .store(self.node.watch_hub.events_sent_total(), Ordering::Relaxed);
     }
 
-    fn take_periodic_snapshot(&mut self) {
+    fn take_local_snapshot(
+        &mut self,
+        force_full: bool,
+        notify: Option<oneshot::Sender<NodeResult<()>>>,
+    ) {
         self.snapshot_in_progress = true;
         let snap_idx = self.applied_index;
         let snap_term = self
@@ -1337,23 +1591,69 @@ impl RaftDriver {
             .log_entry_at(snap_idx)
             .map_or(self.core.term(), |e| e.term);
         let curp_ids = self.core.committed_curp_snapshot_ids();
+        let is_full = force_full
+            || self.last_full_snap_index == 0
+            || self.deltas_since_full >= 16
+            || self.node.mvcc.should_take_full_snapshot();
+        let base_idx = self.last_full_snap_index;
+        let rate = self.node.cfg.snapshot_rate_bytes_per_sec;
         let mvcc = Arc::clone(&self.node.mvcc);
         let store = self.snap_store.clone();
         let wal = self.wal.clone();
+        let pacer = Arc::clone(&self.pacer);
         let done_tx = self.snap_done_tx.clone();
+
         tokio::task::spawn_blocking(move || {
-            let app_data = mvcc.snapshot_bytes();
-            let enveloped = retcd_consensus::encode_snapshot_envelope(&curp_ids, &app_data);
-            if let Err(e) = store.save(&Snapshot {
-                last_index: snap_idx,
-                last_term: snap_term,
-                data: enveloped,
-            }) {
-                tracing::warn!(snap_idx, error = %e, "background snapshot save failed");
+            let captured = if is_full {
+                mvcc.snapshot_local_full()
+            } else {
+                mvcc.snapshot_local_delta()
+            };
+            let captured = match captured {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(snap_idx, error = %e, "background local snapshot capture failed");
+                    if let Some(tx) = notify {
+                        let _ = tx.send(Err(NodeError::Mvcc(e)));
+                    }
+                    let _ = done_tx.send(SnapDoneMsg {
+                        snap_idx,
+                        is_full,
+                        succeeded: false,
+                        referenced_segs: rustc_hash::FxHashSet::default(),
+                        notify: None,
+                    });
+                    return;
+                }
+            };
+            let enveloped = retcd_consensus::encode_snapshot_envelope(&curp_ids, &captured.data);
+            let snap = if is_full {
+                Snapshot::full(snap_idx, snap_term, enveloped)
+            } else {
+                Snapshot::delta(snap_idx, snap_term, base_idx, enveloped)
+            };
+            if let Err(e) = store.save_paced(&snap, rate, Some(&pacer)) {
+                tracing::warn!(snap_idx, error = %e, "background paced snapshot save failed");
+                if let Some(tx) = notify {
+                    let _ = tx.send(Err(NodeError::Storage(e)));
+                }
+                let _ = done_tx.send(SnapDoneMsg {
+                    snap_idx,
+                    is_full,
+                    succeeded: false,
+                    referenced_segs: rustc_hash::FxHashSet::default(),
+                    notify: None,
+                });
                 return;
             }
             let _ = wal.purge_before(snap_idx);
-            let _ = done_tx.send(snap_idx);
+            let _ = done_tx.send(SnapDoneMsg {
+                snap_idx,
+                is_full,
+                succeeded: true,
+                referenced_segs: captured.referenced_cold_segs,
+                notify,
+            });
         });
     }
 }
