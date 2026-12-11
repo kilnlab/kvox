@@ -548,13 +548,14 @@ impl KvoxNode {
             u64::MAX
         };
 
-        // Background 500ms OS memory RSS & disk free-space (`statvfs`) self-protection monitor!
+        // Background 100ms OS memory RSS & 200ms disk free-space (`statvfs`) self-protection monitor!
         {
             let mon_node = Arc::clone(&node);
             let mut mon_sd = shutdown.clone();
             raft_handle.spawn(async move {
-                let mut iv = tokio::time::interval(Duration::from_millis(500));
+                let mut iv = tokio::time::interval(Duration::from_millis(100));
                 iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut refresh_disk = true;
                 loop {
                     tokio::select! {
                         _ = mon_sd.changed() => {
@@ -565,9 +566,18 @@ impl KvoxNode {
                         _ = iv.tick() => {
                             let rss = current_rss_bytes();
                             mon_node.mvcc.update_process_rss(rss);
-                            let (disk_low, avail, _total) = mon_node.disk_guard.refresh();
+                            let (disk_low, avail) = if refresh_disk {
+                                let (low, av, _total) = mon_node.disk_guard.refresh();
+                                mon_node.metrics.disk_avail_bytes.store(av, Ordering::Relaxed);
+                                (low, av)
+                            } else {
+                                (
+                                    mon_node.disk_guard.is_low_space(),
+                                    mon_node.metrics.disk_avail_bytes.load(Ordering::Relaxed),
+                                )
+                            };
+                            refresh_disk = !refresh_disk;
                             mon_node.metrics.process_rss_bytes.store(rss, Ordering::Relaxed);
-                            mon_node.metrics.disk_avail_bytes.store(avail, Ordering::Relaxed);
                             mon_node.metrics.paged_index_blocks.store(
                                 mon_node.mvcc.paged_block_count() as u64,
                                 Ordering::Relaxed,

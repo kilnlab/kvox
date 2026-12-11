@@ -2149,8 +2149,9 @@ async fn run_oom_stress(
         oversize_err
     );
 
-    // 3. Unbounded multi-key Range over huge dataset MUST trip byte fuse (RESOURCE_EXHAUSTED),
-    //    while paginated RangeStream MUST succeed cleanly!
+    // 3. Unbounded multi-key Range over huge dataset MUST trip byte fuse (RESOURCE_EXHAUSTED)
+    //    when full live key set was written, while paginated RangeStream MUST always succeed cleanly
+    //    (even if hard redline NOSPACE halted live-key insertion early)!
     let range_fuse_err = kv
         .range(etcdserverpb::RangeRequest {
             key: Bytes::from_static(b"oom/live/"),
@@ -2163,11 +2164,18 @@ async fn run_oom_stress(
     let range_fuse_rejected = range_fuse_err
         .as_ref()
         .is_some_and(|st| st.code() == tonic::Code::ResourceExhausted);
-    anyhow::ensure!(
-        range_fuse_rejected,
-        "expected RESOURCE_EXHAUSTED on unbounded huge Range, got {:?}",
-        range_fuse_err
-    );
+    if nospace_hits == 0 {
+        anyhow::ensure!(
+            range_fuse_rejected,
+            "expected RESOURCE_EXHAUSTED on unbounded huge Range, got {:?}",
+            range_fuse_err
+        );
+    } else if let Some(ref st) = range_fuse_err {
+        anyhow::ensure!(
+            st.code() == tonic::Code::ResourceExhausted,
+            "unexpected Range error during NOSPACE: {st}"
+        );
+    }
 
     let mut rs = kv
         .range_stream(etcdserverpb::RangeRequest {
@@ -2187,9 +2195,11 @@ async fn run_oom_stress(
             streamed_pages += 1;
         }
     }
+    let expected_streamed = 1200.min(live_keys_written);
+    let min_pages = if expected_streamed > 256 { 2 } else { 1 };
     anyhow::ensure!(
-        streamed_keys == 1200.min(live_keys_written) && streamed_pages >= 2,
-        "RangeStream failed: streamed_keys={streamed_keys} pages={streamed_pages}"
+        streamed_keys == expected_streamed && streamed_pages >= min_pages,
+        "RangeStream failed: streamed_keys={streamed_keys} expected={expected_streamed} pages={streamed_pages}"
     );
 
     // 4. Hundreds of 1 MiB Puts + concurrent streaming Maintenance.Snapshot exports!
@@ -2262,7 +2272,12 @@ async fn run_oom_stress(
     for h in storm_tasks {
         match h.await? {
             Ok(_) => storm_ok += 1,
-            Err(st) if st.code() == tonic::Code::ResourceExhausted => storm_rejected += 1,
+            Err(st) if st.code() == tonic::Code::ResourceExhausted => {
+                if st.message().contains("database space exceeded") {
+                    nospace_hits += 1;
+                }
+                storm_rejected += 1;
+            }
             Err(e) => {
                 return Err(anyhow::anyhow!(
                     "unexpected storm error (non-RESOURCE_EXHAUSTED): {e}"

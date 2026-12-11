@@ -1032,7 +1032,7 @@ wait "$OOM_PID" 2>/dev/null || true
 PIDS[201]=""
 rm -rf "$TMPDIR/oom-node"
 
-# 20b. Ultra-tight 40 MiB budget forcing 85% hard redline -> proactive NOSPACE -> Delete+Compact+Defrag self-healing!
+# 20b. Ultra-tight 16 MiB budget forcing 85% hard redline (13.6 MiB) -> proactive NOSPACE -> Delete+Compact+Defrag self-healing!
 "$KVOX" \
   --id 1 --name oom-redline \
   --listen-peer-addr 127.0.0.1:25812 \
@@ -1042,7 +1042,7 @@ rm -rf "$TMPDIR/oom-node"
   --peers "1=127.0.0.1:25812|127.0.0.1:25822" \
   --wal-sync-mode full \
   --quota-backend-bytes -1 \
-  --memory-budget-bytes 41943040 \
+  --memory-budget-bytes 16777216 \
   --snapshot-bytes 16777216 \
   --cold-segment-mib 8 \
   >"$TMPDIR/oom-redline.log" 2>&1 &
@@ -1065,7 +1065,7 @@ OOM_RL_OUT=$("$KVOX_BENCH" --endpoints=127.0.0.1:25822 oom-stress \
   --server-pid="$OOM_RL_PID" \
   --max-rss-mib=160)
 echo "    [oom-redline] $OOM_RL_OUT"
-echo "$OOM_RL_OUT" | grep -qE "nospace_hits=[1-9]" || { echo "FAIL: expected hard redline NOSPACE under 40 MiB budget: $OOM_RL_OUT" >&2; exit 1; }
+echo "$OOM_RL_OUT" | grep -qE "nospace_hits=[1-9]" || { echo "FAIL: expected hard redline NOSPACE under 16 MiB budget: $OOM_RL_OUT" >&2; exit 1; }
 kill -TERM "$OOM_RL_PID" 2>/dev/null || true
 wait "$OOM_RL_PID" 2>/dev/null || true
 PIDS[201]=""
