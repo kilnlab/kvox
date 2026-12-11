@@ -232,7 +232,10 @@ impl PagedIndex {
 
     /// Flushes `mem` into a brand-new sorted `PagedRun` on `ColdBackend`, spilling any
     /// remaining inline values to `ColdBackend` so each 16 KiB SST block holds hundreds of keys.
-    /// Returns `(old_mem_ram_freed, new_meta_ram_delta_signed_as_old_and_new)`.
+    ///
+    /// Commit-or-rollback exception safe: `mem` is NEVER mutated or cleared until the entire
+    /// `PagedRun` has been built and written to `ColdBackend` without error!
+    /// Returns `(old_mem_ram_freed, new_meta_ram_added)`.
     pub fn flush_mem_map(
         &mut self,
         mem: &mut BTreeMap<Bytes, KeyHistory>,
@@ -245,13 +248,16 @@ impl PagedIndex {
         let mut builder = PagedRunBuilder::new(self.block_target_bytes);
         let mut mem_ram_freed = 0usize;
 
-        let drained = std::mem::take(mem);
-        for (k, mut hist) in drained {
-            mem_ram_freed += k.len() + 64 + hist.ram_bytes();
+        for (k, hist_ref) in mem.iter() {
+            mem_ram_freed += k.len() + 64 + hist_ref.ram_bytes();
+            let mut hist = hist_ref.clone();
             spill_inline_values_to_cold(&mut hist, cold)?;
-            builder.push(k, hist, cold)?;
+            builder.push(k.clone(), hist, cold)?;
         }
         let run = builder.finish(cold)?;
+
+        // Commit ONLY AFTER all fallible I/O succeeded!
+        mem.clear();
         if !run.blocks.is_empty() {
             self.total_meta_ram_bytes += run.meta_ram_bytes;
             self.runs.insert(0, run);
@@ -286,7 +292,54 @@ impl PagedIndex {
         Ok((logical_freed, meta_freed, meta_added))
     }
 
+    /// Removes any keys in `removed` from all paged runs (used when applying `DeltaOp::Remove`
+    /// during delta-snapshot recovery so removed keys never resurrect from base paged runs).
+    /// Commit-or-rollback safe; fast O(blocks) no-op if no block range overlaps `removed`.
+    pub fn remove_keys(
+        &mut self,
+        removed: &FxHashSet<Bytes>,
+        cold: &dyn ColdBackend,
+    ) -> Result<()> {
+        if self.runs.is_empty() || removed.is_empty() {
+            return Ok(());
+        }
+        let overlaps = self.runs.iter().any(|r| {
+            r.blocks.iter().any(|b| {
+                removed.iter().any(|k| {
+                    k.as_ref() >= b.first_key.as_ref() && k.as_ref() <= b.last_key.as_ref()
+                })
+            })
+        });
+        if !overlaps {
+            return Ok(());
+        }
+        let mut iter = MergedPagedIter::new_runs_only(
+            &self.runs,
+            (Bound::Unbounded, Bound::Unbounded),
+            cold,
+            None,
+        )?;
+        let mut builder = PagedRunBuilder::new(self.block_target_bytes);
+        while let Some((k, mut hist)) = iter.next_entry()? {
+            if removed.contains(&k) {
+                continue;
+            }
+            spill_inline_values_to_cold(&mut hist, cold)?;
+            builder.push(k, hist, cold)?;
+        }
+        let merged = builder.finish(cold)?;
+        self.runs.clear();
+        self.total_meta_ram_bytes = 0;
+        if !merged.blocks.is_empty() {
+            self.total_meta_ram_bytes = merged.meta_ram_bytes;
+            self.runs.push(merged);
+        }
+        self.block_cache.clear();
+        Ok(())
+    }
+
     /// Streams all existing runs through a k-way merge into ONE clean sorted run.
+    /// Commit-or-rollback exception safe: `self.runs` is untouched if any I/O error occurs!
     fn merge_all_runs_streaming(
         &mut self,
         compact_rev: Option<i64>,
@@ -296,11 +349,8 @@ impl PagedIndex {
         if self.runs.is_empty() {
             return Ok(0);
         }
-        let old_runs = std::mem::take(&mut self.runs);
-        self.total_meta_ram_bytes = 0;
-
         let mut iter = MergedPagedIter::new_runs_only(
-            &old_runs,
+            &self.runs,
             (Bound::Unbounded, Bound::Unbounded),
             cold,
             None, // uncached streaming scan so compaction never bloats BlockCache!
@@ -326,6 +376,8 @@ impl PagedIndex {
         }
 
         let merged = builder.finish(cold)?;
+        self.runs.clear();
+        self.total_meta_ram_bytes = 0;
         if !merged.blocks.is_empty() {
             self.total_meta_ram_bytes = merged.meta_ram_bytes;
             self.runs.push(merged);
@@ -333,8 +385,54 @@ impl PagedIndex {
         Ok(logical_freed)
     }
 
+    /// Streaming zero-remap-table defragmentation of all paged runs: rewrites every live
+    /// record (`seg_id < min_new_seg`) one key at a time directly into fresh segments (`>= min_new_seg`)
+    /// and builds a fresh `PagedRun` WITHOUT mutating `self.runs` until caller commits after `cold.sync()`.
+    pub fn build_defragged_run_streaming(
+        &self,
+        shadowed_in_mem: &BTreeMap<Bytes, KeyHistory>,
+        min_new_seg: u32,
+        cold: &dyn ColdBackend,
+    ) -> Result<PagedRun> {
+        if self.runs.is_empty() {
+            return Ok(PagedRun::default());
+        }
+        let mut iter = MergedPagedIter::new_runs_only(
+            &self.runs,
+            (Bound::Unbounded, Bound::Unbounded),
+            cold,
+            None,
+        )?;
+        let mut builder = PagedRunBuilder::new(self.block_target_bytes);
+        while let Some((k, mut hist)) = iter.next_entry()? {
+            if shadowed_in_mem.contains_key(&k) {
+                continue;
+            }
+            rewrite_key_history_streaming(&mut hist, min_new_seg, cold)?;
+            spill_inline_values_to_cold(&mut hist, cold)?;
+            builder.push(k, hist, cold)?;
+        }
+        builder.finish(cold)
+    }
+
+    /// Commits a freshly built defragged `PagedRun` (infallible once `cold.sync()` succeeded).
+    pub fn commit_defragged_run(&mut self, merged: PagedRun) -> (usize, usize) {
+        let old_meta = self.total_meta_ram_bytes;
+        self.runs.clear();
+        self.total_meta_ram_bytes = 0;
+        if !merged.blocks.is_empty() {
+            self.total_meta_ram_bytes = merged.meta_ram_bytes;
+            self.runs.push(merged);
+        }
+        self.block_cache.clear();
+        let freed = old_meta.saturating_sub(self.total_meta_ram_bytes);
+        let added = self.total_meta_ram_bytes.saturating_sub(old_meta);
+        (freed, added)
+    }
+
     /// Streams all non-shadowed paged runs to collect every live value/history `ColdPtr`
     /// (excluding SST block pointers themselves, which are rewritten freshly after remap).
+    #[allow(dead_code)]
     pub fn collect_live_data_ptrs(
         &self,
         shadowed_in_mem: &BTreeMap<Bytes, KeyHistory>,
@@ -360,7 +458,8 @@ impl PagedIndex {
     }
 
     /// Rewrites all paged runs into one fresh clean run after `cold.defragment_rewrite`,
-    /// remapping every internal `ColdPtr` via `remap`.
+    /// remapping every internal `ColdPtr` via `remap` (commit-or-rollback safe!).
+    #[allow(dead_code)]
     pub fn rewrite_after_defrag(
         &mut self,
         shadowed_in_mem: &BTreeMap<Bytes, KeyHistory>,
@@ -371,11 +470,8 @@ impl PagedIndex {
             return Ok((0, 0));
         }
         let old_meta = self.total_meta_ram_bytes;
-        let old_runs = std::mem::take(&mut self.runs);
-        self.total_meta_ram_bytes = 0;
-
         let mut iter = MergedPagedIter::new_runs_only(
-            &old_runs,
+            &self.runs,
             (Bound::Unbounded, Bound::Unbounded),
             cold,
             None,
@@ -386,11 +482,13 @@ impl PagedIndex {
             if shadowed_in_mem.contains_key(&k) {
                 continue;
             }
-            remap_key_history_ptrs(&mut hist, remap, cold);
+            remap_key_history_ptrs(&mut hist, remap, cold)?;
             builder.push(k, hist, cold)?;
         }
 
         let merged = builder.finish(cold)?;
+        self.runs.clear();
+        self.total_meta_ram_bytes = 0;
         if !merged.blocks.is_empty() {
             self.total_meta_ram_bytes = merged.meta_ram_bytes;
             self.runs.push(merged);
@@ -432,31 +530,101 @@ pub(crate) fn spill_inline_values_to_cold(
     Ok(())
 }
 
+/// Rewrites every cold pointer in `hist` with `seg_id < min_new_seg` directly into fresh
+/// cold segments (`>= min_new_seg`), propagating every storage/codec error cleanly.
+pub(crate) fn rewrite_key_history_streaming(
+    hist: &mut KeyHistory,
+    min_new_seg: u32,
+    cold: &dyn ColdBackend,
+) -> Result<()> {
+    for chunk in &mut hist.cold_chunks {
+        let needs_val_rewrite = chunk
+            .external_val_ptrs
+            .iter()
+            .any(|p| p.seg_id < min_new_seg);
+        if needs_val_rewrite {
+            let raw = cold
+                .read_uncached(chunk.ptr)
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+            let mut entries = decode_history_chunk(&raw)?;
+            let mut new_ext = Vec::with_capacity(chunk.external_val_ptrs.len());
+            for e in &mut entries {
+                if let HistoryEntry::Put(hv) = e {
+                    if let ValueSlot::Cold { ptr, .. } = &mut hv.value {
+                        if ptr.seg_id < min_new_seg {
+                            let vbytes = cold
+                                .read_uncached(*ptr)
+                                .map_err(|err| MvccError::ColdStorage(err.to_string()))?;
+                            let np = cold
+                                .append(&vbytes)
+                                .map_err(|err| MvccError::ColdStorage(err.to_string()))?;
+                            *ptr = np;
+                        }
+                        new_ext.push(*ptr);
+                    }
+                }
+            }
+            let reencoded = encode_history_chunk(&entries);
+            let np = cold
+                .append(&reencoded)
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+            chunk.ptr = np;
+            chunk.external_val_ptrs = new_ext;
+        } else if chunk.ptr.seg_id < min_new_seg {
+            let raw = cold
+                .read_uncached(chunk.ptr)
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+            let np = cold
+                .append(&raw)
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+            chunk.ptr = np;
+        }
+    }
+    for e in &mut hist.hot {
+        if let HistoryEntry::Put(hv) = e {
+            if let ValueSlot::Cold { ptr, .. } = &mut hv.value {
+                if ptr.seg_id < min_new_seg {
+                    let vbytes = cold
+                        .read_uncached(*ptr)
+                        .map_err(|err| MvccError::ColdStorage(err.to_string()))?;
+                    let np = cold
+                        .append(&vbytes)
+                        .map_err(|err| MvccError::ColdStorage(err.to_string()))?;
+                    *ptr = np;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 pub(crate) fn remap_key_history_ptrs(
     hist: &mut KeyHistory,
     remap: &FxHashMap<ColdPtr, ColdPtr>,
     cold: &dyn ColdBackend,
-) {
+) -> Result<()> {
     for chunk in &mut hist.cold_chunks {
         if !chunk.external_val_ptrs.is_empty() {
             let cur_ptr = remap.get(&chunk.ptr).copied().unwrap_or(chunk.ptr);
-            if let Ok(raw) = cold.read_uncached(cur_ptr) {
-                if let Ok(mut entries) = decode_history_chunk(&raw) {
-                    for e in &mut entries {
-                        if let HistoryEntry::Put(hv) = e {
-                            if let ValueSlot::Cold { ptr, .. } = &mut hv.value {
-                                if let Some(&np) = remap.get(ptr) {
-                                    *ptr = np;
-                                }
-                            }
+            let raw = cold
+                .read_uncached(cur_ptr)
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+            let mut entries = decode_history_chunk(&raw)?;
+            for e in &mut entries {
+                if let HistoryEntry::Put(hv) = e {
+                    if let ValueSlot::Cold { ptr, .. } = &mut hv.value {
+                        if let Some(&np) = remap.get(ptr) {
+                            *ptr = np;
                         }
-                    }
-                    let reencoded = encode_history_chunk(&entries);
-                    if let Ok(np) = cold.append(&reencoded) {
-                        chunk.ptr = np;
                     }
                 }
             }
+            let reencoded = encode_history_chunk(&entries);
+            let np = cold
+                .append(&reencoded)
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+            chunk.ptr = np;
             for ep in &mut chunk.external_val_ptrs {
                 if let Some(&np) = remap.get(ep) {
                     *ep = np;
@@ -475,6 +643,7 @@ pub(crate) fn remap_key_history_ptrs(
             }
         }
     }
+    Ok(())
 }
 
 /// Streaming builder that packs sorted `(Bytes, KeyHistory)` pairs into ~16 KiB SST blocks.

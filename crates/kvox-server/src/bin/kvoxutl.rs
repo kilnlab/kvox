@@ -1,15 +1,38 @@
 //! `kvoxutl`: offline administration, disaster-recovery, and live Go `etcd` migration utility
 //! for `kvox` snapshots (`KSDB` v1, compatible with `etcdctl snapshot save`).
 
+use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use kvox_server::config::{parse_node_id, ServerConfig, TlsConfig};
-use kvox_server::migrate::{parse_endpoints, run_migrate, MigrateOptions};
+use kvox_server::migrate::{parse_endpoints, resolve_credentials, run_migrate, MigrateOptions};
 use kvox_server::mirror::{run_mirror, MirrorOptions};
 use kvox_server::snapshot_io::{inspect_offline_snapshot, restore_offline_snapshot};
 use kvox_storage::SyncMode;
 use tokio::sync::watch as tokio_watch;
+
+fn prompt_password_stdin(user: &str) -> Result<String, String> {
+    eprint!("Password for '{user}': ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read password for '{user}': {e}"))?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn env_non_empty(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(v) = std::env::var(key) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -49,9 +72,14 @@ enum TopCmd {
         #[arg(long)]
         key: Option<PathBuf>,
 
-        /// Optional `username:password` credentials for Auth-enabled source etcd.
+        /// Optional username (or `username:password`, discouraged) for Auth-enabled source etcd.
+        /// Prefer `--password-file`, `KVOX_PASSWORD`/`ETCDCTL_PASSWORD`, or interactive prompt.
         #[arg(long)]
         user: Option<String>,
+
+        /// File containing password for `--user` (avoids leaking password in process argv).
+        #[arg(long)]
+        password_file: Option<PathBuf>,
 
         /// Output path for the exported `KSDB` v1 snapshot file (ready for `kvoxutl snapshot restore`).
         #[arg(long)]
@@ -73,9 +101,14 @@ enum TopCmd {
         #[arg(long)]
         to_key: Option<PathBuf>,
 
-        /// Optional `username:password` credentials for Auth-enabled target cluster.
+        /// Optional username (or `username:password`, discouraged) for Auth-enabled target cluster.
+        /// Prefer `--to-password-file`, `KVOX_TO_PASSWORD`, or interactive prompt.
         #[arg(long)]
         to_user: Option<String>,
+
+        /// File containing password for `--to-user` (avoids leaking password in process argv).
+        #[arg(long)]
+        to_password_file: Option<PathBuf>,
 
         /// Maximum keys fetched per paginated `KV.Range` RPC (default: 1000).
         #[arg(long, default_value_t = 1000)]
@@ -114,9 +147,14 @@ enum TopCmd {
         #[arg(long)]
         key: Option<PathBuf>,
 
-        /// Optional `username:password` credentials for Auth-enabled source cluster.
+        /// Optional username (or `username:password`, discouraged) for Auth-enabled source cluster.
+        /// Prefer `--password-file`, `KVOX_PASSWORD`/`ETCDCTL_PASSWORD`, or interactive prompt.
         #[arg(long)]
         user: Option<String>,
+
+        /// File containing password for `--user` (avoids leaking password in process argv).
+        #[arg(long)]
+        password_file: Option<PathBuf>,
 
         /// Trusted CA certificate file (PEM) for TLS/mTLS connection to target cluster.
         #[arg(long)]
@@ -130,9 +168,14 @@ enum TopCmd {
         #[arg(long)]
         to_key: Option<PathBuf>,
 
-        /// Optional `username:password` credentials for Auth-enabled target cluster.
+        /// Optional username (or `username:password`, discouraged) for Auth-enabled target cluster.
+        /// Prefer `--to-password-file`, `KVOX_TO_PASSWORD`, or interactive prompt.
         #[arg(long)]
         to_user: Option<String>,
+
+        /// File containing password for `--to-user` (avoids leaking password in process argv).
+        #[arg(long)]
+        to_password_file: Option<PathBuf>,
 
         /// Migrate Auth/RBAC Users, Roles, and Permissions alongside live KV mirroring.
         #[arg(long, default_value_t = false)]
@@ -257,16 +300,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cert,
             key,
             user,
+            password_file,
             out,
             to_endpoints,
             to_cacert,
             to_cert,
             to_key,
             to_user,
+            to_password_file,
             page_size,
             revision,
             include_auth,
         } => {
+            let env_user = env_non_empty(&["KVOX_USER", "ETCDCTL_USER"]);
+            let env_pw = env_non_empty(&["KVOX_PASSWORD", "ETCDCTL_PASSWORD"]);
+            let resolved_user = resolve_credentials(
+                user.as_deref(),
+                password_file.as_deref(),
+                env_user.as_deref(),
+                env_pw.as_deref(),
+                "user",
+                prompt_password_stdin,
+            )?;
+            let env_to_user = env_non_empty(&["KVOX_TO_USER"]);
+            let env_to_pw = env_non_empty(&["KVOX_TO_PASSWORD"]);
+            let resolved_to_user = resolve_credentials(
+                to_user.as_deref(),
+                to_password_file.as_deref(),
+                env_to_user.as_deref(),
+                env_to_pw.as_deref(),
+                "to-user",
+                prompt_password_stdin,
+            )?;
+
             let from_tls = TlsConfig {
                 cert_file: cert,
                 key_file: key,
@@ -290,13 +356,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let summary = rt.block_on(run_migrate(MigrateOptions {
                 from_endpoints: from_eps,
                 from_tls,
-                from_user: user,
+                from_user: resolved_user,
                 page_size,
                 revision,
                 out_path: out.clone(),
                 to_endpoints: to_eps,
                 to_tls,
-                to_user,
+                to_user: resolved_to_user,
                 include_auth,
             }))?;
             println!(
@@ -345,16 +411,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cert,
             key,
             user,
+            password_file,
             to_cacert,
             to_cert,
             to_key,
             to_user,
+            to_password_file,
             include_auth,
             verify,
             page_size,
             report_interval_ms,
             stop_after_idle_ms,
         } => {
+            let env_user = env_non_empty(&["KVOX_USER", "ETCDCTL_USER"]);
+            let env_pw = env_non_empty(&["KVOX_PASSWORD", "ETCDCTL_PASSWORD"]);
+            let resolved_user = resolve_credentials(
+                user.as_deref(),
+                password_file.as_deref(),
+                env_user.as_deref(),
+                env_pw.as_deref(),
+                "user",
+                prompt_password_stdin,
+            )?;
+            let env_to_user = env_non_empty(&["KVOX_TO_USER"]);
+            let env_to_pw = env_non_empty(&["KVOX_TO_PASSWORD"]);
+            let resolved_to_user = resolve_credentials(
+                to_user.as_deref(),
+                to_password_file.as_deref(),
+                env_to_user.as_deref(),
+                env_to_pw.as_deref(),
+                "to-user",
+                prompt_password_stdin,
+            )?;
+
             let from_tls = TlsConfig {
                 cert_file: cert,
                 key_file: key,
@@ -400,10 +489,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     MirrorOptions {
                         from_endpoints: from_eps,
                         from_tls,
-                        from_user: user,
+                        from_user: resolved_user,
                         to_endpoints: to_eps,
                         to_tls,
-                        to_user,
+                        to_user: resolved_to_user,
                         include_auth,
                         verify,
                         page_size,
@@ -415,12 +504,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await
             })?;
             println!(
-                "mirror completed: from={} (version={}) -> to={} snap_rev={} synced_rev={} initial_keys={} leases={} inc_puts={} inc_deletes={} auth_migrated={}",
+                "mirror completed: from={} (version={}) -> to={} snap_rev={} synced_rev={} target_rev={} lag_revisions={} compaction_resyncs={} initial_keys={} leases={} inc_puts={} inc_deletes={} auth_migrated={}",
                 report.source_endpoint,
                 report.source_version,
                 report.target_endpoint,
                 report.snap_revision,
                 report.last_synced_revision,
+                report.target_revision,
+                report.lag_revisions,
+                report.compaction_resyncs,
                 report.initial_keys_synced,
                 report.initial_leases_mapped,
                 report.incremental_puts,

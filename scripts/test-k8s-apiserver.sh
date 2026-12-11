@@ -738,6 +738,186 @@ sleep 1.2
 "$ETCDCTL" --endpoints="$KVOX_CTL_EPS" endpoint health >/dev/null
 echo "  [OK] Killed leader node ${LEADER_ID}, kube-apiserver seamlessly survived failover, restarted node rejoined!"
 
+echo "=== 7. Verifying Standard etcd_* & grpc_server_* Prometheus Metrics on /metrics ==="
+METRICS_BODY="$(curl -sf "http://127.0.0.1:27301/metrics")"
+for metric in \
+  "etcd_server_has_leader" \
+  "etcd_server_is_leader" \
+  "etcd_server_leader_changes_seen_total" \
+  "etcd_disk_wal_fsync_duration_seconds_bucket" \
+  "etcd_disk_backend_commit_duration_seconds_bucket" \
+  "etcd_mvcc_db_total_size_in_bytes" \
+  "etcd_debugging_mvcc_watcher_total" \
+  "grpc_server_started_total" \
+  "grpc_server_handled_total" \
+  "grpc_server_handling_seconds_bucket"; do
+  if ! grep -q "^${metric}" <<<"$METRICS_BODY"; then
+    echo "FAIL: /metrics missing required standard Prometheus metric '${metric}'!" >&2
+    exit 1
+  fi
+done
+echo "  [OK] All 10 standard etcd_* & grpc_server_* Prometheus metrics present on /metrics!"
+
+echo "=== 8. Verifying WithRequireLeader (hasleader: true) Watch Disconnect on Quorum Loss ==="
+# Stop kube-apiserver cleanly before isolating node 1 (killing nodes 2 & 3 -> quorum loss)
+kill -9 "$API_PID" 2>/dev/null || true
+wait "$API_PID" 2>/dev/null || true
+API_PID=""
+
+python3 - "127.0.0.1:27201" "${STORE_PIDS[2]}" "${STORE_PIDS[3]}" "$ETCDCTL" <<'PY'
+import os, signal, subprocess, sys, time
+ep, p2, p3, etcdctl = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+# Start an active watch on node 1 with etcdctl (uses Watch stream) and verify it fails/exits
+# or verify via raw gRPC/go-client `hasleader: true` header once quorum is lost!
+# Here we invoke a minimal Go snippet or raw HTTP/2 Watch with `hasleader: true` header!
+import socket, struct
+host, port = ep.split(":")
+port = int(port)
+
+def send_h2(sock, ftype, flags, sid, payload):
+    hdr = struct.pack(">I", len(payload))[1:] + struct.pack(">BBI", ftype, flags, sid & 0x7FFFFFFF)
+    sock.sendall(hdr + payload)
+
+def read_h2(sock):
+    hdr = b""
+    while len(hdr) < 9:
+        c = sock.recv(9 - len(hdr))
+        if not c:
+            return None
+        hdr += c
+    length = int.from_bytes(hdr[:3], "big")
+    ftype, flags, sid = struct.unpack(">BBI", hdr[3:])
+    sid &= 0x7FFFFFFF
+    payload = b""
+    while len(payload) < length:
+        c = sock.recv(length - len(payload))
+        if not c:
+            break
+        payload += c
+    return (ftype, flags, sid, payload)
+
+def enc_hdr(k, v):
+    kb, vb = k.encode(), v.encode()
+    return bytes([0x00, len(kb)]) + kb + bytes([len(vb)]) + vb
+
+s = socket.create_connection((host, port), timeout=5)
+s.settimeout(6.0)
+s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+send_h2(s, 0x4, 0x0, 0, b"")
+for _ in range(4):
+    fr = read_h2(s)
+    if fr and fr[0] == 0x4 and (fr[1] & 0x1) == 0:
+        send_h2(s, 0x4, 0x1, 0, b"")
+        break
+
+hdrs = (
+    bytes([0x83, 0x86])
+    + enc_hdr(":path", "/etcdserverpb.Watch/Watch")
+    + enc_hdr(":authority", f"{host}:{port}")
+    + enc_hdr("content-type", "application/grpc")
+    + enc_hdr("te", "trailers")
+    + enc_hdr("hasleader", "true")
+)
+send_h2(s, 0x1, 0x4, 1, hdrs)
+# WatchRequest { create_request: WatchCreateRequest { key: "k8s-rl/", range_end: "k8s-rl0" } }
+wcr = b"\x0a\x07k8s-rl/\x12\x07k8s-rl0"
+wreq = b"\x0a" + bytes([len(wcr)]) + wcr
+send_h2(s, 0x0, 0x0, 1, struct.pack(">BI", 0, len(wreq)) + wreq)
+
+# Read initial WatchResponse(created=true) before killing quorum!
+got_created = False
+for _ in range(10):
+    fr = read_h2(s)
+    assert fr is not None, "watch closed prematurely before quorum loss"
+    if fr[0] == 0x0 and fr[2] == 1 and len(fr[3]) >= 5:
+        got_created = True
+        break
+assert got_created, "did not receive Watch created response"
+
+# Now kill nodes 2 & 3 -> node 1 loses quorum & steps down!
+for pid in (p2, p3):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+# Active Watch stream with `hasleader: true` MUST receive trailers/END_STREAM within 5s (not hang)!
+terminated = False
+deadline = time.time() + 5.5
+while time.time() < deadline:
+    fr = read_h2(s)
+    if fr is None:
+        terminated = True
+        break
+    if fr[2] == 1 and ((fr[0] == 0x1 and (fr[1] & 0x1)) or fr[0] == 0x3):
+        terminated = True
+        break
+s.close()
+assert terminated, "FAIL: Watch stream with hasleader:true hung instead of disconnecting on quorum loss!"
+print("  [OK] Active Watch with hasleader:true disconnected promptly upon quorum loss!")
+PY
+
+stop_all
+
+echo "=== 9. Verifying DNS SAN-Only Full-Link mTLS (DNS:localhost, ZERO IP SANs!) ==="
+DNS_DIR="$TMPDIR/dns-mtls"
+mkdir -p "$DNS_DIR"
+openssl genrsa -out "$DNS_DIR/ca.key" 2048 2>/dev/null
+openssl req -x509 -new -nodes -key "$DNS_DIR/ca.key" -subj "/CN=kvox-dns-ca" -days 1 -out "$DNS_DIR/ca.crt" 2>/dev/null
+cat >"$DNS_DIR/ext.cnf" <<'EOF'
+subjectAltName = DNS:localhost
+extendedKeyUsage = serverAuth,clientAuth
+EOF
+for name in node1 node2 node3 client; do
+  openssl genrsa -out "$DNS_DIR/${name}.key" 2048 2>/dev/null
+  openssl req -new -key "$DNS_DIR/${name}.key" -subj "/CN=${name}" -out "$DNS_DIR/${name}.csr" 2>/dev/null
+  openssl x509 -req -in "$DNS_DIR/${name}.csr" -CA "$DNS_DIR/ca.crt" -CAkey "$DNS_DIR/ca.key" \
+    -CAcreateserial -days 1 -extfile "$DNS_DIR/ext.cnf" -out "$DNS_DIR/${name}.crt" 2>/dev/null
+done
+DNS_PEERS="1=localhost:27601|localhost:27701,2=localhost:27602|localhost:27702,3=localhost:27603|localhost:27703"
+STORE_PIDS=()
+for id in 1 2 3; do
+  "$KVOX" \
+    --id "$id" --name "node${id}" \
+    --listen-peer-urls "https://127.0.0.1:$((27600 + id))" \
+    --listen-client-urls "https://127.0.0.1:$((27700 + id))" \
+    --data-dir "$TMPDIR/dns-n${id}" \
+    --peers "$DNS_PEERS" \
+    --wal-sync-mode full \
+    --cert-file "$DNS_DIR/node${id}.crt" \
+    --key-file "$DNS_DIR/node${id}.key" \
+    --trusted-ca-file "$DNS_DIR/ca.crt" \
+    --client-cert-auth \
+    --peer-cert-file "$DNS_DIR/node${id}.crt" \
+    --peer-key-file "$DNS_DIR/node${id}.key" \
+    --peer-trusted-ca-file "$DNS_DIR/ca.crt" \
+    --peer-client-cert-auth \
+    >"$TMPDIR/dns-n${id}.log" 2>&1 &
+  STORE_PIDS[$id]=$!
+done
+DNS_OK=0
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" \
+    --endpoints="https://localhost:27701,https://localhost:27702,https://localhost:27703" \
+    --cacert="$DNS_DIR/ca.crt" --cert="$DNS_DIR/client.crt" --key="$DNS_DIR/client.key" \
+    endpoint health >/dev/null 2>&1; then
+    DNS_OK=1
+    break
+  fi
+  sleep 0.25
+done
+if [[ "$DNS_OK" != "1" ]]; then
+  echo "FAIL: 3-node DNS-SAN-only mTLS cluster failed to become healthy!" >&2
+  cat "$TMPDIR/dns-n1.log" >&2 || true
+  exit 1
+fi
+"$ETCDCTL" \
+  --endpoints="https://localhost:27701,https://localhost:27702,https://localhost:27703" \
+  --cacert="$DNS_DIR/ca.crt" --cert="$DNS_DIR/client.crt" --key="$DNS_DIR/client.key" \
+  put dns-mtls/check "verified-dns-san" >/dev/null
+[[ "$("$ETCDCTL" --endpoints="https://localhost:27702" --cacert="$DNS_DIR/ca.crt" --cert="$DNS_DIR/client.crt" --key="$DNS_DIR/client.key" get dns-mtls/check --print-value-only)" == "verified-dns-san" ]]
+echo "  [OK] 3-node DNS SAN-only (DNS:localhost, zero IP SANs) full-link Peer + Client mTLS verified!"
+
 stop_all
 
 echo ""

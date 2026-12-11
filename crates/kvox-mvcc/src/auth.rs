@@ -91,6 +91,17 @@ pub struct AuthRole {
     pub permissions: Vec<AuthPermission>,
 }
 
+/// Snapshot of a single user's credentials extracted under a sub-microsecond read lock
+/// so the 100,000-iteration PBKDF2 verification can run OFF the MVCC lock on a blocking thread.
+#[derive(Debug, Clone)]
+pub struct PreparedLogin {
+    pub username: String,
+    pub hashed_password: String,
+    pub no_password: bool,
+    pub password_gen: u64,
+    pub signing_key: [u8; 32],
+}
+
 /// Verified caller identity extracted from a signed Bearer/etcd token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthIdentity {
@@ -197,6 +208,10 @@ impl AuthState {
                 if self.users.contains_key(name) {
                     return Err(MvccError::UserAlreadyExist);
                 }
+                // Strictly monotonic `auth_revision` as `password_gen` guarantees deleting
+                // and re-adding the same username can NEVER revive old signed tokens!
+                self.auth_revision = self.auth_revision.saturating_add(1);
+                let user_gen = self.auth_revision;
                 self.users.insert(
                     name.clone(),
                     AuthUser {
@@ -208,10 +223,9 @@ impl AuthState {
                         },
                         no_password: *no_password,
                         roles: BTreeSet::new(),
-                        password_gen: 1,
+                        password_gen: user_gen,
                     },
                 );
-                self.auth_revision = self.auth_revision.saturating_add(1);
                 Ok(self.auth_revision)
             }
             AuthCommand::UserDelete { name } => {
@@ -234,10 +248,18 @@ impl AuthState {
                 let Some(u) = self.users.get_mut(name) else {
                     return Err(MvccError::UserNotFound);
                 };
-                u.hashed_password = hashed_password.clone();
-                u.no_password = false;
-                u.password_gen = u.password_gen.saturating_add(1);
+                if u.no_password {
+                    // Match etcd v3.7: `--no-password` users remain passwordless; still rotate
+                    // `password_gen` to invalidate prior forwarded tokens.
+                    u.hashed_password.clear();
+                } else {
+                    if hashed_password.is_empty() {
+                        return Err(MvccError::InvalidAuthMgmt);
+                    }
+                    u.hashed_password = hashed_password.clone();
+                }
                 self.auth_revision = self.auth_revision.saturating_add(1);
+                u.password_gen = self.auth_revision;
                 Ok(self.auth_revision)
             }
             AuthCommand::UserGrantRole { user, role } => {
@@ -300,8 +322,12 @@ impl AuthState {
                 Ok(self.auth_revision)
             }
             AuthCommand::RoleGrantPermission { role, perm } => {
-                if perm.key.is_empty() {
+                if perm.key.is_empty() && perm.range_end.is_empty() {
                     return Err(MvccError::EmptyKey);
+                }
+                // Allow valid full-keyspace ("", "\0") and reject inverted ranges (key >= range_end).
+                if normalize_half_open_interval(&perm.key, &perm.range_end).is_none() {
+                    return Err(MvccError::InvalidAuthMgmt);
                 }
                 let Some(r) = self.roles.get_mut(role) else {
                     return Err(MvccError::RoleNotFound);
@@ -338,26 +364,24 @@ impl AuthState {
         }
     }
 
-    /// Authenticates `name` + `password` and mints a cluster-verifiable HMAC-SHA256 Bearer token.
-    pub fn authenticate(&self, name: &str, password: &str, now_unix_secs: u64) -> Result<String> {
+    /// Extracts a lock-free [`PreparedLogin`] snapshot so PBKDF2 runs off the MVCC lock.
+    pub fn prepare_login(&self, name: &str) -> Result<Option<PreparedLogin>> {
         if !self.enabled {
             return Err(MvccError::AuthNotEnabled);
         }
-        let Some(user) = self.users.get(name) else {
-            return Err(MvccError::AuthFailed);
-        };
-        if user.no_password || !verify_password(password, &user.hashed_password) {
-            return Err(MvccError::AuthFailed);
-        }
-        let exp = now_unix_secs.saturating_add(DEFAULT_TOKEN_TTL_SECS);
-        let payload = format!(
-            "kvox.v1.{}.{}.{}",
-            hex_encode(name.as_bytes()),
-            user.password_gen,
-            exp
-        );
-        let sig = sign_token_hmac(&self.signing_key, payload.as_bytes());
-        Ok(format!("{payload}.{}", hex_encode(&sig)))
+        Ok(self.users.get(name).map(|u| PreparedLogin {
+            username: u.name.clone(),
+            hashed_password: u.hashed_password.clone(),
+            no_password: u.no_password,
+            password_gen: u.password_gen,
+            signing_key: self.signing_key,
+        }))
+    }
+
+    /// Authenticates `name` + `password` and mints a cluster-verifiable HMAC-SHA256 Bearer token.
+    pub fn authenticate(&self, name: &str, password: &str, now_unix_secs: u64) -> Result<String> {
+        let prepared = self.prepare_login(name)?;
+        complete_login(prepared, password, now_unix_secs)
     }
 
     /// Validates a Bearer/etcd token string and resolves the live user identity.
@@ -458,8 +482,8 @@ impl AuthState {
             return true;
         }
         let Some((req_lo, req_hi)) = normalize_half_open_interval(req_key, req_range_end) else {
-            // Empty range request does not read or mutate any key.
-            return true;
+            // Fail-closed: invalid empty ("", "") or inverted range is NEVER permitted.
+            return false;
         };
 
         let mut granted: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
@@ -598,6 +622,11 @@ impl AuthState {
         for _ in 0..role_cnt {
             let name = read_str(raw, pos)?;
             let perm_cnt = read_u32(raw, pos)? as usize;
+            if perm_cnt > raw.len().saturating_sub(*pos) / 9 {
+                return Err(MvccError::InvalidSnapshot(format!(
+                    "auth role perm count {perm_cnt} exceeds remaining snapshot bytes"
+                )));
+            }
             let mut permissions = Vec::with_capacity(perm_cnt);
             for _ in 0..perm_cnt {
                 let perm_type = AuthPermType::from_u8(read_u8(raw, pos)?)?;
@@ -623,12 +652,16 @@ impl AuthState {
 }
 
 /// Converts an etcd `(key, range_end)` pair into a half-open interval `[lo, hi)` where
-/// `hi == None` denotes `+infinity`. Returns `None` for empty ranges (`key >= range_end`).
+/// `hi == None` denotes `+infinity`. Returns `None` ONLY for invalid empty `("", "")` or
+/// inverted ranges (`key >= range_end` when `range_end != ""` and `range_end != "\0"`).
+///
+/// Crucially, `("", "\0")` and `("\0", "\0")` both map to `Some(([], None))` (entire keyspace),
+/// preventing `Watch { key: "", range_end: "\0" }` from ever bypassing RBAC!
 fn normalize_half_open_interval(
     key: &[u8],
     range_end: &[u8],
 ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-    if key.is_empty() {
+    if key.is_empty() && range_end.is_empty() {
         return None;
     }
     if range_end.is_empty() {
@@ -649,6 +682,76 @@ fn normalize_half_open_interval(
         return None;
     }
     Some((key.to_vec(), Some(range_end.to_vec())))
+}
+
+/// Completes PBKDF2-HMAC-SHA256 verification and token minting OFF the MVCC read lock.
+/// Executes a constant-cost dummy 100,000-iteration PBKDF2 derivation for non-existent or
+/// `--no-password` users to prevent username enumeration via response timing side channels.
+pub fn complete_login(
+    prepared: Option<PreparedLogin>,
+    password: &str,
+    now_unix_secs: u64,
+) -> Result<String> {
+    const DUMMY_SALT: [u8; 16] = [0xA5; 16];
+    let Some(user) = prepared else {
+        if let Some(iters) = NonZeroU32::new(PBKDF2_ITERATIONS) {
+            let mut dk = [0u8; 32];
+            pbkdf2::derive(
+                pbkdf2::PBKDF2_HMAC_SHA256,
+                iters,
+                &DUMMY_SALT,
+                password.as_bytes(),
+                &mut dk,
+            );
+        }
+        return Err(MvccError::AuthFailed);
+    };
+    if user.no_password {
+        if let Some(iters) = NonZeroU32::new(PBKDF2_ITERATIONS) {
+            let mut dk = [0u8; 32];
+            pbkdf2::derive(
+                pbkdf2::PBKDF2_HMAC_SHA256,
+                iters,
+                &DUMMY_SALT,
+                password.as_bytes(),
+                &mut dk,
+            );
+        }
+        return Err(MvccError::AuthFailed);
+    }
+    if !verify_password(password, &user.hashed_password) {
+        return Err(MvccError::AuthFailed);
+    }
+    let exp = now_unix_secs.saturating_add(DEFAULT_TOKEN_TTL_SECS);
+    let payload = format!(
+        "kvox.v1.{}.{}.{}",
+        hex_encode(user.username.as_bytes()),
+        user.password_gen,
+        exp
+    );
+    let sig = sign_token_hmac(&user.signing_key, payload.as_bytes());
+    Ok(format!("{payload}.{}", hex_encode(&sig)))
+}
+
+/// Validates whether `stored` is a well-formed `pbkdf2-sha256:<iters>:<salt_hex>:<dk_hex>` string.
+pub fn is_valid_hashed_password(stored: &str) -> bool {
+    let parts: Vec<&str> = stored.split(':').collect();
+    if parts.len() != 4 || parts[0] != "pbkdf2-sha256" {
+        return false;
+    }
+    let Ok(iters) = parts[1].parse::<u32>() else {
+        return false;
+    };
+    if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&iters) {
+        return false;
+    }
+    let Some(salt) = hex_decode(parts[2]) else {
+        return false;
+    };
+    let Some(dk) = hex_decode(parts[3]) else {
+        return false;
+    };
+    salt.len() == 16 && dk.len() == 32
 }
 
 /// Standard PBKDF2-HMAC-SHA256 (100,000 iterations via `ring`) password hashing, executed before
@@ -1048,5 +1151,184 @@ mod tests {
         let decoded = AuthState::decode_snapshot(&buf, &mut pos).expect("decode");
         assert_eq!(decoded, st);
         assert_eq!(pos, buf.len());
+    }
+
+    #[test]
+    fn test_p0_rbac_empty_key_watch_all_cannot_bypass_auth() {
+        let mut st = AuthState::default();
+        st.apply(&AuthCommand::UserAdd {
+            name: "root".into(),
+            hashed_password: hash_password_with_salt("r", [1u8; 16]),
+            no_password: false,
+        })
+        .expect("root");
+        st.apply(&AuthCommand::RoleAdd {
+            name: "root".into(),
+        })
+        .expect("role");
+        st.apply(&AuthCommand::UserGrantRole {
+            user: "root".into(),
+            role: "root".into(),
+        })
+        .expect("grant");
+        st.apply(&AuthCommand::Enable {
+            signing_key: [9u8; 32],
+        })
+        .expect("enable");
+
+        st.apply(&AuthCommand::UserAdd {
+            name: "alice".into(),
+            hashed_password: hash_password_with_salt("a", [2u8; 16]),
+            no_password: false,
+        })
+        .expect("alice");
+        st.apply(&AuthCommand::RoleAdd {
+            name: "scoped".into(),
+        })
+        .expect("scoped");
+        st.apply(&AuthCommand::RoleGrantPermission {
+            role: "scoped".into(),
+            perm: AuthPermission {
+                perm_type: AuthPermType::ReadWrite,
+                key: Bytes::from_static(b"tenant-a/"),
+                range_end: Bytes::from_static(b"tenant-a0"),
+            },
+        })
+        .expect("grant scoped");
+        st.apply(&AuthCommand::UserGrantRole {
+            user: "alice".into(),
+            role: "scoped".into(),
+        })
+        .expect("grant role");
+
+        // CRITICAL RBAC BYPASS CHECK: Watch { key: "", range_end: "\0" } watches ALL keys!
+        assert!(
+            !st.is_range_permitted("alice", b"", b"\0", false),
+            "Watch {{ key: \"\", range_end: \"\\0\" }} MUST NOT bypass RBAC for scoped user!"
+        );
+        assert!(
+            !st.is_range_permitted("alice", b"", b"zzz", false),
+            "Range [\"\", \"zzz\") MUST NOT bypass RBAC!"
+        );
+        assert!(
+            !st.is_range_permitted("alice", b"", b"", false),
+            "empty (\"\", \"\") must fail closed for non-root user"
+        );
+        assert!(
+            !st.is_range_permitted("alice", b"z", b"a", false),
+            "inverted range must fail closed for non-root user"
+        );
+
+        // RoleGrantPermission MUST allow valid full-keyspace ("", "\0") and reject inverted ("z", "a").
+        st.apply(&AuthCommand::RoleAdd {
+            name: "reader-all".into(),
+        })
+        .expect("reader-all");
+        st.apply(&AuthCommand::RoleGrantPermission {
+            role: "reader-all".into(),
+            perm: AuthPermission {
+                perm_type: AuthPermType::Read,
+                key: Bytes::new(),
+                range_end: Bytes::from_static(b"\0"),
+            },
+        })
+        .expect("RoleGrantPermission must allow full-keyspace (\"\", \"\\0\")");
+        assert!(
+            st.apply(&AuthCommand::RoleGrantPermission {
+                role: "reader-all".into(),
+                perm: AuthPermission {
+                    perm_type: AuthPermType::Read,
+                    key: Bytes::from_static(b"z"),
+                    range_end: Bytes::from_static(b"a"),
+                },
+            })
+            .is_err(),
+            "RoleGrantPermission MUST reject inverted range key >= range_end!"
+        );
+        st.apply(&AuthCommand::UserAdd {
+            name: "bob".into(),
+            hashed_password: hash_password_with_salt("b", [3u8; 16]),
+            no_password: false,
+        })
+        .expect("bob");
+        st.apply(&AuthCommand::UserGrantRole {
+            user: "bob".into(),
+            role: "reader-all".into(),
+        })
+        .expect("bob role");
+        assert!(st.is_range_permitted("bob", b"", b"\0", false));
+        assert!(!st.is_range_permitted("bob", b"", b"\0", true));
+    }
+
+    #[test]
+    fn test_p0_deleted_and_readded_user_cannot_revive_old_token() {
+        let mut st = AuthState::default();
+        st.apply(&AuthCommand::UserAdd {
+            name: "root".into(),
+            hashed_password: hash_password_with_salt("r", [1u8; 16]),
+            no_password: false,
+        })
+        .expect("root");
+        st.apply(&AuthCommand::RoleAdd {
+            name: "root".into(),
+        })
+        .expect("role");
+        st.apply(&AuthCommand::UserGrantRole {
+            user: "root".into(),
+            role: "root".into(),
+        })
+        .expect("grant");
+        st.apply(&AuthCommand::Enable {
+            signing_key: [7u8; 32],
+        })
+        .expect("enable");
+
+        st.apply(&AuthCommand::UserAdd {
+            name: "alice".into(),
+            hashed_password: hash_password_with_salt("pw1", [2u8; 16]),
+            no_password: false,
+        })
+        .expect("add alice");
+        let old_tok = st.authenticate("alice", "pw1", 1_000).expect("login 1");
+        assert!(st.verify_token(&old_tok, 1_100).is_ok());
+
+        // Delete alice and re-create a brand-new user with the same name "alice"!
+        st.apply(&AuthCommand::UserDelete {
+            name: "alice".into(),
+        })
+        .expect("del alice");
+        st.apply(&AuthCommand::UserAdd {
+            name: "alice".into(),
+            hashed_password: hash_password_with_salt("pw2", [3u8; 16]),
+            no_password: false,
+        })
+        .expect("re-add alice");
+
+        assert_eq!(
+            st.verify_token(&old_tok, 1_200),
+            Err(MvccError::InvalidAuthToken),
+            "deleting and re-adding a user with the same name MUST NOT revive old tokens!"
+        );
+    }
+
+    #[test]
+    fn test_p0_no_password_user_change_password_preserves_no_password() {
+        let mut st = AuthState::default();
+        st.apply(&AuthCommand::UserAdd {
+            name: "certuser".into(),
+            hashed_password: String::new(),
+            no_password: true,
+        })
+        .expect("add certuser");
+        st.apply(&AuthCommand::UserChangePassword {
+            name: "certuser".into(),
+            hashed_password: hash_password_with_salt("newpw", [4u8; 16]),
+        })
+        .expect("change pw");
+        let u = st.users.get("certuser").expect("certuser");
+        assert!(
+            u.no_password && u.hashed_password.is_empty(),
+            "UserChangePassword on --no-password user must preserve no_password semantics (matching etcd)"
+        );
     }
 }

@@ -53,12 +53,25 @@ pub fn sync_file(file: &File, mode: SyncMode) -> io::Result<()> {
 }
 
 /// Flushes directory metadata (needed after segment creation or atomic snapshot rename).
+/// On Linux, always invokes `fsync(2)` (with `EINTR` retry) rather than `fdatasync(2)`
+/// because directory entry persistence requires full metadata fsync.
 pub fn sync_dir(dir: &Path, mode: SyncMode) -> io::Result<()> {
     if mode == SyncMode::None {
         return Ok(());
     }
     let f = File::open(dir)?;
-    sync_file(&f, mode)
+    #[cfg(target_os = "macos")]
+    {
+        sync_file(&f, mode)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        fsync_raw(&f)
+    }
+    #[cfg(not(unix))]
+    {
+        sync_file(&f, mode)
+    }
 }
 
 /// Hints the OS kernel to bypass or drop unified page cache pages for background sequential
@@ -238,12 +251,17 @@ pub fn preallocate(file: &File, size: u64) -> io::Result<()> {
 fn fsync_raw(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let fd = file.as_raw_fd();
-    // SAFETY: `fd` is a valid open file descriptor borrowed from `&File`.
-    let rc = unsafe { libc::fsync(fd) };
-    if rc == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    loop {
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `&File`.
+        let rc = unsafe { libc::fsync(fd) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
     }
 }
 
@@ -256,22 +274,40 @@ fn fsync_raw(file: &File) -> io::Result<()> {
 fn full_fsync_raw(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let fd = file.as_raw_fd();
-    // SAFETY: `fd` is a valid open file descriptor borrowed from `&File`, and
-    // `F_FULLFSYNC` takes no additional pointer arguments on Darwin.
-    let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
-    if rc == -1 {
+    loop {
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `&File`, and
+        // `F_FULLFSYNC` takes no additional pointer arguments on Darwin.
+        let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
+        if rc != -1 {
+            return Ok(());
+        }
         let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
         if err.raw_os_error() == Some(libc::ENOTSUP) {
             return fsync_raw(file);
         }
         return Err(err);
     }
-    Ok(())
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn full_fsync_raw(file: &File) -> io::Result<()> {
-    file.sync_data()
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    loop {
+        // SAFETY: `fd` is a valid open file descriptor borrowed from `&File`.
+        let rc = unsafe { libc::fdatasync(fd) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
 }
 
 #[cfg(not(unix))]

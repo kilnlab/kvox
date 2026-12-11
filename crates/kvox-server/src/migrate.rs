@@ -15,15 +15,15 @@
 //!    and/or imports them directly into `--to-endpoints`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::Bytes;
 use kvox_mvcc::{
     hash_password_with_salt, AuthPermType, AuthPermission, AuthRole, AuthState, AuthUser,
-    MvccStore, StoredKv,
+    PortableSnapshotStreamWriter, StoredKv,
 };
 use kvox_proto::authpb;
 use kvox_proto::etcdserverpb;
@@ -32,12 +32,13 @@ use kvox_proto::etcdserverpb::kv_client::KvClient;
 use kvox_proto::etcdserverpb::lease_client::LeaseClient;
 use kvox_proto::etcdserverpb::maintenance_client::MaintenanceClient;
 use rand::RngCore;
+use rustc_hash::FxHashMap;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 
 use crate::config::TlsConfig;
-use crate::snapshot_io::{build_offline_snapshot_from_parts, OfflineSnapshotInfo};
+use crate::snapshot_io::{finalize_ksdb_file, OfflineSnapshotInfo, OFFLINE_SNAP_HEADER_LEN};
 use crate::tls::{build_tonic_client_tls, install_crypto_provider};
 
 pub(crate) const MAX_MIGRATE_MSG_BYTES: usize = 64 * 1024 * 1024;
@@ -103,7 +104,98 @@ pub fn parse_endpoints(raw: &str, default_tls: bool) -> Result<Vec<String>, Stri
     Ok(out)
 }
 
-/// Executes an end-to-end consistent migration from a running etcd v3 cluster.
+enum StreamTarget {
+    File(BufWriter<File>),
+    Sink(io::Sink),
+}
+
+impl Write for StreamTarget {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::File(w) => w.write(buf),
+            Self::Sink(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::File(w) => w.flush(),
+            Self::Sink(s) => s.flush(),
+        }
+    }
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Resolves `username:password` credentials securely without forcing cleartext passwords
+/// onto CLI argv (`/proc/<pid>/cmdline`).
+///
+/// Priority when `--user` omits `:password`:
+/// 1. `--password-file` (trimmed of trailing `\r`/`\n`)
+/// 2. `env_password` (e.g. `KVOX_PASSWORD` / `ETCDCTL_PASSWORD` / `KVOX_TO_PASSWORD`)
+/// 3. `interactive_prompt(username)` (interactive stdin/tty prompt)
+///
+/// If `--user username:password` is passed directly on CLI, a warning is logged to stderr.
+pub fn resolve_credentials<F>(
+    user_arg: Option<&str>,
+    password_file: Option<&Path>,
+    env_user: Option<&str>,
+    env_password: Option<&str>,
+    flag_label: &str,
+    interactive_prompt: F,
+) -> Result<Option<String>, String>
+where
+    F: FnOnce(&str) -> Result<String, String>,
+{
+    let from_cli = user_arg.is_some();
+    let Some(raw_user) = user_arg
+        .or(env_user)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    if let Some((name, pass)) = raw_user.split_once(':') {
+        if name.is_empty() {
+            return Err(format!("invalid {flag_label}: username cannot be empty"));
+        }
+        if from_cli && !pass.is_empty() {
+            eprintln!(
+                "[kvoxutl] warning: passing password directly in --{flag_label} exposes secrets in process arguments; prefer --password-file, env vars, or interactive prompt"
+            );
+        }
+        return Ok(Some(raw_user.to_string()));
+    }
+
+    let password = if let Some(path) = password_file {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read password file '{}': {e}", path.display()))?;
+        content.trim_end_matches(['\r', '\n']).to_string()
+    } else if let Some(pw) = env_password {
+        pw.to_string()
+    } else {
+        interactive_prompt(raw_user)?
+    };
+    Ok(Some(format!("{raw_user}:{password}")))
+}
+
+/// Executes an end-to-end consistent O(page_size)-RAM streaming migration from a running
+/// etcd v3 cluster into a `KSDB` v1 snapshot and/or directly into `--to-endpoints`.
 pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String> {
     if opts.out_path.is_none() && opts.to_endpoints.is_empty() {
         return Err(
@@ -148,7 +240,7 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
     let raft_index = status_resp.raft_index.max(1);
     let raft_term = status_resp.raft_term.max(1);
 
-    // 2. Best-effort collection of active leases (preserves leased key TTLs across restore).
+    // 2. Collect active leases (preserves leased key TTLs across snapshot restore & online import).
     let active_leases = collect_active_leases(ch.clone(), from_token.as_deref()).await;
 
     // 2b. Inspect source Auth/RBAC status and export Users/Roles/Permissions when enabled
@@ -161,16 +253,103 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
     )
     .await?;
 
-    // 3. Consistent paginated KV.Range scan over `[0x00, +inf)` pinned at `revision = snap_rev`.
+    // 2c. Prepare streaming KSDB temp file (O(64 KiB) RAM) if `--out` is set.
+    let mut tmp_guard = TempFileGuard(None);
+    let stream_target = if let Some(ref out_path) = opts.out_path {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create parent directory '{}': {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        let tmp_name = format!(
+            ".{}.tmp.{}",
+            out_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("snapshot"),
+            std::process::id()
+        );
+        let tmp_path = out_path.with_file_name(tmp_name);
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "failed to create temp snapshot '{}': {e}",
+                    tmp_path.display()
+                )
+            })?;
+        tmp_guard.0 = Some(tmp_path);
+        f.write_all(&[0u8; OFFLINE_SNAP_HEADER_LEN])
+            .map_err(|e| format!("failed to reserve KSDB header: {e}"))?;
+        StreamTarget::File(BufWriter::with_capacity(64 * 1024, f))
+    } else {
+        StreamTarget::Sink(io::sink())
+    };
+
+    let mut snap_writer =
+        PortableSnapshotStreamWriter::new(stream_target, snap_rev, compact_rev, &active_leases)
+            .map_err(|e| format!("failed to initialize streaming MVCS writer: {e}"))?;
+
+    // 2d. If `--to-endpoints` is configured, connect before scanning and map active leases onto
+    // target so every streamed page attaches its live target lease in O(page_size) RAM.
+    let mut online_target = if !opts.to_endpoints.is_empty() {
+        let (_target_ep, target_ch) =
+            connect_first_healthy(&opts.to_endpoints, &opts.to_tls).await?;
+        let to_token = authenticate_if_needed(target_ch.clone(), opts.to_user.as_deref()).await?;
+        let mut target_lease_map: FxHashMap<i64, i64> = FxHashMap::default();
+        if !active_leases.is_empty() {
+            let mut dst_lease = LeaseClient::new(target_ch.clone())
+                .max_decoding_message_size(MAX_MIGRATE_MSG_BYTES)
+                .max_encoding_message_size(MAX_MIGRATE_MSG_BYTES);
+            for &(src_id, remaining_ttl) in &active_leases {
+                if remaining_ttl > 0 {
+                    let resp = dst_lease
+                        .lease_grant(with_auth(
+                            etcdserverpb::LeaseGrantRequest {
+                                ttl: remaining_ttl.max(1),
+                                id: 0,
+                            },
+                            to_token.as_deref(),
+                        ))
+                        .await
+                        .map_err(|e| {
+                            format!(
+                                "target LeaseGrant failed while mapping source lease {src_id}: {e}"
+                            )
+                        })?
+                        .into_inner();
+                    target_lease_map.insert(src_id, resp.id);
+                }
+            }
+        }
+        let target_kv = KvClient::new(target_ch.clone())
+            .max_decoding_message_size(MAX_MIGRATE_MSG_BYTES)
+            .max_encoding_message_size(MAX_MIGRATE_MSG_BYTES);
+        Some((target_ch, target_kv, to_token, target_lease_map))
+    } else {
+        None
+    };
+
+    // 3. Consistent paginated KV.Range scan over `[0x00, +inf)` pinned at `revision = snap_rev`,
+    // streaming each page straight to disk (`--out`) and/or target (`--to-endpoints`) in O(page_size) RAM.
     let mut kv_client = KvClient::new(ch)
         .max_decoding_message_size(MAX_MIGRATE_MSG_BYTES)
         .max_encoding_message_size(MAX_MIGRATE_MSG_BYTES);
 
-    let mut all_kvs: Vec<StoredKv> = Vec::new();
     let mut start_key = vec![0u8];
     let range_end = vec![0u8];
     let mut pages_fetched = 0u64;
     let mut total_value_bytes = 0u64;
+    let mut direct_imported_keys = 0u64;
 
     loop {
         let req = etcdserverpb::RangeRequest {
@@ -198,65 +377,75 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
         if resp.kvs.is_empty() {
             break;
         }
+        let mut page_kvs = Vec::with_capacity(resp.kvs.len());
+        let mut last_key: Option<Bytes> = None;
         for pb in resp.kvs {
             total_value_bytes += pb.value.len() as u64;
-            all_kvs.push(StoredKv {
+            last_key = Some(pb.key.clone());
+            let kv = StoredKv {
                 key: pb.key,
                 value: pb.value,
                 create_revision: pb.create_revision,
                 mod_revision: pb.mod_revision,
                 version: pb.version,
                 lease: pb.lease,
-            });
+            };
+            snap_writer
+                .write_kv(&kv)
+                .map_err(|e| format!("failed to stream MVCS entry: {e}"))?;
+            if online_target.is_some() {
+                page_kvs.push(kv);
+            }
+        }
+        if let Some((_, ref mut target_kv, ref to_token, ref target_lease_map)) = online_target {
+            direct_imported_keys +=
+                import_kvs_online(target_kv, &page_kvs, target_lease_map, to_token.as_deref())
+                    .await?;
         }
         if !resp.more {
             break;
         }
         // Advance strictly past the last key received: `last_key || 0x00` is the exact
         // immediate lexicographical successor in byte order.
-        let Some(last) = all_kvs.last() else {
+        let Some(lk) = last_key else {
             break;
         };
-        let mut next = Vec::with_capacity(last.key.len() + 1);
-        next.extend_from_slice(&last.key);
+        let mut next = Vec::with_capacity(lk.len() + 1);
+        next.extend_from_slice(&lk);
         next.push(0u8);
         start_key = next;
     }
 
-    // 4. Build portable MVCP + KSDB v1 snapshot (including Auth/RBAC state if exported)
-    // and compute exact KV hash.
-    let (mvcp_bytes, kv_hash) = MvccStore::build_portable_snapshot_from_kvs_with_auth(
-        snap_rev,
-        compact_rev,
-        &all_kvs,
-        &active_leases,
-        exported_auth.as_ref(),
-    )
-    .map_err(|e| format!("failed to build portable MVCP payload: {e}"))?;
+    // 4. Finalize streamed KSDB v1 snapshot atomically.
+    let (stream_target, snap_meta) = snap_writer
+        .finish(exported_auth.as_ref())
+        .map_err(|e| format!("failed to finalize portable MVCS stream: {e}"))?;
 
-    let snapshot_info = if let Some(ref out_path) = opts.out_path {
-        let offline = build_offline_snapshot_from_parts(
-            &mvcp_bytes,
-            snap_rev,
-            compact_rev,
-            raft_index,
-            raft_term,
-            kv_hash,
-            all_kvs.len() as u64,
-        );
-        write_snapshot_atomic(out_path, &offline.body, &offline.sha256)?;
-        let info = crate::snapshot_io::inspect_offline_snapshot(out_path)?;
-        Some(info)
-    } else {
-        None
+    let snapshot_info = match (opts.out_path.as_ref(), stream_target) {
+        (Some(out_path), StreamTarget::File(bw)) => {
+            let mut file = bw
+                .into_inner()
+                .map_err(|e| format!("snapshot buffer flush failed: {e}"))?;
+            finalize_ksdb_file(&mut file, snap_meta, raft_index, raft_term)?;
+            drop(file);
+            if let Some(ref tmp_path) = tmp_guard.0 {
+                fs::rename(tmp_path, out_path).map_err(|e| {
+                    format!(
+                        "failed to rename '{}' -> '{}': {e}",
+                        tmp_path.display(),
+                        out_path.display()
+                    )
+                })?;
+                tmp_guard.disarm();
+            }
+            let info = crate::snapshot_io::inspect_offline_snapshot(out_path)?;
+            Some(info)
+        }
+        _ => None,
     };
 
-    // 5. Optional direct online import into a live target cluster (`--to-endpoints`).
-    let direct_imported_keys = if !opts.to_endpoints.is_empty() {
-        let (_target_ep, target_ch) =
-            connect_first_healthy(&opts.to_endpoints, &opts.to_tls).await?;
-        let to_token = authenticate_if_needed(target_ch.clone(), opts.to_user.as_deref()).await?;
-        let imported = import_kvs_online(target_ch.clone(), &all_kvs, to_token.as_deref()).await?;
+    // 5. Finalize optional online Auth/RBAC import on target cluster.
+    if let Some((target_ch, _, to_token, _)) = online_target {
         if let Some(ref auth_state) = exported_auth {
             import_auth_online(
                 target_ch,
@@ -266,10 +455,7 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
             )
             .await?;
         }
-        imported
-    } else {
-        0
-    };
+    }
 
     let (auth_migrated, users_migrated, roles_migrated, permissions_migrated) = match exported_auth
     {
@@ -283,13 +469,13 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
     Ok(MigrateSummary {
         source_endpoint,
         source_version,
-        revision: snap_rev,
-        compact_revision: compact_rev,
-        key_count: all_kvs.len() as u64,
+        revision: snap_meta.revision,
+        compact_revision: snap_meta.compact_revision,
+        key_count: snap_meta.key_count,
         lease_count: active_leases.len(),
         total_value_bytes,
         pages_fetched,
-        kv_hash,
+        kv_hash: snap_meta.kv_hash,
         snapshot_info,
         direct_imported_keys,
         source_auth_enabled,
@@ -527,6 +713,14 @@ pub(crate) async fn collect_source_auth(
     Ok((source_enabled, Some(state), notes))
 }
 
+fn is_already_exists_status(st: &tonic::Status) -> bool {
+    matches!(st.code(), tonic::Code::AlreadyExists)
+        || (matches!(
+            st.code(),
+            tonic::Code::FailedPrecondition | tonic::Code::InvalidArgument
+        ) && st.message().to_ascii_lowercase().contains("already exists"))
+}
+
 pub(crate) async fn import_auth_online(
     ch: Channel,
     auth_state: &AuthState,
@@ -539,14 +733,19 @@ pub(crate) async fn import_auth_online(
 
     // 1. Create roles and grant all key/range permissions.
     for role in auth_state.roles.values() {
-        let _ = auth_client
+        if let Err(e) = auth_client
             .role_add(with_auth(
                 etcdserverpb::AuthRoleAddRequest {
                     name: role.name.clone(),
                 },
                 to_token,
             ))
-            .await;
+            .await
+        {
+            if !is_already_exists_status(&e) {
+                return Err(format!("target RoleAdd('{}') failed: {e}", role.name));
+            }
+        }
         if role.name == "root" {
             // Built-in `root` role implicitly holds superuser privileges; Go etcd's RoleGet("root")
             // returns a synthetic empty-key entry that RoleGrantPermission rejects.
@@ -584,7 +783,7 @@ pub(crate) async fn import_auth_online(
             Some((ku, kp)) if ku == user.name => (kp.to_string(), false),
             _ => (String::new(), true),
         };
-        let _ = auth_client
+        if let Err(e) = auth_client
             .user_add(with_auth(
                 etcdserverpb::AuthUserAddRequest {
                     name: user.name.clone(),
@@ -594,7 +793,12 @@ pub(crate) async fn import_auth_online(
                 },
                 to_token,
             ))
-            .await;
+            .await
+        {
+            if !is_already_exists_status(&e) {
+                return Err(format!("target UserAdd('{}') failed: {e}", user.name));
+            }
+        }
         for rname in &user.roles {
             auth_client
                 .user_grant_role(with_auth(
@@ -630,14 +834,11 @@ pub(crate) async fn import_auth_online(
 }
 
 async fn import_kvs_online(
-    ch: Channel,
+    kv_client: &mut KvClient<Channel>,
     kvs: &[StoredKv],
+    lease_map: &FxHashMap<i64, i64>,
     token: Option<&str>,
 ) -> Result<u64, String> {
-    let mut kv_client = KvClient::new(ch)
-        .max_decoding_message_size(MAX_MIGRATE_MSG_BYTES)
-        .max_encoding_message_size(MAX_MIGRATE_MSG_BYTES);
-
     let mut imported = 0u64;
     let mut batch: Vec<etcdserverpb::RequestOp> = Vec::with_capacity(DIRECT_IMPORT_TXN_BATCH);
     let mut batch_bytes = 0usize;
@@ -666,14 +867,19 @@ async fn import_kvs_online(
     };
 
     for kv in kvs {
+        let target_lease = if kv.lease != 0 {
+            lease_map.get(&kv.lease).copied().unwrap_or(0)
+        } else {
+            0
+        };
         let sz = kv.key.len() + kv.value.len() + 64;
         if sz > DIRECT_IMPORT_TXN_MAX_BYTES {
-            imported += flush_batch(&mut kv_client, &mut batch, token).await?;
+            imported += flush_batch(kv_client, &mut batch, token).await?;
             batch_bytes = 0;
             let req = etcdserverpb::PutRequest {
                 key: kv.key.clone(),
                 value: kv.value.clone(),
-                lease: 0,
+                lease: target_lease,
                 prev_kv: false,
                 ignore_value: false,
                 ignore_lease: false,
@@ -687,7 +893,7 @@ async fn import_kvs_online(
         }
         if batch.len() >= DIRECT_IMPORT_TXN_BATCH || batch_bytes + sz > DIRECT_IMPORT_TXN_MAX_BYTES
         {
-            imported += flush_batch(&mut kv_client, &mut batch, token).await?;
+            imported += flush_batch(kv_client, &mut batch, token).await?;
             batch_bytes = 0;
         }
         batch.push(etcdserverpb::RequestOp {
@@ -695,7 +901,7 @@ async fn import_kvs_online(
                 etcdserverpb::PutRequest {
                     key: kv.key.clone(),
                     value: kv.value.clone(),
-                    lease: 0,
+                    lease: target_lease,
                     prev_kv: false,
                     ignore_value: false,
                     ignore_lease: false,
@@ -704,51 +910,8 @@ async fn import_kvs_online(
         });
         batch_bytes += sz;
     }
-    imported += flush_batch(&mut kv_client, &mut batch, token).await?;
+    imported += flush_batch(kv_client, &mut batch, token).await?;
     Ok(imported)
-}
-
-fn write_snapshot_atomic(out_path: &Path, body: &[u8], sha256: &[u8; 32]) -> Result<(), String> {
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create parent directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
-    }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        out_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("snapshot"),
-        std::process::id()
-    );
-    let tmp_path = out_path.with_file_name(tmp_name);
-    {
-        let mut f = File::create(&tmp_path).map_err(|e| {
-            format!(
-                "failed to create temp snapshot '{}': {e}",
-                tmp_path.display()
-            )
-        })?;
-        f.write_all(body)
-            .and_then(|()| f.write_all(sha256))
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("failed to write snapshot '{}': {e}", tmp_path.display()))?;
-    }
-    fs::rename(&tmp_path, out_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!(
-            "failed to rename '{}' -> '{}': {e}",
-            tmp_path.display(),
-            out_path.display()
-        )
-    })?;
-    Ok(())
 }
 
 pub(crate) fn with_auth<T>(msg: T, token: Option<&str>) -> Request<T> {
@@ -762,20 +925,7 @@ pub(crate) fn with_auth<T>(msg: T, token: Option<&str>) -> Request<T> {
 }
 
 fn extract_host(uri: &str) -> String {
-    let stripped = uri
-        .strip_prefix("https://")
-        .or_else(|| uri.strip_prefix("http://"))
-        .unwrap_or(uri);
-    let host_port = stripped.split('/').next().unwrap_or(stripped);
-    if let Some(bracket_end) = host_port.find(']') {
-        host_port[1..bracket_end].to_string()
-    } else {
-        host_port
-            .split(':')
-            .next()
-            .unwrap_or("localhost")
-            .to_string()
-    }
+    crate::config::extract_url_host(uri)
 }
 
 #[cfg(test)]
@@ -783,11 +933,57 @@ mod tests {
     use super::*;
     use crate::config::{PeerSpec, ServerConfig, DEFAULT_TLS_RELOAD_INTERVAL_SECS};
     use crate::snapshot_io::restore_offline_snapshot;
-    use kvox_mvcc::{PutCmd, RangeCmd, StateMachineCommand};
+    use kvox_mvcc::{MvccStore, PutCmd, RangeCmd, StateMachineCommand};
     use kvox_storage::SyncMode;
     use std::net::SocketAddr;
     use tokio::net::TcpListener;
     use tokio::sync::watch;
+
+    #[test]
+    fn test_p1_resolve_credentials_priority_and_secret_sources() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pw_file = tmp.path().join("pass.txt");
+        fs::write(&pw_file, "file-secret\n").expect("write pw");
+
+        // 1. --password-file takes precedence over env password when --user has no ':pass'.
+        let got = resolve_credentials(
+            Some("root"),
+            Some(&pw_file),
+            None,
+            Some("env-secret"),
+            "user",
+            |_| Ok("prompt-secret".to_string()),
+        )
+        .expect("resolve");
+        assert_eq!(got.as_deref(), Some("root:file-secret"));
+
+        // 2. Env password used when no --password-file.
+        let got = resolve_credentials(
+            None,
+            None,
+            Some("alice"),
+            Some("env-secret"),
+            "user",
+            |_| Ok("prompt-secret".to_string()),
+        )
+        .expect("resolve");
+        assert_eq!(got.as_deref(), Some("alice:env-secret"));
+
+        // 3. Interactive prompt fallback when neither file nor env password supplied.
+        let got = resolve_credentials(Some("bob"), None, None, None, "user", |u| {
+            assert_eq!(u, "bob");
+            Ok("tty-secret".to_string())
+        })
+        .expect("resolve");
+        assert_eq!(got.as_deref(), Some("bob:tty-secret"));
+
+        // 4. Empty/none returns None.
+        let got = resolve_credentials(None, None, None, None, "user", |_| {
+            panic!("prompt must not run when no user given")
+        })
+        .expect("resolve");
+        assert!(got.is_none());
+    }
 
     #[tokio::test]
     async fn test_paginated_migrate_to_ksdb_and_restore_roundtrip() {
@@ -812,8 +1008,8 @@ mod tests {
             peers: vec![PeerSpec {
                 id: 1,
                 name: "src-node".into(),
-                peer_addr,
-                client_addr,
+                peer_addr: peer_addr.into(),
+                client_addr: client_addr.into(),
             }],
             wal_sync_mode: SyncMode::None,
             wal_segment_size: 4 * 1024 * 1024,
@@ -907,8 +1103,14 @@ mod tests {
         let peers = vec![PeerSpec {
             id: 1,
             name: "restored-1".into(),
-            peer_addr: "127.0.0.1:29101".parse::<SocketAddr>().expect("addr"),
-            client_addr: "127.0.0.1:29201".parse::<SocketAddr>().expect("addr"),
+            peer_addr: "127.0.0.1:29101"
+                .parse::<SocketAddr>()
+                .expect("addr")
+                .into(),
+            client_addr: "127.0.0.1:29201"
+                .parse::<SocketAddr>()
+                .expect("addr")
+                .into(),
         }];
         let info = restore_offline_snapshot(
             &out_snap,
@@ -994,8 +1196,8 @@ mod tests {
             peers: vec![PeerSpec {
                 id: 1,
                 name: "auth-mig-src".into(),
-                peer_addr,
-                client_addr,
+                peer_addr: peer_addr.into(),
+                client_addr: client_addr.into(),
             }],
             wal_sync_mode: SyncMode::None,
             wal_segment_size: 4 * 1024 * 1024,
@@ -1126,8 +1328,14 @@ mod tests {
         let peers = vec![PeerSpec {
             id: 1,
             name: "r1".into(),
-            peer_addr: "127.0.0.1:29301".parse::<SocketAddr>().expect("addr"),
-            client_addr: "127.0.0.1:29401".parse::<SocketAddr>().expect("addr"),
+            peer_addr: "127.0.0.1:29301"
+                .parse::<SocketAddr>()
+                .expect("addr")
+                .into(),
+            client_addr: "127.0.0.1:29401"
+                .parse::<SocketAddr>()
+                .expect("addr")
+                .into(),
         }];
         restore_offline_snapshot(
             &out_snap,
@@ -1167,5 +1375,212 @@ mod tests {
 
         let _ = sd_tx.send(true);
         let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_p1_migrate_online_preserves_leases_and_propagates_auth_errors() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        async fn boot_node(
+            dir: PathBuf,
+            name: &str,
+            sd_rx: watch::Receiver<bool>,
+        ) -> (
+            SocketAddr,
+            std::sync::Arc<crate::KvoxNode>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let p_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind p");
+            let peer_addr = p_sock.local_addr().expect("p addr");
+            drop(p_sock);
+            let c_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+            let client_addr = c_sock.local_addr().expect("c addr");
+            drop(c_sock);
+            let cfg = ServerConfig {
+                node_id: 1,
+                name: name.into(),
+                cluster_id: 1,
+                listen_client_addr: client_addr,
+                listen_peer_addr: peer_addr,
+                metrics_addr: None,
+                data_dir: dir,
+                peers: vec![PeerSpec {
+                    id: 1,
+                    name: name.into(),
+                    peer_addr: peer_addr.into(),
+                    client_addr: client_addr.into(),
+                }],
+                wal_sync_mode: SyncMode::None,
+                wal_segment_size: 4 * 1024 * 1024,
+                election_timeout_min_ms: 150,
+                election_timeout_max_ms: 300,
+                heartbeat_interval_ms: 30,
+                snapshot_entries: 0,
+                quota_backend_bytes: -1,
+                ..ServerConfig::default()
+            };
+            let node = crate::KvoxNode::start(cfg, sd_rx.clone()).expect("start node");
+            let srv_node = std::sync::Arc::clone(&node);
+            let task = tokio::spawn(async move {
+                let _ = crate::h2grpc::serve_h2_grpc(client_addr, srv_node, None, sd_rx).await;
+            });
+            for _ in 0..50 {
+                if node.is_leader() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(node.is_leader());
+            (client_addr, node, task)
+        }
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let (src_addr, src_node, src_task) =
+            boot_node(tmp.path().join("src"), "src", sd_rx.clone()).await;
+        let (dst_addr, dst_node, dst_task) =
+            boot_node(tmp.path().join("dst"), "dst", sd_rx.clone()).await;
+
+        // Seed source with a leased key + normal key.
+        src_node
+            .propose(StateMachineCommand::LeaseGrant { id: 901, ttl: 60 })
+            .await
+            .expect("lease grant");
+        src_node
+            .propose(StateMachineCommand::Put(PutCmd {
+                key: Bytes::from_static(b"leased/k1"),
+                value: Bytes::from_static(b"ephemeral-val"),
+                lease: 901,
+                prev_kv: false,
+                ignore_value: false,
+                ignore_lease: false,
+            }))
+            .await
+            .expect("put leased");
+        src_node
+            .propose(StateMachineCommand::Put(PutCmd {
+                key: Bytes::from_static(b"plain/k2"),
+                value: Bytes::from_static(b"durable-val"),
+                lease: 0,
+                prev_kv: false,
+                ignore_value: false,
+                ignore_lease: false,
+            }))
+            .await
+            .expect("put plain");
+
+        let out_snap = tmp.path().join("streamed.ksdb");
+        let summary = run_migrate(MigrateOptions {
+            from_endpoints: vec![format!("http://{src_addr}")],
+            from_tls: TlsConfig::default(),
+            from_user: None,
+            page_size: 1,
+            revision: 0,
+            out_path: Some(out_snap.clone()),
+            to_endpoints: vec![format!("http://{dst_addr}")],
+            to_tls: TlsConfig::default(),
+            to_user: None,
+            include_auth: false,
+        })
+        .await
+        .expect("migrate");
+
+        assert_eq!(summary.key_count, 2);
+        assert_eq!(summary.direct_imported_keys, 2);
+
+        // Verify online import preserved the lease attachment on target!
+        let dst_range = dst_node
+            .mvcc
+            .range(&RangeCmd {
+                key: Bytes::from_static(b"leased/k1"),
+                range_end: Bytes::new(),
+                limit: 0,
+                revision: 0,
+                sort_order: 0,
+                sort_target: 0,
+                keys_only: false,
+                count_only: false,
+                min_mod_revision: 0,
+                max_mod_revision: 0,
+                min_create_revision: 0,
+                max_create_revision: 0,
+            })
+            .expect("dst range");
+        assert_eq!(dst_range.kvs.len(), 1);
+        assert_ne!(
+            dst_range.kvs[0].lease, 0,
+            "online migrate must preserve active lease on target key"
+        );
+        assert!(
+            dst_node.mvcc.lease_info(dst_range.kvs[0].lease).is_some(),
+            "mapped target lease must exist in target MVCC store"
+        );
+
+        // Verify import_auth_online does NOT silently swallow real role_add/user_add errors!
+        let dst_ch = Endpoint::from_shared(format!("http://{dst_addr}"))
+            .expect("ep")
+            .connect()
+            .await
+            .expect("connect");
+        let mut auth = AuthClient::new(dst_ch.clone());
+        auth.user_add(etcdserverpb::AuthUserAddRequest {
+            name: "root".into(),
+            password: "secret".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("root user");
+        auth.role_add(etcdserverpb::AuthRoleAddRequest {
+            name: "root".into(),
+        })
+        .await
+        .expect("root role");
+        auth.user_grant_role(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "root".into(),
+            role: "root".into(),
+        })
+        .await
+        .expect("grant root");
+        auth.auth_enable(etcdserverpb::AuthEnableRequest {})
+            .await
+            .expect("auth enable");
+
+        // AuthState with a bare role (no permissions) and bare user (no roles) so ONLY
+        // role_add and user_add are called. With `to_token: None` on an auth-enabled target,
+        // import_auth_online MUST return Err instead of swallowing PermissionDenied/Unauthenticated!
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            "ops-empty".to_string(),
+            AuthRole {
+                name: "ops-empty".to_string(),
+                permissions: Vec::new(),
+            },
+        );
+        let mut users = BTreeMap::new();
+        users.insert(
+            "bob".to_string(),
+            AuthUser {
+                name: "bob".to_string(),
+                hashed_password: String::new(),
+                no_password: true,
+                roles: BTreeSet::new(),
+                password_gen: 1,
+            },
+        );
+        let auth_state = AuthState {
+            enabled: false,
+            auth_revision: 1,
+            signing_key: [0u8; 32],
+            users,
+            roles,
+        };
+        let err = import_auth_online(dst_ch, &auth_state, None, None).await;
+        assert!(
+            err.is_err(),
+            "import_auth_online must propagate real role_add/user_add errors instead of swallowing them"
+        );
+
+        let _ = sd_tx.send(true);
+        let _ = src_task.await;
+        let _ = dst_task.await;
     }
 }

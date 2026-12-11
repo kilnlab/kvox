@@ -21,6 +21,8 @@ COPY --from=builder /src/target/release/kvoxutl /usr/local/bin/kvoxutl
 
 EXPOSE 2379 2380 9091
 VOLUME ["/var/lib/kvox"]
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/kvox", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/kvox"]
 
 # ---- Stage 3: Default Production Runtime (debian:bookworm-slim, non-root, healthcheck-ready) ----
@@ -44,6 +46,6 @@ EXPOSE 2379 2380 9091
 VOLUME ["/var/lib/kvox"]
 
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
-  CMD curl -sf http://127.0.0.1:9091/health || exit 1
+  CMD ["/usr/local/bin/kvox", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/kvox"]

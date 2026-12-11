@@ -1,0 +1,59 @@
+syntax = "proto3";
+package v3electionpb;
+
+import "etcdserverpb/rpc.proto";
+import "mvccpb/kv.proto";
+
+option go_package = "go.etcd.io/etcd/server/v3/etcdserver/api/v3election/v3electionpb";
+
+service Election {
+  rpc Campaign(CampaignRequest) returns (CampaignResponse);
+  rpc Proclaim(ProclaimRequest) returns (ProclaimResponse);
+  rpc Leader(LeaderRequest) returns (LeaderResponse);
+  rpc Observe(LeaderRequest) returns (stream LeaderResponse);
+  rpc Resign(ResignRequest) returns (ResignResponse);
+}
+
+message CampaignRequest {
+  bytes name = 1;
+  int64 lease = 2;
+  bytes value = 3;
+}
+
+message CampaignResponse {
+  etcdserverpb.ResponseHeader header = 1;
+  LeaderKey leader = 2;
+}
+
+message LeaderKey {
+  bytes name = 1;
+  bytes key = 2;
+  int64 rev = 3;
+  int64 lease = 4;
+}
+
+message LeaderRequest {
+  bytes name = 1;
+}
+
+message LeaderResponse {
+  etcdserverpb.ResponseHeader header = 1;
+  mvccpb.KeyValue kv = 2;
+}
+
+message ResignRequest {
+  LeaderKey leader = 1;
+}
+
+message ResignResponse {
+  etcdserverpb.ResponseHeader header = 1;
+}
+
+message ProclaimRequest {
+  LeaderKey leader = 1;
+  bytes value = 2;
+}
+
+message ProclaimResponse {
+  etcdserverpb.ResponseHeader header = 1;
+}

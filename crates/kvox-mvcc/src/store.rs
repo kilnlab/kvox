@@ -12,7 +12,9 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use smallvec::SmallVec;
 
-use crate::auth::{AuthIdentity, AuthPermission, AuthState, AUTH_SNAP_MAGIC};
+use crate::auth::{
+    complete_login, AuthIdentity, AuthPermission, AuthState, PreparedLogin, AUTH_SNAP_MAGIC,
+};
 use crate::command::{
     AlarmAction, AlarmMember, AlarmType, ApplyOutput, CommandResult, CompareCmd, CompareOp,
     CompareTargetValue, DeleteRangeCmd, DeleteRangeOutput, PutCmd, PutOutput, RangeCmd,
@@ -21,7 +23,7 @@ use crate::command::{
 use crate::error::{MvccError, Result};
 use crate::key_range::KeyRange;
 use crate::paged::{
-    read_paged_runs, remap_key_history_ptrs, write_paged_runs, MergedPagedIter, PagedIndex,
+    read_paged_runs, rewrite_key_history_streaming, write_paged_runs, MergedPagedIter, PagedIndex,
     PagedRun, DEFAULT_PAGED_BLOCK_TARGET_BYTES,
 };
 
@@ -36,6 +38,11 @@ const MAX_TXN_OPS: usize = 128;
 const MAX_LEASE_TTL: i64 = 9_000_000_000;
 const SNAP_MICRO_BATCH_KEYS: usize = 256;
 
+/// Optional trailing section magic for replicated lease TTL checkpoints (`LCP1`).
+const LEASE_CP_SNAP_MAGIC: [u8; 4] = *b"LCP1";
+
+type SnapLease = (i64, i64, Option<i64>, Vec<Bytes>);
+
 /// Pinned point-in-time MVCC snapshot handle captured synchronously on the Raft apply thread
 /// at the exact instant `snap_idx = applied_index` is sampled, before any subsequent Raft
 /// entries apply. Keeps `active_snapshots > 0` and pins `snapshot_pin_rev` via RAII `Drop`
@@ -47,7 +54,7 @@ pub struct SnapshotPointInTime {
     comp_rev: i64,
     logical_bytes: u64,
     paged_runs: Vec<PagedRun>,
-    leases: Vec<(i64, i64, Vec<Bytes>)>,
+    leases: Vec<SnapLease>,
     alarms: Vec<AlarmMember>,
     auth_snap: AuthState,
     rev_blocks: Vec<RevBlockMeta>,
@@ -75,6 +82,142 @@ pub struct PortableSnapMeta {
     pub compact_revision: i64,
     pub key_count: u64,
     pub kv_hash: u32,
+}
+
+/// Incremental O(1)-RAM streaming writer for portable `MVCS` snapshots constructed from an
+/// external strictly-ascending `KV.Range` export (used by `kvoxutl migrate`).
+pub struct PortableSnapshotStreamWriter<W: Write> {
+    w: W,
+    snap_rev: i64,
+    comp_rev: i64,
+    lease_map: BTreeMap<i64, (i64, Vec<Bytes>)>,
+    hasher: crc32fast::Hasher,
+    key_count: u64,
+    last_key: Option<Bytes>,
+}
+
+impl<W: Write> PortableSnapshotStreamWriter<W> {
+    pub fn new(
+        mut w: W,
+        revision: i64,
+        compact_revision: i64,
+        leases: &[(i64, i64)],
+    ) -> Result<Self> {
+        let snap_rev = revision.max(1);
+        let comp_rev = compact_revision.clamp(0, snap_rev);
+
+        w_raw(&mut w, &SNAP_MAGIC_PORTABLE_STREAM)?;
+        w_i64(&mut w, snap_rev)?;
+        w_i64(&mut w, comp_rev)?;
+
+        let mut lease_map: BTreeMap<i64, (i64, Vec<Bytes>)> = BTreeMap::new();
+        for &(id, ttl) in leases {
+            if id != 0 && ttl > 0 {
+                lease_map.insert(id, (ttl, Vec::new()));
+            }
+        }
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&comp_rev.to_le_bytes());
+
+        Ok(Self {
+            w,
+            snap_rev,
+            comp_rev,
+            lease_map,
+            hasher,
+            key_count: 0,
+            last_key: None,
+        })
+    }
+
+    /// Streams one point-in-time live key-value entry in strictly ascending key order.
+    pub fn write_kv(&mut self, kv: &StoredKv) -> Result<()> {
+        if kv.key.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref prev) = self.last_key {
+            if kv.key.as_ref() <= prev.as_ref() {
+                return Err(MvccError::InvalidSnapshot(
+                    "streaming MVCS writer requires strictly ascending unique keys".to_string(),
+                ));
+            }
+        }
+
+        let effective_lease = if kv.lease != 0 {
+            if let Some((_ttl, attached)) = self.lease_map.get_mut(&kv.lease) {
+                attached.push(kv.key.clone());
+                kv.lease
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let mod_rev = kv.mod_revision.clamp(1, self.snap_rev);
+        let create_rev = kv.create_revision.clamp(1, mod_rev);
+        let version = kv.version.max(1);
+
+        w_u8(&mut self.w, 1)?; // key follows
+        w_bytes(&mut self.w, &kv.key)?;
+        w_u32(&mut self.w, 1)?; // 1 history entry
+        w_u8(&mut self.w, 1)?; // Put
+        w_bytes(&mut self.w, &kv.value)?;
+        w_i64(&mut self.w, create_rev)?;
+        w_i64(&mut self.w, mod_rev)?;
+        w_i64(&mut self.w, version)?;
+        w_i64(&mut self.w, effective_lease)?;
+
+        self.hasher.update(&(kv.key.len() as u32).to_le_bytes());
+        self.hasher.update(&kv.key);
+        self.hasher.update(&[1u8]);
+        self.hasher.update(&(kv.value.len() as u32).to_le_bytes());
+        self.hasher.update(&kv.value);
+        self.hasher.update(&create_rev.to_le_bytes());
+        self.hasher.update(&mod_rev.to_le_bytes());
+        self.hasher.update(&version.to_le_bytes());
+        self.hasher.update(&effective_lease.to_le_bytes());
+
+        self.key_count += 1;
+        self.last_key = Some(kv.key.clone());
+        Ok(())
+    }
+
+    /// Writes the end-of-keys sentinel, active leases, empty alarms, and optional Auth/RBAC state,
+    /// returning the inner writer and computed [`PortableSnapMeta`].
+    pub fn finish(mut self, auth: Option<&AuthState>) -> Result<(W, PortableSnapMeta)> {
+        w_u8(&mut self.w, 0)?; // sentinel: end of keys
+
+        let lease_vec: Vec<SnapLease> = self
+            .lease_map
+            .into_iter()
+            .map(|(id, (ttl, mut attached))| {
+                attached.sort();
+                (id, ttl, None, attached)
+            })
+            .collect();
+
+        let mut tail = BytesMut::with_capacity(1024);
+        encode_leases(&lease_vec, &mut tail);
+        encode_alarms(&[], &mut tail);
+        if let Some(a) = auth {
+            if a.is_non_default() {
+                a.encode_snapshot(&mut tail);
+            }
+        }
+        w_raw(&mut self.w, &tail)?;
+        self.w
+            .flush()
+            .map_err(|e| MvccError::InvalidSnapshot(format!("snapshot flush failed: {e}")))?;
+
+        let meta = PortableSnapMeta {
+            revision: self.snap_rev,
+            compact_revision: self.comp_rev,
+            key_count: self.key_count,
+            kv_hash: self.hasher.finalize(),
+        };
+        Ok((self.w, meta))
+    }
 }
 
 /// Revision-grouped events returned by [`MvccStore::events_batch`]:
@@ -178,6 +321,31 @@ pub struct StoredKv {
     pub mod_revision: i64,
     pub version: i64,
     pub lease: i64,
+}
+
+/// Borrowed view of a stored KV entry for zero-refcount wire encoding directly under shard read locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvSliceRef<'a> {
+    pub key: &'a [u8],
+    pub value: &'a [u8],
+    pub create_revision: i64,
+    pub mod_revision: i64,
+    pub version: i64,
+    pub lease: i64,
+}
+
+impl<'a> KvSliceRef<'a> {
+    #[inline]
+    pub fn from_stored(kv: &'a StoredKv) -> Self {
+        Self {
+            key: &kv.key,
+            value: &kv.value,
+            create_revision: kv.create_revision,
+            mod_revision: kv.mod_revision,
+            version: kv.version,
+            lease: kv.lease,
+        }
+    }
 }
 
 impl StoredKv {
@@ -413,6 +581,74 @@ impl KeyHistory {
             total += e.logical_bytes();
         }
         total
+    }
+
+    fn hash_history_up_to(
+        &self,
+        key: &[u8],
+        comp_rev: i64,
+        target_rev: i64,
+        cold: &dyn ColdBackend,
+        hasher: &mut crc32fast::Hasher,
+    ) -> Result<()> {
+        let mut all: Vec<HistoryEntry> = Vec::new();
+        for c in &self.cold_chunks {
+            if c.min_rev > target_rev {
+                break;
+            }
+            if c.max_rev < comp_rev {
+                // Only keep if there is no later entry `<= comp_rev` that supersedes it.
+            }
+            let raw = cold
+                .read(c.ptr)
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+            let entries = decode_history_chunk(&raw)?;
+            for e in entries {
+                if e.mod_revision() <= target_rev {
+                    all.push(e);
+                }
+            }
+        }
+        for e in &self.hot {
+            if e.mod_revision() <= target_rev {
+                all.push(e.clone());
+            }
+        }
+        if all.is_empty() {
+            return Ok(());
+        }
+        // Keep the latest live entry `<= comp_rev` (if any) plus every entry `> comp_rev`,
+        // matching etcd's exact uncompacted revision window deterministically.
+        let split_idx = all.partition_point(|e| e.mod_revision() <= comp_rev);
+        let start_idx = if split_idx > 0 {
+            match &all[split_idx - 1] {
+                HistoryEntry::Put(_) => split_idx - 1,
+                HistoryEntry::Delete { .. } => split_idx,
+            }
+        } else {
+            0
+        };
+        for e in &all[start_idx..] {
+            hasher.update(&(key.len() as u32).to_le_bytes());
+            hasher.update(key);
+            match e {
+                HistoryEntry::Put(kv) => {
+                    let val = kv.value.resolve_uncached(cold)?;
+                    hasher.update(&[1u8]);
+                    hasher.update(&(val.len() as u32).to_le_bytes());
+                    hasher.update(&val);
+                    hasher.update(&kv.create_revision.to_le_bytes());
+                    hasher.update(&kv.mod_revision.to_le_bytes());
+                    hasher.update(&kv.version.to_le_bytes());
+                    hasher.update(&kv.lease.to_le_bytes());
+                }
+                HistoryEntry::Delete { mod_revision } => {
+                    hasher.update(&[2u8]);
+                    hasher.update(&mod_revision.to_le_bytes());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn at_revision(&self, rev: i64, cold: &dyn ColdBackend) -> Result<Option<HistValue>> {
@@ -693,6 +929,7 @@ impl HotPointEntry {
 pub struct LeaseInfo {
     pub id: i64,
     pub granted_ttl: i64,
+    pub remaining_ttl: Option<i64>,
     pub keys: Vec<Bytes>,
 }
 
@@ -700,6 +937,7 @@ pub struct LeaseInfo {
 struct LeaseRecord {
     id: i64,
     granted_ttl: i64,
+    remaining_ttl: Option<i64>,
     keys: FxHashSet<Bytes>,
 }
 
@@ -769,12 +1007,19 @@ pub struct MvccStore {
     apply_seq: AtomicU64,
     current_rev: AtomicI64,
     compacted_rev: AtomicI64,
+    /// Highest revision for which physical history/tombstone compaction has completed.
+    physical_compacted_rev: AtomicI64,
     has_nospace_alarm: AtomicBool,
     /// Lock-free hot-path gate: `false` (default) skips ALL auth/RBAC checks with 1 atomic load!
     auth_enabled: AtomicBool,
+    /// Monotonic Auth revision mirrored atomically for lock-free active-Watch revocation checks.
+    auth_revision: AtomicU64,
     /// Non-zero while an async background snapshot is actively scanning `inner`.
     active_snapshots: AtomicUsize,
     snapshot_pin_rev: AtomicI64,
+    /// Deferred physical compaction revision recorded when `Compact` arrives while an
+    /// async snapshot holds pinned `paged_runs` (prevents paged zombie key resurrection!).
+    pending_physical_compact_rev: AtomicI64,
     pending_gc: AtomicBool,
     /// Deferred paged flush requested while an async snapshot was pinning `inner`.
     pending_paged_flush: AtomicBool,
@@ -832,10 +1077,13 @@ impl MvccStore {
             apply_seq: AtomicU64::new(0),
             current_rev: AtomicI64::new(1),
             compacted_rev: AtomicI64::new(0),
+            physical_compacted_rev: AtomicI64::new(0),
             has_nospace_alarm: AtomicBool::new(false),
             auth_enabled: AtomicBool::new(false),
+            auth_revision: AtomicU64::new(0),
             active_snapshots: AtomicUsize::new(0),
             snapshot_pin_rev: AtomicI64::new(0),
+            pending_physical_compact_rev: AtomicI64::new(0),
             pending_gc: AtomicBool::new(false),
             pending_paged_flush: AtomicBool::new(false),
             force_full_snapshot: AtomicBool::new(true),
@@ -984,11 +1232,54 @@ impl MvccStore {
 
     /// Proactively relieves memory pressure by flushing in-memory keys to Hybrid `PagedIndex`,
     /// trimming `point_shards`, and clearing block/cold caches. Safe to invoke from background monitors.
+    ///
+    /// Even while an async snapshot is active (`active_snapshots > 0`), retains bounded memory
+    /// relief by shedding caches (`point_shards`, `block_cache`, `cold` LRU) and spilling large
+    /// inline values to `ColdBackend` without mutating `inner.paged.runs` or dropping keys.
     pub fn relieve_memory_pressure(&self, aggressive: bool) -> Result<()> {
         if self.active_snapshots.load(Ordering::Acquire) > 0 {
             self.pending_paged_flush.store(true, Ordering::Release);
+            let mut inner = self.inner.write();
+            self.apply_seq.fetch_add(1, Ordering::Release);
+            let target_pc = if aggressive {
+                0
+            } else {
+                self.point_cache_max_bytes / 4
+            };
+            self.evict_point_cache_locked(target_pc);
+            inner.paged.block_cache.clear();
+            self.cold.clear_cache();
+            // Safe during active snapshot: spilling inline `ValueSlot::Inline` -> `ValueSlot::Cold`
+            // preserves all history revisions and `write_local_full_inner` calls `cold.sync()` AFTER
+            // scanning `inner.keys`.
+            let spill_thresh = if aggressive {
+                0
+            } else {
+                self.cfg.large_value_threshold
+            };
+            let mut spilled_ram = 0usize;
+            for hist in inner.keys.values_mut() {
+                for entry in &mut hist.hot {
+                    if let HistoryEntry::Put(hv) = entry {
+                        if let ValueSlot::Inline(ref val) = hv.value {
+                            if !val.is_empty() && val.len() > spill_thresh {
+                                let len = val.len();
+                                if let Ok(ptr) = self.cold.append(val) {
+                                    hv.value = ValueSlot::Cold { ptr, len };
+                                    spilled_ram += len;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            inner.hot_ram_bytes = inner.hot_ram_bytes.saturating_sub(spilled_ram);
+            self.apply_seq.fetch_add(1, Ordering::Release);
+            drop(inner);
             if aggressive {
-                self.cold.clear_cache();
+                kvox_storage::trim_process_allocator();
             }
             return Ok(());
         }
@@ -1169,15 +1460,33 @@ impl MvccStore {
         self.has_nospace_alarm.load(Ordering::Acquire)
     }
 
+    pub fn has_alarm_for_member(&self, member_id: u64, alarm: AlarmType) -> bool {
+        self.inner
+            .read()
+            .alarms
+            .contains(&AlarmMember { member_id, alarm })
+    }
+
     /// Single-atomic hot-path gate: returns `false` when Auth is disabled (default, zero overhead).
     #[inline]
     pub fn is_auth_enabled(&self) -> bool {
         self.auth_enabled.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn auth_revision(&self) -> u64 {
+        self.auth_revision.load(Ordering::Acquire)
+    }
+
     pub fn auth_status(&self) -> (bool, u64) {
         let inner = self.inner.read();
         (inner.auth.enabled, inner.auth.auth_revision)
+    }
+
+    /// Extracts user credentials under a sub-microsecond read lock so callers can run
+    /// 100k-round PBKDF2 verification OFF the global MVCC lock inside `spawn_blocking`.
+    pub fn auth_prepare_login(&self, name: &str) -> Result<Option<PreparedLogin>> {
+        self.inner.read().auth.prepare_login(name)
     }
 
     pub fn auth_authenticate(
@@ -1186,10 +1495,10 @@ impl MvccStore {
         password: &str,
         now_unix_secs: u64,
     ) -> Result<String> {
-        self.inner
-            .read()
-            .auth
-            .authenticate(name, password, now_unix_secs)
+        // Release `self.inner.read()` BEFORE executing 100k-round PBKDF2 so login attempts
+        // can NEVER block concurrent Raft writers!
+        let prepared = self.auth_prepare_login(name)?;
+        complete_login(prepared, password, now_unix_secs)
     }
 
     pub fn auth_verify_token(&self, token: &str, now_unix_secs: u64) -> Result<AuthIdentity> {
@@ -1284,15 +1593,23 @@ impl MvccStore {
     }
 
     /// Collects all cold segment IDs currently referenced by live keys/chunks/rev_blocks
-    /// plus pinned on-disk snapshots, and reclaims all unreferenced closed cold segments.
+    /// plus pinned on-disk snapshots, and reclaims all unreferenced closed cold segments
+    /// strictly below `sealed_ceiling` captured while holding `inner.read()` (eliminating TOCTOU!).
     pub fn gc_cold_segments(&self) -> Result<u64> {
         if self.active_snapshots.load(Ordering::Acquire) > 0 {
             self.pending_gc.store(true, Ordering::Release);
             return Ok(0);
         }
-        let mut referenced = self.pinned_snapshot_segs.read().clone();
-        {
+        let (referenced, sealed_ceiling) = {
             let inner = self.inner.read();
+            // Re-check `active_snapshots` after acquiring `inner.read()` so a snapshot that
+            // just started cannot race with GC!
+            if self.active_snapshots.load(Ordering::Acquire) > 0 {
+                self.pending_gc.store(true, Ordering::Release);
+                return Ok(0);
+            }
+            let ceiling = self.cold.active_segment_id();
+            let mut referenced = self.pinned_snapshot_segs.read().clone();
             for hist in inner.keys.values() {
                 hist.collect_referenced_segs(&mut referenced);
             }
@@ -1300,91 +1617,111 @@ impl MvccStore {
             for rb in &inner.rev_blocks {
                 referenced.insert(rb.ptr.seg_id);
             }
-        }
+            (referenced, ceiling)
+        };
         self.cold
-            .reclaim_unreferenced(&referenced)
+            .reclaim_unreferenced_below(&referenced, sealed_ceiling)
             .map_err(|e| MvccError::ColdStorage(e.to_string()))
     }
 
-    /// Phase 1 of crash-atomic online defragmentation: rewrites all live cold records into
-    /// fresh synced segments and remaps every `ColdPtr` in memory (and `PagedIndex` SST runs)
-    /// WITHOUT deleting old segments yet. Callers with an on-disk snapshot store must commit
-    /// a fresh local full snapshot and call `set_pinned_snapshot_segs` (which immediately
-    /// reclaims old segments!).
+    /// Phase 1 of crash-atomic, low-memory online defragmentation:
+    /// - Streams `PagedIndex` one key at a time directly into fresh cold segments with **zero**
+    ///   global `ColdPtr -> ColdPtr` remap HashMap (eliminating OOM on huge DBs).
+    /// - Commit-or-rollback exception safe: on ANY storage error, cleans up half-written new
+    ///   segments via `abort_defrag_session` and leaves live `inner.keys`, `inner.paged`, and
+    ///   `inner.rev_blocks` 100% untouched!
     pub fn defragment_rewrite(&self) -> Result<()> {
         let mut inner = self.inner.write();
         self.apply_seq.fetch_add(1, Ordering::Release);
 
-        let mut live_ptrs = Vec::new();
-        for hist in inner.keys.values() {
-            hist.collect_live_cold_ptrs(&mut live_ptrs);
-        }
-        if let Err(e) =
-            inner
-                .paged
-                .collect_live_data_ptrs(&inner.keys, self.cold.as_ref(), &mut live_ptrs)
-        {
-            self.apply_seq.fetch_add(1, Ordering::Release);
-            return Err(e);
-        }
-        for rb in &inner.rev_blocks {
-            live_ptrs.push(rb.ptr);
-        }
-
-        let remap = match self.cold.defragment_rewrite(&live_ptrs) {
-            Ok(m) => m,
+        let start_seg = match self.cold.begin_defrag_session() {
+            Ok(s) => s,
             Err(e) => {
                 self.apply_seq.fetch_add(1, Ordering::Release);
                 return Err(MvccError::ColdStorage(e.to_string()));
             }
         };
 
-        for hist in inner.keys.values_mut() {
-            remap_key_history_ptrs(hist, &remap, self.cold.as_ref());
-            hist.hot.shrink_to_fit();
-            hist.cold_chunks.shrink_to_fit();
-        }
-        if !inner.paged.is_empty() {
-            let MvccInner {
-                ref keys,
-                ref mut paged,
-                ref mut hot_ram_bytes,
-                ..
-            } = *inner;
-            match paged.rewrite_after_defrag(keys, &remap, self.cold.as_ref()) {
-                Ok((freed, added)) => {
-                    *hot_ram_bytes = hot_ram_bytes.saturating_sub(freed) + added;
-                }
-                Err(e) => {
-                    self.apply_seq.fetch_add(1, Ordering::Release);
-                    return Err(e);
-                }
-            }
-        }
-        // Remap EVERY cached `HotPointEntry::Cold` across all 64 shards (covers both `inner.keys`
-        // AND paged keys cached in `point_shards`)!
-        for shard in self.point_shards.iter() {
-            let mut s = shard.write();
-            for entry in s.values_mut() {
-                if let HotPointEntry::Cold { ptr, .. } = entry {
-                    if let Some(&np) = remap.get(ptr) {
-                        *ptr = np;
-                    }
+        type StagedDefrag = (
+            Option<PagedRun>,
+            Vec<(Bytes, KeyHistory)>,
+            VecDeque<RevBlockMeta>,
+        );
+        let staged_res: Result<StagedDefrag> = (|| {
+            // 1. Stream-defragment `PagedIndex` one key at a time (0-byte remap map!).
+            let new_paged = if !inner.paged.is_empty() {
+                Some(inner.paged.build_defragged_run_streaming(
+                    &inner.keys,
+                    start_seg,
+                    self.cold.as_ref(),
+                )?)
+            } else {
+                None
+            };
+
+            // 2. Rewrite only the live in-memory keys that reference old cold segments.
+            let mut staged_keys: Vec<(Bytes, KeyHistory)> = Vec::new();
+            for (k, hist_ref) in &inner.keys {
+                let mut segs = FxHashSet::default();
+                hist_ref.collect_referenced_segs(&mut segs);
+                if segs.iter().any(|&s| s < start_seg) {
+                    let mut hist = hist_ref.clone();
+                    rewrite_key_history_streaming(&mut hist, start_seg, self.cold.as_ref())?;
+                    hist.hot.shrink_to_fit();
+                    hist.cold_chunks.shrink_to_fit();
+                    staged_keys.push((k.clone(), hist));
                 }
             }
-            if s.capacity() > s.len().saturating_mul(2).max(64) {
-                s.shrink_to_fit();
+
+            // 3. Rewrite revision log cold blocks.
+            let mut new_rev_blocks = VecDeque::with_capacity(inner.rev_blocks.len());
+            for rb in &inner.rev_blocks {
+                let mut next_rb = rb.clone();
+                if next_rb.ptr.seg_id < start_seg {
+                    let raw = self
+                        .cold
+                        .read_uncached(next_rb.ptr)
+                        .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+                    next_rb.ptr = self
+                        .cold
+                        .append(&raw)
+                        .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+                }
+                new_rev_blocks.push_back(next_rb);
             }
-        }
-        for rb in &mut inner.rev_blocks {
-            if let Some(&np) = remap.get(&rb.ptr) {
-                rb.ptr = np;
+
+            // 4. Durably sync all freshly written defrag segments BEFORE mutating live state!
+            self.cold
+                .sync()
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+
+            Ok((new_paged, staged_keys, new_rev_blocks))
+        })();
+
+        let (new_paged, staged_keys, new_rev_blocks) = match staged_res {
+            Ok(v) => v,
+            Err(e) => {
+                // Rollback: immediately reclaim half-written segments so disk is never filled up!
+                self.cold.abort_defrag_session(start_seg);
+                self.apply_seq.fetch_add(1, Ordering::Release);
+                return Err(e);
             }
+        };
+
+        // 5. Infallible in-memory commit after durable sync!
+        for (k, hist) in staged_keys {
+            inner.keys.insert(k, hist);
         }
+        if let Some(merged_run) = new_paged {
+            let (freed, added) = inner.paged.commit_defragged_run(merged_run);
+            inner.hot_ram_bytes = inner.hot_ram_bytes.saturating_sub(freed) + added;
+        }
+        inner.rev_blocks = new_rev_blocks;
         inner.rev_blocks.shrink_to_fit();
         inner.rev_events.shrink_to_fit();
+        // Evict stale ColdPtr entries from `point_shards` (also frees RAM immediately!).
+        self.evict_point_cache_locked(0);
         self.cold.clear_cache();
-        let _ = self.cold.sync();
         self.force_full_snapshot.store(true, Ordering::Release);
         self.pending_gc.store(true, Ordering::Release);
         self.apply_seq.fetch_add(1, Ordering::Release);
@@ -1482,6 +1819,118 @@ impl MvccStore {
         Ok((rev, found))
     }
 
+    /// Zero-refcount latest-revision single-key point lookup passing a borrowed [`KvSliceRef`]
+    /// directly to closure `f` under the hot shard read lock (eliminating `Bytes::clone` + `drop`
+    /// atomic cache-line bouncing on hot keys). Closure `f` must be pure/non-blocking and may be
+    /// re-invoked once on a rare torn seqlock read.
+    #[inline]
+    pub fn fast_point_read_with<R, F>(&self, key: &[u8], mut f: F) -> Result<R>
+    where
+        F: FnMut(i64, Option<KvSliceRef<'_>>) -> R,
+    {
+        if key.is_empty() {
+            return Err(MvccError::EmptyKey);
+        }
+        let s1 = self.apply_seq.load(Ordering::Acquire);
+        if (s1 & 1) == 0 {
+            let rev = self.current_rev.load(Ordering::Relaxed);
+            let shard = &self.point_shards[Self::shard_index(key)];
+            enum FastProbe<R> {
+                Done(R),
+                Cold {
+                    key: Bytes,
+                    ptr: ColdPtr,
+                    create_revision: i64,
+                    mod_revision: i64,
+                    version: i64,
+                    lease: i64,
+                },
+                Miss,
+            }
+            let probe = {
+                let guard = shard.read();
+                match guard.get(key) {
+                    None => FastProbe::Miss,
+                    Some(HotPointEntry::Inline(kv)) => {
+                        FastProbe::Done(f(rev, Some(KvSliceRef::from_stored(kv))))
+                    }
+                    Some(HotPointEntry::Cold {
+                        key,
+                        ptr,
+                        create_revision,
+                        mod_revision,
+                        version,
+                        lease,
+                    }) => FastProbe::Cold {
+                        key: key.clone(),
+                        ptr: *ptr,
+                        create_revision: *create_revision,
+                        mod_revision: *mod_revision,
+                        version: *version,
+                        lease: *lease,
+                    },
+                }
+            };
+            fence(Ordering::Acquire);
+            let s2 = self.apply_seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                match probe {
+                    FastProbe::Done(out) => return Ok(out),
+                    FastProbe::Miss => {
+                        if self.point_cache_complete.load(Ordering::Acquire) {
+                            return Ok(f(rev, None));
+                        }
+                    }
+                    FastProbe::Cold {
+                        key,
+                        ptr,
+                        create_revision,
+                        mod_revision,
+                        version,
+                        lease,
+                    } => {
+                        if let Ok(value) = self.cold.read(ptr) {
+                            return Ok(f(
+                                rev,
+                                Some(KvSliceRef {
+                                    key: &key,
+                                    value: &value,
+                                    create_revision,
+                                    mod_revision,
+                                    version,
+                                    lease,
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let inner = self.inner.read();
+        let rev = self.current_rev.load(Ordering::Acquire);
+        let found = match inner.keys.get_key_value(key) {
+            Some((k, h)) => match h.latest() {
+                Some(hv) => {
+                    self.maybe_promote_point_cache(k, hv);
+                    Some(hv.to_stored(k, false, self.cold.as_ref())?)
+                }
+                None => None,
+            },
+            None if !inner.paged.is_empty() => match inner.paged.get(key, self.cold.as_ref())? {
+                Some((k, h)) => match h.latest() {
+                    Some(hv) => {
+                        self.maybe_promote_point_cache(&k, hv);
+                        Some(hv.to_stored(&k, false, self.cold.as_ref())?)
+                    }
+                    None => None,
+                },
+                None => None,
+            },
+            None => None,
+        };
+        Ok(f(rev, found.as_ref().map(KvSliceRef::from_stored)))
+    }
+
     /// Executes a `Range` read query (latest single-key fast path + general ordered scan),
     /// enforcing the configured multi-key non-streaming `max_range_response_bytes` fuse.
     pub fn range(&self, req: &RangeCmd) -> Result<RangeOutput> {
@@ -1504,7 +1953,7 @@ impl MvccStore {
 
         // Ultra-fast zero-contention sharded point-lookup path for latest single-key reads.
         if req.range_end.is_empty()
-            && req.revision <= 0
+            && req.revision == 0
             && req.min_mod_revision <= 0
             && req.max_mod_revision <= 0
             && req.min_create_revision <= 0
@@ -1528,7 +1977,7 @@ impl MvccStore {
         )?;
         // Promote single-key latest read misses back into the bounded hot point cache.
         if req.range_end.is_empty()
-            && req.revision <= 0
+            && req.revision == 0
             && !self.point_cache_complete.load(Ordering::Relaxed)
             && !out.kvs.is_empty()
         {
@@ -1675,7 +2124,10 @@ impl MvccStore {
         if !(0..=2).contains(&req.sort_order) || !(0..=4).contains(&req.sort_target) {
             return Err(MvccError::InvalidSortOption);
         }
-        let target_rev = if req.revision <= 0 {
+        if req.revision < 0 {
+            return Err(MvccError::Compacted(comp_rev));
+        }
+        let target_rev = if req.revision == 0 {
             cur_rev
         } else {
             if req.revision > cur_rev {
@@ -1718,7 +2170,15 @@ impl MvccStore {
         let mut filtered_count: usize = 0;
         let mut resp_bytes: usize = 0;
 
-        let needs_sort = req.sort_order != 0 && !(req.sort_order == 1 && req.sort_target == 0);
+        // Exact etcd semantics: when sort_target != KEY (0) and sort_order == NONE (0),
+        // default to ASCEND (1) rather than leaving keys unsorted.
+        let effective_sort_order = if req.sort_order == 0 && req.sort_target != 0 {
+            1
+        } else {
+            req.sort_order
+        };
+        let needs_sort =
+            effective_sort_order != 0 && !(effective_sort_order == 1 && req.sort_target == 0);
         let limit = if req.limit > 0 {
             Some(req.limit as usize)
         } else {
@@ -1831,16 +2291,16 @@ impl MvccStore {
                 } else {
                     ord
                 };
-                if req.sort_order == 2 {
+                if effective_sort_order == 2 {
                     ord.reverse()
                 } else {
                     ord
                 }
             });
-            if req.keys_only && req.sort_target == 4 {
-                for kv in &mut matched {
-                    kv.value = Bytes::new();
-                }
+        }
+        if req.keys_only && req.sort_target == 4 {
+            for kv in &mut matched {
+                kv.value = Bytes::new();
             }
         }
 
@@ -1990,7 +2450,18 @@ impl MvccStore {
                 Self::validate_txn_intervals(&t.failure)?;
                 let path = Self::compare_to_path(inner, self.cold.as_ref(), t)?;
                 let mut check_cursor = 0usize;
-                Self::validate_txn_path(inner, self.cold.as_ref(), t, &path, &mut check_cursor)?;
+                let mut pending_put_bytes: Vec<(Bytes, usize)> = Vec::new();
+                Self::validate_txn_path(
+                    inner,
+                    self.cold.as_ref(),
+                    cur_rev,
+                    comp_rev,
+                    self.max_range_response_bytes,
+                    t,
+                    &path,
+                    &mut check_cursor,
+                    &mut pending_put_bytes,
+                )?;
 
                 let mut rev_slot = None;
                 let mut exec_cursor = 0usize;
@@ -2020,78 +2491,27 @@ impl MvccStore {
                 if *revision > cur_rev {
                     return Err(MvccError::FutureRev(cur_rev));
                 }
-                if *revision < comp_rev {
+                if *revision <= comp_rev {
                     return Err(MvccError::Compacted(comp_rev));
                 }
                 self.compacted_rev.store(*revision, Ordering::Release);
 
-                // If an async background snapshot is actively scanning at `pin_rev < *revision`,
-                // clamp physical entry removal to `pin_rev` so the snapshot remains 100% consistent!
-                let phys_compact_rev = if self.active_snapshots.load(Ordering::Acquire) > 0 {
-                    let pin = self.snapshot_pin_rev.load(Ordering::Acquire);
-                    if pin > 0 && pin < *revision {
-                        pin
-                    } else {
-                        *revision
-                    }
-                } else {
-                    *revision
-                };
+                // If an async background snapshot is actively scanning with a pinned copy of
+                // `paged_runs`, defer physical tombstone/key removal until the snapshot finishes
+                // (otherwise deleting shadowed tombstones from `inner.keys` would resurrect dead
+                // keys from the snapshot's older `paged_runs`!).
+                if self.active_snapshots.load(Ordering::Acquire) > 0 {
+                    self.pending_physical_compact_rev
+                        .fetch_max(*revision, Ordering::AcqRel);
+                    self.force_full_snapshot.store(true, Ordering::Release);
+                    return Ok(ApplyOutput {
+                        revision: cur_rev,
+                        result: CommandResult::Compact { revision: cur_rev },
+                        events,
+                    });
+                }
 
-                let mut empty_keys = Vec::new();
-                let mut logical_freed_total = 0usize;
-                let mut ram_freed_total = 0usize;
-                let mut ram_added_total = 0usize;
-                // IMPORTANT: compact `inner.paged` FIRST while `inner.keys` still holds every
-                // shadowed key (so deleted-then-emptied keys are purged from `paged` too!).
-                if !inner.paged.is_empty() {
-                    let MvccInner {
-                        ref keys,
-                        ref mut paged,
-                        ..
-                    } = *inner;
-                    let (plf, prf, pra) =
-                        paged.compact_runs(phys_compact_rev, keys, self.cold.as_ref())?;
-                    logical_freed_total += plf;
-                    ram_freed_total += prf;
-                    ram_added_total += pra;
-                }
-                for (k, hist) in &mut inner.keys {
-                    let (lf, rf) = hist.compact(phys_compact_rev, self.cold.as_ref())?;
-                    logical_freed_total += lf;
-                    ram_freed_total += rf;
-                    if hist.is_empty() {
-                        empty_keys.push(k.clone());
-                    }
-                }
-                for k in empty_keys {
-                    inner.keys.remove(&k);
-                    ram_freed_total += k.len() + 64;
-                }
-                inner.logical_bytes = inner.logical_bytes.saturating_sub(logical_freed_total);
-                inner.hot_ram_bytes =
-                    inner.hot_ram_bytes.saturating_sub(ram_freed_total) + ram_added_total;
-
-                while let Some(front) = inner.rev_blocks.front() {
-                    if front.max_rev < phys_compact_rev {
-                        inner.rev_blocks.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                inner.rev_blocks.shrink_to_fit();
-
-                while let Some((ev_rev, _)) = inner.rev_events.front() {
-                    if *ev_rev < phys_compact_rev {
-                        inner.rev_events.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                inner.rev_events.shrink_to_fit();
-                self.cold.clear_cache();
-                self.force_full_snapshot.store(true, Ordering::Release);
-
+                self.run_physical_compact_locked(inner, *revision)?;
                 Ok(ApplyOutput {
                     revision: cur_rev,
                     result: CommandResult::Compact { revision: cur_rev },
@@ -2111,6 +2531,7 @@ impl MvccStore {
                     LeaseRecord {
                         id: *id,
                         granted_ttl: granted,
+                        remaining_ttl: None,
                         keys: FxHashSet::default(),
                     },
                 );
@@ -2150,6 +2571,18 @@ impl MvccStore {
                     result: CommandResult::LeaseRevoke {
                         revision: final_rev,
                     },
+                    events,
+                })
+            }
+            StateMachineCommand::LeaseCheckpoint { checkpoints } => {
+                for &(id, rem_ttl) in checkpoints {
+                    if let Some(rec) = inner.leases.get_mut(&id) {
+                        rec.remaining_ttl = Some(rem_ttl.max(0));
+                    }
+                }
+                Ok(ApplyOutput {
+                    revision: cur_rev,
+                    result: CommandResult::LeaseCheckpoint { revision: cur_rev },
                     events,
                 })
             }
@@ -2211,6 +2644,7 @@ impl MvccStore {
                 let auth_revision = inner.auth.apply(auth_cmd)?;
                 self.auth_enabled
                     .store(inner.auth.enabled, Ordering::Release);
+                self.auth_revision.store(auth_revision, Ordering::Release);
                 Ok(ApplyOutput {
                     revision: cur_rev,
                     result: CommandResult::Auth {
@@ -2633,47 +3067,62 @@ impl MvccStore {
         Ok(())
     }
 
-    /// Checks etcd's forbidden Put/Put duplicate and Put/Delete overlap rules across nested Txns.
+    /// Checks etcd's forbidden Put/Put duplicate and Put/Delete overlap rules across nested Txns
+    /// in a strictly **order-independent** manner (e.g., `[Put(k), Del(k)]` and `[Del(k), Put(k)]`
+    /// both reliably return `DuplicateKeyInTxn`, while mutually exclusive `then`/`else` branches
+    /// inside a single nested `Txn` do not conflict with each other).
     fn validate_txn_intervals(ops: &[TxnOp]) -> Result<(FxHashSet<Bytes>, Vec<KeyRange>)> {
-        let mut dels: Vec<KeyRange> = Vec::new();
+        // Per-op contribution `(op_puts, op_dels)` so cross-op conflicts are checked symmetrically.
+        let mut per_op: Vec<(FxHashSet<Bytes>, Vec<KeyRange>)> = Vec::with_capacity(ops.len());
         for op in ops {
-            if let TxnOp::DeleteRange(d) = op {
-                dels.push(KeyRange::from_etcd(d.key.clone(), d.range_end.clone()));
+            match op {
+                TxnOp::Put(p) => {
+                    if p.key.is_empty() {
+                        return Err(MvccError::EmptyKey);
+                    }
+                    let mut s = FxHashSet::default();
+                    s.insert(p.key.clone());
+                    per_op.push((s, Vec::new()));
+                }
+                TxnOp::DeleteRange(d) => {
+                    if d.key.is_empty() {
+                        return Err(MvccError::EmptyKey);
+                    }
+                    per_op.push((
+                        FxHashSet::default(),
+                        vec![KeyRange::from_etcd(d.key.clone(), d.range_end.clone())],
+                    ));
+                }
+                TxnOp::Txn(nested) => {
+                    let (mut puts_then, mut dels_then) =
+                        Self::validate_txn_intervals(&nested.success)?;
+                    let (puts_else, dels_else) = Self::validate_txn_intervals(&nested.failure)?;
+                    // Mutually exclusive branches within the same nested Txn are unioned into one op.
+                    puts_then.extend(puts_else);
+                    dels_then.extend(dels_else);
+                    per_op.push((puts_then, dels_then));
+                }
+                TxnOp::Range(_) => {}
             }
         }
 
-        let mut puts: FxHashSet<Bytes> = FxHashSet::default();
-        for op in ops {
-            if let TxnOp::Txn(nested) = op {
-                let (puts_then, dels_then) = Self::validate_txn_intervals(&nested.success)?;
-                let (puts_else, dels_else) = Self::validate_txn_intervals(&nested.failure)?;
-                for k in &puts_then {
-                    if puts.contains(k) || dels.iter().any(|r| r.contains(k)) {
-                        return Err(MvccError::DuplicateKeyInTxn);
-                    }
-                    puts.insert(k.clone());
-                }
-                for k in &puts_else {
-                    if (puts.contains(k) && !puts_then.contains(k))
-                        || dels.iter().any(|r| r.contains(k))
-                    {
-                        return Err(MvccError::DuplicateKeyInTxn);
-                    }
-                    puts.insert(k.clone());
-                }
-                dels.extend(dels_then);
-                dels.extend(dels_else);
-            }
-        }
-
-        for op in ops {
-            if let TxnOp::Put(p) = op {
-                if !puts.insert(p.key.clone()) || dels.iter().any(|r| r.contains(&p.key)) {
+        let mut all_puts: FxHashSet<Bytes> = FxHashSet::default();
+        let mut all_dels: Vec<KeyRange> = Vec::new();
+        for (i, (op_puts, op_dels)) in per_op.iter().enumerate() {
+            for k in op_puts {
+                if !all_puts.insert(k.clone()) {
                     return Err(MvccError::DuplicateKeyInTxn);
                 }
+                // Check against deletes from ALL OTHER ops (before AND after `i`).
+                for (j, (_, other_dels)) in per_op.iter().enumerate() {
+                    if i != j && other_dels.iter().any(|r| r.contains(k)) {
+                        return Err(MvccError::DuplicateKeyInTxn);
+                    }
+                }
             }
+            all_dels.extend(op_dels.iter().cloned());
         }
-        Ok((puts, dels))
+        Ok((all_puts, all_dels))
     }
 
     /// Evaluates ALL compares (including nested Txns) on the pre-txn snapshot state,
@@ -2696,12 +3145,17 @@ impl MvccStore {
         Ok(path)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_txn_path(
         inner: &MvccInner,
         cold: &dyn ColdBackend,
+        cur_rev: i64,
+        comp_rev: i64,
+        max_response_bytes: usize,
         t: &TxnCmd,
         path: &[bool],
         cursor: &mut usize,
+        pending_puts: &mut Vec<(Bytes, usize)>,
     ) -> Result<()> {
         let succeeded = path[*cursor];
         *cursor += 1;
@@ -2709,6 +3163,15 @@ impl MvccStore {
         for op in ops {
             match op {
                 TxnOp::Put(p) => {
+                    if p.key.is_empty() {
+                        return Err(MvccError::EmptyKey);
+                    }
+                    if p.ignore_value && !p.value.is_empty() {
+                        return Err(MvccError::ValueProvided);
+                    }
+                    if p.ignore_lease && p.lease != 0 {
+                        return Err(MvccError::LeaseProvided);
+                    }
                     let exists = if let Some(h) = inner.keys.get(&p.key) {
                         h.latest().cloned()
                     } else if !inner.paged.is_empty() {
@@ -2730,11 +3193,71 @@ impl MvccStore {
                     if target_lease != 0 && !inner.leases.contains_key(&target_lease) {
                         return Err(MvccError::LeaseNotFound(target_lease));
                     }
+                    pending_puts.push((p.key.clone(), p.key.len() + p.value.len() + 48));
+                }
+                TxnOp::DeleteRange(d) => {
+                    if d.key.is_empty() {
+                        return Err(MvccError::EmptyKey);
+                    }
+                }
+                TxnOp::Range(r) => {
+                    // Pre-validate every Range on the selected path BEFORE any Put/Delete mutates
+                    // MVCC state, preventing `[Put, Range(err)]` partial commits!
+                    if r.key.is_empty() {
+                        return Err(MvccError::EmptyKey);
+                    }
+                    if !(0..=2).contains(&r.sort_order) || !(0..=4).contains(&r.sort_target) {
+                        return Err(MvccError::InvalidSortOption);
+                    }
+                    if r.revision < 0 {
+                        return Err(MvccError::Compacted(comp_rev));
+                    }
+                    if r.revision > cur_rev {
+                        return Err(MvccError::FutureRev(cur_rev));
+                    }
+                    if r.revision > 0 && r.revision < comp_rev {
+                        return Err(MvccError::Compacted(comp_rev));
+                    }
+                    if max_response_bytes > 0 && !r.count_only {
+                        let out = Self::range_with_inner(
+                            inner,
+                            cold,
+                            cur_rev,
+                            comp_rev,
+                            r,
+                            max_response_bytes,
+                        )?;
+                        let kr = KeyRange::from_etcd(r.key.clone(), r.range_end.clone());
+                        let base_bytes: usize = out
+                            .kvs
+                            .iter()
+                            .map(|kv| kv.key.len() + kv.value.len() + 48)
+                            .sum();
+                        let extra_bytes: usize = pending_puts
+                            .iter()
+                            .filter(|(k, _)| kr.contains(k))
+                            .map(|(_, sz)| *sz)
+                            .sum();
+                        if out.kvs.len() + pending_puts.len() > 1
+                            && base_bytes.saturating_add(extra_bytes) > max_response_bytes
+                        {
+                            return Err(MvccError::ResponseTooLarge(max_response_bytes));
+                        }
+                    }
                 }
                 TxnOp::Txn(nested) => {
-                    Self::validate_txn_path(inner, cold, nested, path, cursor)?;
+                    Self::validate_txn_path(
+                        inner,
+                        cold,
+                        cur_rev,
+                        comp_rev,
+                        max_response_bytes,
+                        nested,
+                        path,
+                        cursor,
+                        pending_puts,
+                    )?;
                 }
-                TxnOp::Range(_) | TxnOp::DeleteRange(_) => {}
             }
         }
         Ok(())
@@ -2920,6 +3443,9 @@ impl MvccStore {
             eval_single(kv.as_ref())
         } else {
             let kr = KeyRange::from_etcd(c.key.clone(), c.range_end.clone());
+            if kr.is_empty_range() {
+                return eval_single(None);
+            }
             let mut found_any = false;
             if inner.paged.is_empty() {
                 for (_k, h) in inner.keys.range(kr.bounds()) {
@@ -3182,6 +3708,7 @@ impl MvccStore {
         Some(LeaseInfo {
             id: l.id,
             granted_ttl: l.granted_ttl,
+            remaining_ttl: l.remaining_ttl,
             keys,
         })
     }
@@ -3197,12 +3724,54 @@ impl MvccStore {
         out
     }
 
-    /// Deterministic hash of MVCC key-values up to `rev` (or latest if `rev == 0`).
+    /// Returns `(id, granted_ttl, remaining_ttl)` for all active leases so leader promotion and
+    /// restart can restore checkpointed remaining TTLs without resetting them to full `granted_ttl`.
+    pub fn list_leases_with_remaining(&self) -> Vec<(i64, i64, Option<i64>)> {
+        let inner = self.inner.read();
+        let mut out: Vec<(i64, i64, Option<i64>)> = inner
+            .leases
+            .values()
+            .map(|l| (l.id, l.granted_ttl, l.remaining_ttl))
+            .collect();
+        out.sort_by_key(|(id, _, _)| *id);
+        out
+    }
+
+    pub fn list_leases_with_keys(&self) -> Vec<LeaseInfo> {
+        let inner = self.inner.read();
+        let mut out: Vec<LeaseInfo> = inner
+            .leases
+            .values()
+            .map(|l| {
+                let mut keys: Vec<Bytes> = l.keys.iter().cloned().collect();
+                keys.sort();
+                LeaseInfo {
+                    id: l.id,
+                    granted_ttl: l.granted_ttl,
+                    remaining_ttl: l.remaining_ttl,
+                    keys,
+                }
+            })
+            .collect();
+        out.sort_by_key(|l| l.id);
+        out
+    }
+
+    /// Returns `true` if physical history/tombstone compaction has completed through `rev`.
+    #[inline]
+    pub fn is_physically_compacted(&self, rev: i64) -> bool {
+        self.physical_compacted_rev.load(Ordering::Acquire) >= rev
+    }
+
+    /// Deterministic hash of all uncompacted MVCC key-value history up to `rev` (or latest if `rev == 0`).
     pub fn hash_kv(&self, rev: i64) -> Result<(u32, i64, i64)> {
         let inner = self.inner.read();
         let cur_rev = self.current_rev.load(Ordering::Acquire);
         let comp_rev = self.compacted_rev.load(Ordering::Acquire);
-        let target_rev = if rev <= 0 { cur_rev } else { rev };
+        if rev < 0 {
+            return Err(MvccError::Compacted(comp_rev));
+        }
+        let target_rev = if rev == 0 { cur_rev } else { rev };
         if target_rev > cur_rev {
             return Err(MvccError::FutureRev(cur_rev));
         }
@@ -3210,19 +3779,10 @@ impl MvccStore {
             return Err(MvccError::Compacted(comp_rev));
         }
         let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&comp_rev.to_le_bytes());
         if inner.paged.is_empty() {
             for (k, hist) in &inner.keys {
-                if let Some(kv) = hist.at_revision(target_rev, self.cold.as_ref())? {
-                    let val = kv.value.resolve(self.cold.as_ref())?;
-                    hasher.update(&(k.len() as u32).to_le_bytes());
-                    hasher.update(k);
-                    hasher.update(&(val.len() as u32).to_le_bytes());
-                    hasher.update(&val);
-                    hasher.update(&kv.create_revision.to_le_bytes());
-                    hasher.update(&kv.mod_revision.to_le_bytes());
-                    hasher.update(&kv.version.to_le_bytes());
-                    hasher.update(&kv.lease.to_le_bytes());
-                }
+                hist.hash_history_up_to(k, comp_rev, target_rev, self.cold.as_ref(), &mut hasher)?;
             }
         } else {
             let mut iter = MergedPagedIter::new(
@@ -3233,20 +3793,67 @@ impl MvccStore {
                 false,
             )?;
             while let Some((k, hist)) = iter.next_entry()? {
-                if let Some(kv) = hist.at_revision(target_rev, self.cold.as_ref())? {
-                    let val = kv.value.resolve_uncached(self.cold.as_ref())?;
-                    hasher.update(&(k.len() as u32).to_le_bytes());
-                    hasher.update(&k);
-                    hasher.update(&(val.len() as u32).to_le_bytes());
-                    hasher.update(&val);
-                    hasher.update(&kv.create_revision.to_le_bytes());
-                    hasher.update(&kv.mod_revision.to_le_bytes());
-                    hasher.update(&kv.version.to_le_bytes());
-                    hasher.update(&kv.lease.to_le_bytes());
-                }
+                hist.hash_history_up_to(&k, comp_rev, target_rev, self.cold.as_ref(), &mut hasher)?;
             }
         }
         Ok((hasher.finalize(), cur_rev, comp_rev))
+    }
+
+    /// Deterministic hash of the ENTIRE backend state: uncompacted MVCC history, leases, alarms,
+    /// and Auth/RBAC store (matching etcd `Maintenance.Hash` full backend integrity check).
+    pub fn hash(&self) -> Result<(u32, i64)> {
+        let inner = self.inner.read();
+        let cur_rev = self.current_rev.load(Ordering::Acquire);
+        let comp_rev = self.compacted_rev.load(Ordering::Acquire);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(b"KVOX-FULL-HASH-V1");
+        hasher.update(&cur_rev.to_le_bytes());
+        hasher.update(&comp_rev.to_le_bytes());
+        if inner.paged.is_empty() {
+            for (k, hist) in &inner.keys {
+                hist.hash_history_up_to(k, comp_rev, cur_rev, self.cold.as_ref(), &mut hasher)?;
+            }
+        } else {
+            let mut iter = MergedPagedIter::new(
+                &inner.keys,
+                &inner.paged,
+                (Bound::Unbounded, Bound::Unbounded),
+                self.cold.as_ref(),
+                false,
+            )?;
+            while let Some((k, hist)) = iter.next_entry()? {
+                hist.hash_history_up_to(&k, comp_rev, cur_rev, self.cold.as_ref(), &mut hasher)?;
+            }
+        }
+        // Hash leases deterministically sorted by lease ID + attached keys.
+        let mut lease_ids: Vec<i64> = inner.leases.keys().copied().collect();
+        lease_ids.sort_unstable();
+        hasher.update(&(lease_ids.len() as u64).to_le_bytes());
+        for lid in lease_ids {
+            if let Some(l) = inner.leases.get(&lid) {
+                hasher.update(&l.id.to_le_bytes());
+                hasher.update(&l.granted_ttl.to_le_bytes());
+                let mut lkeys: Vec<&[u8]> = l.keys.iter().map(|k| k.as_ref()).collect();
+                lkeys.sort_unstable();
+                hasher.update(&(lkeys.len() as u64).to_le_bytes());
+                for lk in lkeys {
+                    hasher.update(&(lk.len() as u32).to_le_bytes());
+                    hasher.update(lk);
+                }
+            }
+        }
+        // Hash active alarms deterministically.
+        hasher.update(&(inner.alarms.len() as u64).to_le_bytes());
+        for a in &inner.alarms {
+            hasher.update(&a.member_id.to_le_bytes());
+            hasher.update(&[a.alarm as u8]);
+        }
+        // Hash Auth/RBAC state deterministically.
+        let mut auth_buf = BytesMut::new();
+        inner.auth.encode_snapshot(&mut auth_buf);
+        hasher.update(&(auth_buf.len() as u64).to_le_bytes());
+        hasher.update(&auth_buf);
+        Ok((hasher.finalize(), cur_rev))
     }
 
     /// Captures a **non-blocking local full snapshot (`MVC3`)** into a `Bytes` buffer by
@@ -3418,18 +4025,13 @@ impl MvccStore {
         comp_rev: i64,
         logical_bytes: u64,
         paged_runs: &[PagedRun],
-        leases: &[(i64, i64, Vec<Bytes>)],
+        leases: &[SnapLease],
         alarms: &[AlarmMember],
         auth_snap: &AuthState,
         rev_blocks: &[RevBlockMeta],
         rev_events: &[(i64, SmallVec<[RevEventRef; 1]>)],
         w: &mut W,
     ) -> Result<(i64, FxHashSet<u32>)> {
-        // Ensure every referenced cold segment is durably synced BEFORE snapshot commit!
-        self.cold
-            .sync()
-            .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
-
         let mut referenced_segs = FxHashSet::default();
         for rb in rev_blocks {
             referenced_segs.insert(rb.ptr.seg_id);
@@ -3500,7 +4102,15 @@ impl MvccStore {
         if auth_snap.is_non_default() {
             auth_snap.encode_snapshot(&mut scratch);
         }
+        encode_lease_checkpoints(leases, &mut scratch);
         w_raw(w, &scratch)?;
+
+        // Sync cold log AFTER the micro-batch scan finishes so any `ColdChunkMeta` or
+        // `ValueSlot::Cold` spilled concurrently during the scan is 100% durable on disk
+        // BEFORE the caller finalizes & renames the `MVC3` snapshot file!
+        self.cold
+            .sync()
+            .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
 
         self.force_full_snapshot.store(false, Ordering::Release);
         Ok((snap_rev, referenced_segs))
@@ -3574,7 +4184,7 @@ impl MvccStore {
         dirty_keys: &[Bytes],
         snap_rev: i64,
         comp_rev: i64,
-        leases: &[(i64, i64, Vec<Bytes>)],
+        leases: &[SnapLease],
         alarms: &[AlarmMember],
         auth_snap: &AuthState,
         rev_blocks: &[RevBlockMeta],
@@ -3651,6 +4261,7 @@ impl MvccStore {
         if auth_snap.is_non_default() {
             auth_snap.encode_snapshot(&mut buf);
         }
+        encode_lease_checkpoints(leases, &mut buf);
 
         Ok(CapturedLocalSnapshot {
             data: buf.freeze(),
@@ -3705,7 +4316,7 @@ impl MvccStore {
         &self,
         snap_rev: i64,
         comp_rev: i64,
-        leases: &[(i64, i64, Vec<Bytes>)],
+        leases: &[SnapLease],
         alarms: &[AlarmMember],
         auth_snap: &AuthState,
         w: &mut W,
@@ -3715,6 +4326,7 @@ impl MvccStore {
         w_i64(w, comp_rev)?;
 
         let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&comp_rev.to_le_bytes());
         let mut live_key_count = 0u64;
         let mut cursor: Option<Bytes> = None;
 
@@ -3783,6 +4395,15 @@ impl MvccStore {
                 w_bytes(w, &k)?;
                 w_u32(w, all_entries.len() as u32)?;
                 let last_idx = all_entries.len() - 1;
+                let split_idx = all_entries.partition_point(|e| e.mod_revision() <= comp_rev);
+                let hash_start = if split_idx > 0 {
+                    match &all_entries[split_idx - 1] {
+                        HistoryEntry::Put(_) => split_idx - 1,
+                        HistoryEntry::Delete { .. } => split_idx,
+                    }
+                } else {
+                    0
+                };
                 for (i, e) in all_entries.iter().enumerate() {
                     match e {
                         HistoryEntry::Put(kv) => {
@@ -3795,8 +4416,11 @@ impl MvccStore {
                             w_i64(w, kv.lease)?;
                             if i == last_idx {
                                 live_key_count += 1;
+                            }
+                            if i >= hash_start {
                                 hasher.update(&(k.len() as u32).to_le_bytes());
                                 hasher.update(&k);
+                                hasher.update(&[1u8]);
                                 hasher.update(&(val.len() as u32).to_le_bytes());
                                 hasher.update(&val);
                                 hasher.update(&kv.create_revision.to_le_bytes());
@@ -3808,6 +4432,12 @@ impl MvccStore {
                         HistoryEntry::Delete { mod_revision } => {
                             w_u8(w, 2)?;
                             w_i64(w, *mod_revision)?;
+                            if i >= hash_start {
+                                hasher.update(&(k.len() as u32).to_le_bytes());
+                                hasher.update(&k);
+                                hasher.update(&[2u8]);
+                                hasher.update(&mod_revision.to_le_bytes());
+                            }
                         }
                     }
                 }
@@ -3821,6 +4451,7 @@ impl MvccStore {
         if auth_snap.is_non_default() {
             auth_snap.encode_snapshot(&mut tail);
         }
+        encode_lease_checkpoints(leases, &mut tail);
         w_raw(w, &tail)?;
 
         Ok(PortableSnapMeta {
@@ -3889,6 +4520,7 @@ impl MvccStore {
 
         let mut keys_buf = BytesMut::with_capacity(sorted_kvs.len() * 64 + 256);
         let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&comp_rev.to_le_bytes());
 
         for (&_kslice, &kv) in &sorted_kvs {
             // Only preserve lease attachment if the lease is still active in `lease_map`.
@@ -3921,6 +4553,7 @@ impl MvccStore {
             // Compute exact `MvccStore::hash_kv` CRC32C digest over the restored live dataset.
             hasher.update(&(kv.key.len() as u32).to_le_bytes());
             hasher.update(&kv.key);
+            hasher.update(&[1u8]);
             hasher.update(&(kv.value.len() as u32).to_le_bytes());
             hasher.update(&kv.value);
             hasher.update(&create_rev.to_le_bytes());
@@ -3929,11 +4562,11 @@ impl MvccStore {
             hasher.update(&effective_lease.to_le_bytes());
         }
 
-        let lease_vec: Vec<(i64, i64, Vec<Bytes>)> = lease_map
+        let lease_vec: Vec<SnapLease> = lease_map
             .into_iter()
             .map(|(id, (ttl, mut attached))| {
                 attached.sort();
-                (id, ttl, attached)
+                (id, ttl, None, attached)
             })
             .collect();
 
@@ -3990,7 +4623,7 @@ impl MvccStore {
         // commits a fresh local V3 snapshot and calls `set_pinned_snapshot_segs(...)`, which
         // triggers deferred `gc_cold_segments()` via `pending_gc`.
         let cur_rev = r_i64(r)?;
-        let comp_rev = r_i64(r)?;
+        let mut comp_rev = r_i64(r)?;
         let fixed_key_count = if sentinel_framed {
             None
         } else {
@@ -4004,6 +4637,14 @@ impl MvccStore {
         let mut new_point_complete = true;
         let soft_thresh = self.soft_pressure_threshold_bytes();
         let flush_thresh = self.paged_flush_threshold_bytes();
+        // Rebuild `rev_events` for all uncompacted history entries so historical Watch after
+        // portable snapshot restore replays accurately instead of silently returning empty.
+        // If uncompacted event count exceeds bounded RAM cap, advance `comp_rev = cur_rev` so
+        // lagged historical Watchers explicitly receive `ErrCompacted`.
+        const MAX_REBUILT_REV_EVENTS: usize = 65_536;
+        let mut rebuilt_revs: BTreeMap<i64, SmallVec<[RevEventRef; 1]>> = BTreeMap::new();
+        let mut rebuilt_ref_count = 0usize;
+        let mut rev_overflow = false;
 
         let mut idx_read = 0usize;
         loop {
@@ -4064,12 +4705,42 @@ impl MvccStore {
                         };
                         new_inner.logical_bytes += hv.logical_bytes();
                         new_inner.hot_ram_bytes += hv.ram_bytes();
+                        if !rev_overflow && mod_revision >= comp_rev.max(1) {
+                            if rebuilt_ref_count < MAX_REBUILT_REV_EVENTS {
+                                rebuilt_revs
+                                    .entry(mod_revision)
+                                    .or_default()
+                                    .push(RevEventRef {
+                                        key: key.clone(),
+                                        kind: EventKind::Put,
+                                    });
+                                rebuilt_ref_count += 1;
+                            } else {
+                                rev_overflow = true;
+                                rebuilt_revs.clear();
+                            }
+                        }
                         hist.hot.push(HistoryEntry::Put(hv));
                     }
                     2 => {
                         let mod_revision = r_i64(r)?;
                         new_inner.logical_bytes += 16;
                         new_inner.hot_ram_bytes += 16;
+                        if !rev_overflow && mod_revision >= comp_rev.max(1) {
+                            if rebuilt_ref_count < MAX_REBUILT_REV_EVENTS {
+                                rebuilt_revs
+                                    .entry(mod_revision)
+                                    .or_default()
+                                    .push(RevEventRef {
+                                        key: key.clone(),
+                                        kind: EventKind::Delete,
+                                    });
+                                rebuilt_ref_count += 1;
+                            } else {
+                                rev_overflow = true;
+                                rebuilt_revs.clear();
+                            }
+                        }
                         hist.hot.push(HistoryEntry::Delete { mod_revision });
                     }
                     other => {
@@ -4106,6 +4777,11 @@ impl MvccStore {
             }
         }
 
+        if rev_overflow {
+            comp_rev = cur_rev;
+        } else if !rebuilt_revs.is_empty() {
+            new_inner.rev_events = rebuilt_revs.into_iter().collect();
+        }
         new_inner.leases = r_leases(r)?;
         let mut tail = Vec::new();
         r.read_to_end(&mut tail)
@@ -4117,13 +4793,17 @@ impl MvccStore {
         if pos + 4 <= tail.len() && tail[pos..pos + 4] == AUTH_SNAP_MAGIC {
             new_inner.auth = AuthState::decode_snapshot(&tail, &mut pos)?;
         }
+        decode_lease_checkpoints(&tail, &mut pos, &mut new_inner.leases)?;
         let has_nospace = new_inner
             .alarms
             .iter()
             .any(|a| a.alarm == AlarmType::NoSpace);
         let auth_enabled = new_inner.auth.enabled;
+        let auth_rev = new_inner.auth.auth_revision;
 
-        let _ = self.cold.sync();
+        self.cold
+            .sync()
+            .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
         let mut pinned = FxHashSet::default();
         for hist in new_inner.keys.values() {
             hist.collect_referenced_segs(&mut pinned);
@@ -4142,8 +4822,11 @@ impl MvccStore {
             .store(new_point_complete, Ordering::Release);
         self.current_rev.store(cur_rev, Ordering::Release);
         self.compacted_rev.store(comp_rev, Ordering::Release);
+        self.physical_compacted_rev
+            .store(comp_rev, Ordering::Release);
         self.has_nospace_alarm.store(has_nospace, Ordering::Release);
         self.auth_enabled.store(auth_enabled, Ordering::Release);
+        self.auth_revision.store(auth_rev, Ordering::Release);
         self.force_full_snapshot.store(true, Ordering::Release);
         self.pending_gc.store(true, Ordering::Release);
         self.dirty_since_snap.lock().clear();
@@ -4242,11 +4925,13 @@ impl MvccStore {
         if pos + 4 <= tail.len() && tail[pos..pos + 4] == AUTH_SNAP_MAGIC {
             new_inner.auth = AuthState::decode_snapshot(&tail, &mut pos)?;
         }
+        decode_lease_checkpoints(&tail, &mut pos, &mut new_inner.leases)?;
         let has_nospace = new_inner
             .alarms
             .iter()
             .any(|a| a.alarm == AlarmType::NoSpace);
         let auth_enabled = new_inner.auth.enabled;
+        let auth_rev = new_inner.auth.auth_revision;
 
         let mut inner = self.inner.write();
         self.apply_seq.fetch_add(1, Ordering::Release);
@@ -4260,8 +4945,11 @@ impl MvccStore {
             .store(new_point_complete, Ordering::Release);
         self.current_rev.store(cur_rev, Ordering::Release);
         self.compacted_rev.store(comp_rev, Ordering::Release);
+        self.physical_compacted_rev
+            .store(comp_rev, Ordering::Release);
         self.has_nospace_alarm.store(has_nospace, Ordering::Release);
         self.auth_enabled.store(auth_enabled, Ordering::Release);
+        self.auth_revision.store(auth_rev, Ordering::Release);
         self.force_full_snapshot.store(false, Ordering::Release);
         self.dirty_since_snap.lock().clear();
         *self.pinned_snapshot_segs.write() = pinned;
@@ -4304,23 +4992,28 @@ impl MvccStore {
                 }
             }
         }
-        let (leases, alarms, rev_blocks, rev_events) = decode_leases_alarms_revlog(raw, &mut pos)?;
+        let (mut leases, alarms, rev_blocks, rev_events) =
+            decode_leases_alarms_revlog(raw, &mut pos)?;
         let auth_opt = if pos + 4 <= raw.len() && raw[pos..pos + 4] == AUTH_SNAP_MAGIC {
             Some(AuthState::decode_snapshot(raw, &mut pos)?)
         } else {
             None
         };
+        decode_lease_checkpoints(raw, &mut pos, &mut leases)?;
         let has_nospace = alarms.iter().any(|a| a.alarm == AlarmType::NoSpace);
 
         let mut inner = self.inner.write();
         self.apply_seq.fetch_add(1, Ordering::Release);
+        let mut removed_keys: FxHashSet<Bytes> = FxHashSet::default();
         for op in ops {
             match op {
                 DeltaOp::Remove(k) => {
                     inner.keys.remove(&k);
                     self.point_shard_remove_locked(&k);
+                    removed_keys.insert(k);
                 }
                 DeltaOp::Set(k, hist) => {
+                    removed_keys.remove(&k);
                     match hist.latest() {
                         Some(latest) => {
                             self.point_shard_insert_locked(
@@ -4336,6 +5029,12 @@ impl MvccStore {
                 }
             }
         }
+        if !removed_keys.is_empty() && !inner.paged.is_empty() {
+            if let Err(e) = inner.paged.remove_keys(&removed_keys, self.cold.as_ref()) {
+                self.apply_seq.fetch_add(1, Ordering::Release);
+                return Err(e);
+            }
+        }
         inner.leases = leases;
         inner.alarms = alarms;
         inner.rev_blocks = rev_blocks;
@@ -4343,6 +5042,8 @@ impl MvccStore {
         if let Some(auth_state) = auth_opt {
             self.auth_enabled
                 .store(auth_state.enabled, Ordering::Release);
+            self.auth_revision
+                .store(auth_state.auth_revision, Ordering::Release);
             inner.auth = auth_state;
         }
 
@@ -4369,9 +5070,453 @@ impl MvccStore {
 
         self.current_rev.store(cur_rev, Ordering::Release);
         self.compacted_rev.store(comp_rev, Ordering::Release);
+        self.physical_compacted_rev
+            .store(comp_rev, Ordering::Release);
         self.has_nospace_alarm.store(has_nospace, Ordering::Release);
         *self.pinned_snapshot_segs.write() = pinned;
         self.apply_seq.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    fn run_physical_compact_locked(
+        &self,
+        inner: &mut MvccInner,
+        phys_compact_rev: i64,
+    ) -> Result<()> {
+        let mut empty_keys = Vec::new();
+        let mut logical_freed_total = 0usize;
+        let mut ram_freed_total = 0usize;
+        let mut ram_added_total = 0usize;
+        // IMPORTANT: compact `inner.paged` FIRST while `inner.keys` still holds every
+        // shadowed key (so deleted-then-emptied keys are purged from `paged` too!).
+        if !inner.paged.is_empty() {
+            let MvccInner {
+                ref keys,
+                ref mut paged,
+                ..
+            } = *inner;
+            let (plf, prf, pra) = paged.compact_runs(phys_compact_rev, keys, self.cold.as_ref())?;
+            logical_freed_total += plf;
+            ram_freed_total += prf;
+            ram_added_total += pra;
+        }
+        for (k, hist) in &mut inner.keys {
+            let (lf, rf) = hist.compact(phys_compact_rev, self.cold.as_ref())?;
+            logical_freed_total += lf;
+            ram_freed_total += rf;
+            if hist.is_empty() {
+                empty_keys.push(k.clone());
+            }
+        }
+        for k in empty_keys {
+            inner.keys.remove(&k);
+            ram_freed_total += k.len() + 64;
+        }
+        inner.logical_bytes = inner.logical_bytes.saturating_sub(logical_freed_total);
+        inner.hot_ram_bytes = inner.hot_ram_bytes.saturating_sub(ram_freed_total) + ram_added_total;
+
+        while let Some(front) = inner.rev_blocks.front() {
+            if front.max_rev < phys_compact_rev {
+                inner.rev_blocks.pop_front();
+            } else {
+                break;
+            }
+        }
+        inner.rev_blocks.shrink_to_fit();
+
+        while let Some((ev_rev, _)) = inner.rev_events.front() {
+            if *ev_rev < phys_compact_rev {
+                inner.rev_events.pop_front();
+            } else {
+                break;
+            }
+        }
+        inner.rev_events.shrink_to_fit();
+        self.cold.clear_cache();
+        self.physical_compacted_rev
+            .fetch_max(phys_compact_rev, Ordering::Release);
+        self.force_full_snapshot.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Stages a portable snapshot (`MVCS`/`MVCP`/`MVCC`) into an isolated off-line
+    /// [`StagedRestore`] WITHOUT mutating the live `MvccStore`, allowing the caller to persist
+    /// a durable local V3 snapshot first and atomically swap ONLY after disk commit succeeds!
+    pub fn stage_portable_restore_reader<R: Read>(&self, r: &mut R) -> Result<StagedRestore> {
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)
+            .map_err(|e| MvccError::InvalidSnapshot(format!("snapshot too short: {e}")))?;
+        let (has_alarms, sentinel_framed) = if magic == SNAP_MAGIC_PORTABLE_STREAM {
+            (true, true)
+        } else if magic == SNAP_MAGIC_PORTABLE {
+            (true, false)
+        } else if magic == SNAP_MAGIC_V1 {
+            (false, false)
+        } else {
+            return Err(MvccError::InvalidSnapshot(
+                "bad portable snapshot magic".into(),
+            ));
+        };
+
+        let cur_rev = r_i64(r)?;
+        let mut comp_rev = r_i64(r)?;
+        let fixed_key_count = if sentinel_framed {
+            None
+        } else {
+            Some(r_u32(r)? as usize)
+        };
+
+        let mut new_inner = MvccInner::new_with_cfg(&self.cfg);
+        let mut new_points: Vec<FxHashMap<Bytes, HotPointEntry>> =
+            (0..NUM_SHARDS).map(|_| FxHashMap::default()).collect();
+        let mut new_point_bytes = 0usize;
+        let mut new_point_complete = true;
+        let soft_thresh = self.soft_pressure_threshold_bytes();
+        let flush_thresh = self.paged_flush_threshold_bytes();
+        // Rebuild `rev_events` for all uncompacted history entries so historical Watch after
+        // portable snapshot restore replays accurately instead of silently returning empty.
+        // If uncompacted event count exceeds bounded RAM cap, advance `comp_rev = cur_rev` so
+        // lagged historical Watchers explicitly receive `ErrCompacted`.
+        const MAX_REBUILT_REV_EVENTS: usize = 65_536;
+        let mut rebuilt_revs: BTreeMap<i64, SmallVec<[RevEventRef; 1]>> = BTreeMap::new();
+        let mut rebuilt_ref_count = 0usize;
+        let mut rev_overflow = false;
+
+        let mut idx_read = 0usize;
+        loop {
+            if let Some(limit) = fixed_key_count {
+                if idx_read >= limit {
+                    break;
+                }
+            } else {
+                let tag = r_u8(r)?;
+                if tag == 0 {
+                    break;
+                }
+                if tag != 1 {
+                    return Err(MvccError::InvalidSnapshot(format!(
+                        "unknown MVCS key tag {tag}"
+                    )));
+                }
+            }
+            idx_read += 1;
+
+            let key = r_bytes(r)?;
+            let entry_count = r_u32(r)? as usize;
+            let mut hist = KeyHistory::default();
+            new_inner.hot_ram_bytes += key.len() + 64;
+            let spill_all_vals = new_inner.hot_ram_bytes + new_point_bytes >= soft_thresh;
+            let eff_val_thresh = if spill_all_vals {
+                0
+            } else {
+                self.cfg.large_value_threshold
+            };
+
+            for _ in 0..entry_count {
+                match r_u8(r)? {
+                    1 => {
+                        let val_raw = r_bytes(r)?;
+                        let create_revision = r_i64(r)?;
+                        let mod_revision = r_i64(r)?;
+                        let version = r_i64(r)?;
+                        let lease = r_i64(r)?;
+                        let value = if !val_raw.is_empty() && val_raw.len() > eff_val_thresh {
+                            let ptr = self
+                                .cold
+                                .append(&val_raw)
+                                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+                            ValueSlot::Cold {
+                                ptr,
+                                len: val_raw.len(),
+                            }
+                        } else {
+                            ValueSlot::Inline(val_raw)
+                        };
+                        let hv = HistValue {
+                            value,
+                            create_revision,
+                            mod_revision,
+                            version,
+                            lease,
+                        };
+                        new_inner.logical_bytes += hv.logical_bytes();
+                        new_inner.hot_ram_bytes += hv.ram_bytes();
+                        if !rev_overflow && mod_revision >= comp_rev.max(1) {
+                            if rebuilt_ref_count < MAX_REBUILT_REV_EVENTS {
+                                rebuilt_revs
+                                    .entry(mod_revision)
+                                    .or_default()
+                                    .push(RevEventRef {
+                                        key: key.clone(),
+                                        kind: EventKind::Put,
+                                    });
+                                rebuilt_ref_count += 1;
+                            } else {
+                                rev_overflow = true;
+                                rebuilt_revs.clear();
+                            }
+                        }
+                        hist.hot.push(HistoryEntry::Put(hv));
+                    }
+                    2 => {
+                        let mod_revision = r_i64(r)?;
+                        new_inner.logical_bytes += 16;
+                        new_inner.hot_ram_bytes += 16;
+                        if !rev_overflow && mod_revision >= comp_rev.max(1) {
+                            if rebuilt_ref_count < MAX_REBUILT_REV_EVENTS {
+                                rebuilt_revs
+                                    .entry(mod_revision)
+                                    .or_default()
+                                    .push(RevEventRef {
+                                        key: key.clone(),
+                                        kind: EventKind::Delete,
+                                    });
+                                rebuilt_ref_count += 1;
+                            } else {
+                                rev_overflow = true;
+                                rebuilt_revs.clear();
+                            }
+                        }
+                        hist.hot.push(HistoryEntry::Delete { mod_revision });
+                    }
+                    other => {
+                        return Err(MvccError::InvalidSnapshot(format!(
+                            "unknown history entry tag {other}"
+                        )));
+                    }
+                }
+                let spilled =
+                    hist.maybe_spill(self.cfg.hot_history_spill_len, self.cold.as_ref())?;
+                new_inner.hot_ram_bytes = new_inner.hot_ram_bytes.saturating_sub(spilled);
+            }
+            if let Some(latest) = hist.latest() {
+                let entry = HotPointEntry::from_hist(&key, latest);
+                let sz = entry.approx_bytes();
+                if new_point_bytes + sz <= self.point_cache_max_bytes {
+                    new_point_bytes += sz;
+                    new_points[Self::shard_index(&key)].insert(key.clone(), entry);
+                } else {
+                    new_point_complete = false;
+                }
+            }
+            new_inner.keys.insert(key, hist);
+
+            if new_inner.hot_ram_bytes + new_point_bytes >= flush_thresh
+                && new_inner.keys.len() >= 128
+            {
+                let (freed, added) = new_inner
+                    .paged
+                    .flush_mem_map(&mut new_inner.keys, self.cold.as_ref())?;
+                new_inner.hot_ram_bytes = new_inner.hot_ram_bytes.saturating_sub(freed) + added;
+                self.paged_flushes_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        if rev_overflow {
+            comp_rev = cur_rev;
+        } else if !rebuilt_revs.is_empty() {
+            new_inner.rev_events = rebuilt_revs.into_iter().collect();
+        }
+        new_inner.leases = r_leases(r)?;
+        let mut tail = Vec::new();
+        r.read_to_end(&mut tail)
+            .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))?;
+        let mut pos = 0usize;
+        if has_alarms && pos < tail.len() {
+            new_inner.alarms = decode_alarms(&tail, &mut pos)?;
+        }
+        if pos + 4 <= tail.len() && tail[pos..pos + 4] == AUTH_SNAP_MAGIC {
+            new_inner.auth = AuthState::decode_snapshot(&tail, &mut pos)?;
+        }
+        decode_lease_checkpoints(&tail, &mut pos, &mut new_inner.leases)?;
+        self.cold
+            .sync()
+            .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+        let mut referenced_segs = FxHashSet::default();
+        for hist in new_inner.keys.values() {
+            hist.collect_referenced_segs(&mut referenced_segs);
+        }
+        new_inner
+            .paged
+            .collect_referenced_segs(&mut referenced_segs);
+        for rb in &new_inner.rev_blocks {
+            referenced_segs.insert(rb.ptr.seg_id);
+        }
+
+        Ok(StagedRestore {
+            inner: new_inner,
+            points: new_points,
+            point_bytes: new_point_bytes,
+            point_complete: new_point_complete,
+            cur_rev,
+            comp_rev,
+            referenced_segs,
+        })
+    }
+
+    /// Streams a staged restore directly as a local `MVC3` snapshot into `w` BEFORE committing
+    /// it to the live store.
+    pub fn write_staged_local_full<W: Write>(
+        &self,
+        staged: &StagedRestore,
+        w: &mut W,
+    ) -> Result<(i64, FxHashSet<u32>)> {
+        w_raw(w, &SNAP_MAGIC_LOCAL_FULL_V3)?;
+        w_i64(w, staged.cur_rev)?;
+        w_i64(w, staged.comp_rev)?;
+        w_u64(w, staged.inner.logical_bytes as u64)?;
+        write_paged_runs(&staged.inner.paged.runs, w)?;
+
+        let mut scratch = BytesMut::with_capacity(16 * 1024);
+        for (k, hist) in &staged.inner.keys {
+            scratch.clear();
+            scratch.put_u8(1);
+            encode_local_key_history(k, &hist.cold_chunks, &hist.hot, &mut scratch);
+            w_raw(w, &scratch)?;
+        }
+        w_u8(w, 0)?;
+
+        scratch.clear();
+        let leases = snapshot_leases_vec(&staged.inner.leases);
+        let alarms: Vec<AlarmMember> = staged.inner.alarms.iter().copied().collect();
+        let rev_blocks: Vec<RevBlockMeta> = staged.inner.rev_blocks.iter().cloned().collect();
+        let rev_events: Vec<(i64, SmallVec<[RevEventRef; 1]>)> =
+            staged.inner.rev_events.iter().cloned().collect();
+        encode_leases_alarms_revlog(&leases, &alarms, &rev_blocks, &rev_events, &mut scratch);
+        if staged.inner.auth.is_non_default() {
+            staged.inner.auth.encode_snapshot(&mut scratch);
+        }
+        encode_lease_checkpoints(&leases, &mut scratch);
+        w_raw(w, &scratch)?;
+        self.cold
+            .sync()
+            .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+        Ok((staged.cur_rev, staged.referenced_segs.clone()))
+    }
+
+    /// Atomically installs a previously staged & locally persisted [`StagedRestore`] into the
+    /// live `MvccStore`.
+    pub fn commit_staged_restore(&self, staged: StagedRestore, pinned_segs: FxHashSet<u32>) {
+        let has_nospace = staged
+            .inner
+            .alarms
+            .iter()
+            .any(|a| a.alarm == AlarmType::NoSpace);
+        let auth_enabled = staged.inner.auth.enabled;
+        let auth_rev = staged.inner.auth.auth_revision;
+        let mut inner = self.inner.write();
+        self.apply_seq.fetch_add(1, Ordering::Release);
+        *inner = staged.inner;
+        for (i, map) in staged.points.into_iter().enumerate() {
+            *self.point_shards[i].write() = map;
+        }
+        self.point_cache_bytes
+            .store(staged.point_bytes, Ordering::Release);
+        self.point_cache_complete
+            .store(staged.point_complete, Ordering::Release);
+        self.current_rev.store(staged.cur_rev, Ordering::Release);
+        self.compacted_rev.store(staged.comp_rev, Ordering::Release);
+        self.physical_compacted_rev
+            .store(staged.comp_rev, Ordering::Release);
+        self.has_nospace_alarm.store(has_nospace, Ordering::Release);
+        self.auth_enabled.store(auth_enabled, Ordering::Release);
+        self.auth_revision.store(auth_rev, Ordering::Release);
+        self.force_full_snapshot.store(false, Ordering::Release);
+        self.pending_gc.store(true, Ordering::Release);
+        self.dirty_since_snap.lock().clear();
+        *self.pinned_snapshot_segs.write() = pinned_segs;
+        self.apply_seq.fetch_add(1, Ordering::Release);
+        drop(inner);
+        let _ = self.gc_cold_segments();
+    }
+
+    /// Scans a local full snapshot payload (`MVC3` / `MVC2`) in O(64 KiB) RAM to collect all
+    /// referenced `DiskColdLog` segment IDs BEFORE opening `DiskColdLog` on startup.
+    pub fn scan_local_snapshot_referenced_segs<R: Read>(
+        r: &mut R,
+        out: &mut FxHashSet<u32>,
+    ) -> Result<()> {
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)
+            .map_err(|e| MvccError::InvalidSnapshot(format!("snapshot too short: {e}")))?;
+        let is_v3 = if magic == SNAP_MAGIC_LOCAL_FULL_V3 {
+            true
+        } else if magic == SNAP_MAGIC_LOCAL_FULL {
+            false
+        } else {
+            // Portable snapshots (`MVCS`/`MVCP`/`MVCC`) have no external cold segment refs.
+            return Ok(());
+        };
+        let _cur_rev = r_i64(r)?;
+        let _comp_rev = r_i64(r)?;
+        if is_v3 {
+            let _logical = r_u64(r)?;
+            let (runs, _) = read_paged_runs(r)?;
+            for run in &runs {
+                run.collect_referenced_segs(out);
+            }
+            loop {
+                let tag = r_u8(r)?;
+                if tag == 0 {
+                    break;
+                }
+                if tag != 1 {
+                    return Err(MvccError::InvalidSnapshot(format!(
+                        "unknown MVC3 key tag {tag}"
+                    )));
+                }
+                let (_key, hist, _, _) = r_local_key_history(r)?;
+                hist.collect_referenced_segs(out);
+            }
+        } else {
+            let key_count = r_u32(r)? as usize;
+            for _ in 0..key_count {
+                let (_key, hist, _, _) = r_local_key_history(r)?;
+                hist.collect_referenced_segs(out);
+            }
+        }
+        let mut tail = Vec::new();
+        r.read_to_end(&mut tail)
+            .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))?;
+        let mut pos = 0usize;
+        let (_leases, _alarms, rev_blocks, _rev_events) =
+            decode_leases_alarms_revlog(&tail, &mut pos)?;
+        for rb in &rev_blocks {
+            out.insert(rb.ptr.seg_id);
+        }
+        Ok(())
+    }
+
+    /// Scans a local delta snapshot payload (`MVD2`) to collect all referenced cold segment IDs.
+    pub fn scan_local_delta_referenced_segs(raw: &[u8], out: &mut FxHashSet<u32>) -> Result<()> {
+        if raw.len() < 24 || raw[0..4] != SNAP_MAGIC_LOCAL_DELTA {
+            return Ok(());
+        }
+        let mut pos = 4usize;
+        let _cur_rev = snap_i64(raw, &mut pos)?;
+        let _comp_rev = snap_i64(raw, &mut pos)?;
+        let entry_count = snap_u32(raw, &mut pos)? as usize;
+        for _ in 0..entry_count {
+            match snap_u8(raw, &mut pos)? {
+                0 => {
+                    let _ = snap_bytes(raw, &mut pos)?;
+                }
+                1 => {
+                    let (_key, hist, _, _) = decode_local_key_history(raw, &mut pos)?;
+                    hist.collect_referenced_segs(out);
+                }
+                other => {
+                    return Err(MvccError::InvalidSnapshot(format!(
+                        "unknown delta op tag {other}"
+                    )));
+                }
+            }
+        }
+        let (_leases, _alarms, rev_blocks, _rev_events) =
+            decode_leases_alarms_revlog(raw, &mut pos)?;
+        for rb in &rev_blocks {
+            out.insert(rb.ptr.seg_id);
+        }
         Ok(())
     }
 
@@ -4393,6 +5538,13 @@ impl MvccStore {
         let prev = self.active_snapshots.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             self.snapshot_pin_rev.store(0, Ordering::Release);
+            let deferred_crev = self.pending_physical_compact_rev.swap(0, Ordering::AcqRel);
+            if deferred_crev > 0 {
+                let mut inner = self.inner.write();
+                self.apply_seq.fetch_add(1, Ordering::Release);
+                let _ = self.run_physical_compact_locked(&mut inner, deferred_crev);
+                self.apply_seq.fetch_add(1, Ordering::Release);
+            }
             if self.pending_gc.swap(false, Ordering::AcqRel) {
                 let _ = self.gc_cold_segments();
             }
@@ -4401,6 +5553,17 @@ impl MvccStore {
             }
         }
     }
+}
+
+/// Off-line staged portable snapshot restore awaiting durable local persistence before atomic commit.
+pub struct StagedRestore {
+    inner: MvccInner,
+    points: Vec<FxHashMap<Bytes, HotPointEntry>>,
+    point_bytes: usize,
+    point_complete: bool,
+    cur_rev: i64,
+    comp_rev: i64,
+    referenced_segs: FxHashSet<u32>,
 }
 
 struct SnapshotPinGuard<'a> {
@@ -4461,7 +5624,7 @@ fn filter_history_at_rev(
     }
 }
 
-fn snapshot_leases_vec(leases: &FxHashMap<i64, LeaseRecord>) -> Vec<(i64, i64, Vec<Bytes>)> {
+fn snapshot_leases_vec(leases: &FxHashMap<i64, LeaseRecord>) -> Vec<SnapLease> {
     let mut ids: Vec<i64> = leases.keys().copied().collect();
     ids.sort_unstable();
     ids.into_iter()
@@ -4469,7 +5632,7 @@ fn snapshot_leases_vec(leases: &FxHashMap<i64, LeaseRecord>) -> Vec<(i64, i64, V
             let l = leases.get(&id)?;
             let mut ks: Vec<Bytes> = l.keys.iter().cloned().collect();
             ks.sort();
-            Some((l.id, l.granted_ttl, ks))
+            Some((l.id, l.granted_ttl, l.remaining_ttl, ks))
         })
         .collect()
 }
@@ -4691,9 +5854,9 @@ pub(crate) fn decode_local_key_history(
     Ok((key, hist, log_b, ram_b))
 }
 
-fn encode_leases(leases: &[(i64, i64, Vec<Bytes>)], buf: &mut BytesMut) {
+fn encode_leases(leases: &[SnapLease], buf: &mut BytesMut) {
     buf.put_u32_le(leases.len() as u32);
-    for (id, ttl, keys) in leases {
+    for (id, ttl, _rem, keys) in leases {
         buf.put_i64_le(*id);
         buf.put_i64_le(*ttl);
         buf.put_u32_le(keys.len() as u32);
@@ -4702,6 +5865,41 @@ fn encode_leases(leases: &[(i64, i64, Vec<Bytes>)], buf: &mut BytesMut) {
             buf.put_slice(k);
         }
     }
+}
+
+fn encode_lease_checkpoints(leases: &[SnapLease], buf: &mut BytesMut) {
+    let cps: Vec<(i64, i64)> = leases
+        .iter()
+        .filter_map(|(id, _, rem, _)| rem.map(|r| (*id, r)))
+        .collect();
+    if cps.is_empty() {
+        return;
+    }
+    buf.put_slice(&LEASE_CP_SNAP_MAGIC);
+    buf.put_u32_le(cps.len() as u32);
+    for (id, rem) in cps {
+        buf.put_i64_le(id);
+        buf.put_i64_le(rem);
+    }
+}
+
+fn decode_lease_checkpoints(
+    raw: &[u8],
+    pos: &mut usize,
+    leases: &mut FxHashMap<i64, LeaseRecord>,
+) -> Result<()> {
+    if *pos + 4 <= raw.len() && raw[*pos..*pos + 4] == LEASE_CP_SNAP_MAGIC {
+        *pos += 4;
+        let cnt = snap_u32(raw, pos)? as usize;
+        for _ in 0..cnt {
+            let id = snap_i64(raw, pos)?;
+            let rem = snap_i64(raw, pos)?;
+            if let Some(rec) = leases.get_mut(&id) {
+                rec.remaining_ttl = Some(rem.max(0));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_leases(raw: &[u8], pos: &mut usize) -> Result<FxHashMap<i64, LeaseRecord>> {
@@ -4720,6 +5918,7 @@ fn decode_leases(raw: &[u8], pos: &mut usize) -> Result<FxHashMap<i64, LeaseReco
             LeaseRecord {
                 id,
                 granted_ttl,
+                remaining_ttl: None,
                 keys,
             },
         );
@@ -4747,7 +5946,7 @@ fn decode_alarms(raw: &[u8], pos: &mut usize) -> Result<BTreeSet<AlarmMember>> {
 }
 
 fn encode_leases_alarms_revlog(
-    leases: &[(i64, i64, Vec<Bytes>)],
+    leases: &[SnapLease],
     alarms: &[AlarmMember],
     rev_blocks: &[RevBlockMeta],
     rev_events: &[(i64, SmallVec<[RevEventRef; 1]>)],
@@ -4919,6 +6118,7 @@ fn r_leases<R: Read>(r: &mut R) -> Result<FxHashMap<i64, LeaseRecord>> {
             LeaseRecord {
                 id,
                 granted_ttl,
+                remaining_ttl: None,
                 keys,
             },
         );
@@ -5568,9 +6768,10 @@ mod tests {
         store
             .apply(&StateMachineCommand::Compact { revision: cur })
             .expect("compact paged");
+        let (h_after_compact, _, _) = store.hash_kv(0).expect("hash after compact");
         store.defragment().expect("defrag paged");
         let (h_after_defrag, _, _) = store.hash_kv(0).expect("hash after defrag");
-        assert_eq!(h_after_defrag, h_before);
+        assert_eq!(h_after_defrag, h_after_compact);
         // Verify deleted key is truly gone even after compact + defrag!
         assert!(store
             .fast_point_read_slice(b"paged/k/00550")
@@ -5587,5 +6788,680 @@ mod tests {
                 .value,
             expected[&Bytes::from_static(b"paged/k/01500")]
         );
+    }
+
+    #[test]
+    fn test_p0_async_snapshot_concurrent_compact_no_paged_zombie_resurrection() {
+        let cold = Arc::new(MemColdLog::new(1024 * 1024));
+        let store = Arc::new(MvccStore::with_cold_backend(
+            Arc::clone(&cold) as Arc<dyn ColdBackend>,
+            MvccConfig::default(),
+        ));
+
+        // 1. Put "zombie" and flush it into PagedIndex.
+        store
+            .apply(&StateMachineCommand::Put(PutCmd {
+                key: Bytes::from_static(b"zombie"),
+                value: Bytes::from_static(b"must-stay-dead"),
+                lease: 0,
+                prev_kv: false,
+                ignore_value: false,
+                ignore_lease: false,
+            }))
+            .expect("put");
+        store.relieve_memory_pressure(true).expect("flush to paged");
+        assert!(store.paged_block_count() > 0);
+
+        // 2. Delete "zombie" (lives as tombstone in `inner.keys` shadowing `paged`).
+        store
+            .apply(&StateMachineCommand::DeleteRange(DeleteRangeCmd {
+                key: Bytes::from_static(b"zombie"),
+                range_end: Bytes::new(),
+                prev_kv: false,
+            }))
+            .expect("delete");
+        let rev_after_del = store.current_revision();
+
+        // 3. Begin async MVC3 snapshot at `rev_after_del` (pins `paged_runs` containing "zombie"!).
+        let pit = store.begin_snapshot(true, false);
+
+        // 4. CONCURRENT Compact runs while snapshot is active!
+        store
+            .apply(&StateMachineCommand::Compact {
+                revision: rev_after_del,
+            })
+            .expect("concurrent compact");
+
+        // 5. Finish streaming MVC3 snapshot and restore into fresh store.
+        let mut snap_bytes = Vec::new();
+        store
+            .stream_local_full_pinned(pit, &mut snap_bytes)
+            .expect("stream local full");
+
+        let restored = MvccStore::with_cold_backend(cold, MvccConfig::default());
+        restored
+            .restore_snapshot_reader(&mut Cursor::new(&snap_bytes))
+            .expect("restore");
+
+        let out = restored
+            .range(&RangeCmd {
+                key: Bytes::from_static(b"zombie"),
+                range_end: Bytes::new(),
+                limit: 0,
+                revision: 0,
+                sort_order: 0,
+                sort_target: 0,
+                keys_only: false,
+                count_only: false,
+                min_mod_revision: 0,
+                max_mod_revision: 0,
+                min_create_revision: 0,
+                max_create_revision: 0,
+            })
+            .expect("range");
+        assert!(
+            out.kvs.is_empty(),
+            "deleted key MUST NOT resurrect as a zombie from paged_runs after concurrent Compact during async MVC3 snapshot!"
+        );
+    }
+
+    #[test]
+    fn test_p0_delta_snapshot_remove_clears_paged_key() {
+        let cold = Arc::new(MemColdLog::new(1024 * 1024));
+        let store = Arc::new(MvccStore::with_cold_backend(
+            Arc::clone(&cold) as Arc<dyn ColdBackend>,
+            MvccConfig::default(),
+        ));
+
+        // 1. Put "k_paged" and flush it to PagedIndex, then take base MVC3 snapshot.
+        store
+            .apply(&StateMachineCommand::Put(PutCmd {
+                key: Bytes::from_static(b"k_paged"),
+                value: Bytes::from_static(b"stale-paged-val"),
+                lease: 0,
+                prev_kv: false,
+                ignore_value: false,
+                ignore_lease: false,
+            }))
+            .expect("put");
+        store.relieve_memory_pressure(true).expect("flush to paged");
+        let base = store.snapshot_local_full().expect("base snap");
+
+        // 2. Delete + Compact so "k_paged" is completely removed -> build local delta.
+        store
+            .apply(&StateMachineCommand::DeleteRange(DeleteRangeCmd {
+                key: Bytes::from_static(b"k_paged"),
+                range_end: Bytes::new(),
+                prev_kv: false,
+            }))
+            .expect("del");
+        let rev = store.current_revision();
+        store
+            .apply(&StateMachineCommand::Compact { revision: rev })
+            .expect("compact");
+        let delta = store.snapshot_local_delta().expect("delta snap");
+
+        // 3. Restore base + apply delta into fresh store -> "k_paged" MUST NOT resurrect!
+        let restored = MvccStore::with_cold_backend(cold, MvccConfig::default());
+        restored.restore_snapshot(&base.data).expect("restore base");
+        restored
+            .apply_local_delta(&delta.data)
+            .expect("apply delta");
+        let (_, got) = restored
+            .fast_point_read_slice(b"k_paged")
+            .expect("point read");
+        assert!(
+            got.is_none(),
+            "DeltaOp::Remove MUST clear shadowed key from PagedIndex, not resurrect it!"
+        );
+    }
+
+    #[test]
+    fn test_p0_paged_index_flush_rollback_on_cold_error() {
+        struct FailingCold {
+            inner: MemColdLog,
+            fail_append: AtomicBool,
+        }
+        impl ColdBackend for FailingCold {
+            fn append(&self, payload: &[u8]) -> kvox_storage::Result<kvox_storage::ColdPtr> {
+                if self.fail_append.load(Ordering::Acquire) {
+                    return Err(kvox_storage::StorageError::Io(std::io::Error::other(
+                        "simulated ENOSPC on cold append",
+                    )));
+                }
+                self.inner.append(payload)
+            }
+            fn read(&self, ptr: kvox_storage::ColdPtr) -> kvox_storage::Result<Bytes> {
+                self.inner.read(ptr)
+            }
+            fn sync(&self) -> kvox_storage::Result<()> {
+                self.inner.sync()
+            }
+            fn reclaim_unreferenced(
+                &self,
+                referenced_segs: &FxHashSet<u32>,
+            ) -> kvox_storage::Result<u64> {
+                self.inner.reclaim_unreferenced(referenced_segs)
+            }
+            fn defragment_rewrite(
+                &self,
+                live_ptrs: &[kvox_storage::ColdPtr],
+            ) -> kvox_storage::Result<FxHashMap<kvox_storage::ColdPtr, kvox_storage::ColdPtr>>
+            {
+                self.inner.defragment_rewrite(live_ptrs)
+            }
+            fn disk_bytes(&self) -> u64 {
+                self.inner.disk_bytes()
+            }
+            fn clear(&self) -> kvox_storage::Result<()> {
+                self.inner.clear()
+            }
+        }
+
+        let cold = Arc::new(FailingCold {
+            inner: MemColdLog::new(1024 * 1024),
+            fail_append: AtomicBool::new(false),
+        });
+        let store = MvccStore::with_cold_backend(
+            Arc::clone(&cold) as Arc<dyn ColdBackend>,
+            MvccConfig::default(),
+        );
+        store
+            .apply(&StateMachineCommand::Put(PutCmd {
+                key: Bytes::from_static(b"must-survive"),
+                value: Bytes::from_static(b"precious-value"),
+                lease: 0,
+                prev_kv: false,
+                ignore_value: false,
+                ignore_lease: false,
+            }))
+            .expect("put");
+
+        // Fail cold append during `relieve_memory_pressure(true)` (which calls `flush_mem_map`).
+        cold.fail_append.store(true, Ordering::Release);
+        let res = store.relieve_memory_pressure(true);
+        assert!(res.is_err(), "flush_mem_map should fail on cold ENOSPC");
+
+        // Live key MUST STILL BE INTACT (NOT wiped out by `std::mem::take` before I/O)!
+        // Use a range scan (`range_end = "\0"`) which reads `inner.keys` + `inner.paged` directly!
+        cold.fail_append.store(false, Ordering::Release);
+        let out = store
+            .range(&RangeCmd {
+                key: Bytes::from_static(b"must-"),
+                range_end: Bytes::from_static(b"must."),
+                limit: 0,
+                revision: 0,
+                sort_order: 0,
+                sort_target: 0,
+                keys_only: false,
+                count_only: false,
+                min_mod_revision: 0,
+                max_mod_revision: 0,
+                min_create_revision: 0,
+                max_create_revision: 0,
+            })
+            .expect("range after failed flush");
+        assert_eq!(
+            out.kvs.len(),
+            1,
+            "live keys MUST NOT be lost when PagedIndex::flush_mem_map encounters I/O error!"
+        );
+        assert_eq!(out.kvs[0].value, Bytes::from_static(b"precious-value"));
+    }
+
+    #[test]
+    fn test_p0_mvc3_snapshot_syncs_cold_after_scanning_keys() {
+        struct SyncOrderCold {
+            inner: MemColdLog,
+            append_seq: AtomicU64,
+            last_sync_seq: AtomicU64,
+        }
+        impl ColdBackend for SyncOrderCold {
+            fn append(&self, payload: &[u8]) -> kvox_storage::Result<kvox_storage::ColdPtr> {
+                let ptr = self.inner.append(payload)?;
+                self.append_seq.fetch_add(1, Ordering::AcqRel);
+                Ok(ptr)
+            }
+            fn read(&self, ptr: kvox_storage::ColdPtr) -> kvox_storage::Result<Bytes> {
+                self.inner.read(ptr)
+            }
+            fn sync(&self) -> kvox_storage::Result<()> {
+                self.inner.sync()?;
+                let cur = self.append_seq.load(Ordering::Acquire);
+                self.last_sync_seq.store(cur, Ordering::Release);
+                Ok(())
+            }
+            fn reclaim_unreferenced(
+                &self,
+                referenced_segs: &FxHashSet<u32>,
+            ) -> kvox_storage::Result<u64> {
+                self.inner.reclaim_unreferenced(referenced_segs)
+            }
+            fn defragment_rewrite(
+                &self,
+                live_ptrs: &[kvox_storage::ColdPtr],
+            ) -> kvox_storage::Result<FxHashMap<kvox_storage::ColdPtr, kvox_storage::ColdPtr>>
+            {
+                self.inner.defragment_rewrite(live_ptrs)
+            }
+            fn disk_bytes(&self) -> u64 {
+                self.inner.disk_bytes()
+            }
+            fn clear(&self) -> kvox_storage::Result<()> {
+                self.inner.clear()
+            }
+        }
+
+        let cold = Arc::new(SyncOrderCold {
+            inner: MemColdLog::new(1024 * 1024),
+            append_seq: AtomicU64::new(0),
+            last_sync_seq: AtomicU64::new(0),
+        });
+        let store = Arc::new(MvccStore::with_cold_backend(
+            Arc::clone(&cold) as Arc<dyn ColdBackend>,
+            MvccConfig::default(),
+        ));
+        // Write a key with a large value so it lands in cold storage, then take a local MVC3 snapshot.
+        let large_val = Bytes::from(vec![b'z'; 4096]);
+        for i in 0..32u32 {
+            store
+                .apply(&StateMachineCommand::Put(PutCmd {
+                    key: Bytes::from(format!("k-{i:03}")),
+                    value: large_val.clone(),
+                    lease: 0,
+                    prev_kv: false,
+                    ignore_value: false,
+                    ignore_lease: false,
+                }))
+                .expect("put");
+        }
+        let pin = store.begin_snapshot(false, false);
+        let mut buf = Vec::new();
+        let (rev, _) = store
+            .stream_local_full_pinned(pin, &mut buf)
+            .expect("stream_local_full_pinned");
+        assert!(rev > 0);
+        // Every cold append issued up through scanning `inner.keys` MUST have been synced.
+        assert_eq!(
+            cold.last_sync_seq.load(Ordering::Acquire),
+            cold.append_seq.load(Ordering::Acquire),
+            "MVC3 snapshot MUST call cold.sync() AFTER scanning inner.keys so no ColdPtr is unsynced"
+        );
+    }
+
+    #[test]
+    fn test_p0_defragment_rollback_cleans_up_segments_and_preserves_data() {
+        struct FailDefragCold {
+            inner: MemColdLog,
+            fail_after_appends: AtomicU64,
+            append_count: AtomicU64,
+            aborted_from_seg: AtomicU64,
+        }
+        impl ColdBackend for FailDefragCold {
+            fn append(&self, payload: &[u8]) -> kvox_storage::Result<kvox_storage::ColdPtr> {
+                let n = self.append_count.fetch_add(1, Ordering::AcqRel);
+                let limit = self.fail_after_appends.load(Ordering::Acquire);
+                if limit > 0 && n >= limit {
+                    return Err(kvox_storage::StorageError::Io(std::io::Error::other(
+                        "simulated ENOSPC mid-defrag",
+                    )));
+                }
+                self.inner.append(payload)
+            }
+            fn read(&self, ptr: kvox_storage::ColdPtr) -> kvox_storage::Result<Bytes> {
+                self.inner.read(ptr)
+            }
+            fn sync(&self) -> kvox_storage::Result<()> {
+                self.inner.sync()
+            }
+            fn reclaim_unreferenced(
+                &self,
+                referenced_segs: &FxHashSet<u32>,
+            ) -> kvox_storage::Result<u64> {
+                self.inner.reclaim_unreferenced(referenced_segs)
+            }
+            fn defragment_rewrite(
+                &self,
+                live_ptrs: &[kvox_storage::ColdPtr],
+            ) -> kvox_storage::Result<FxHashMap<kvox_storage::ColdPtr, kvox_storage::ColdPtr>>
+            {
+                self.inner.defragment_rewrite(live_ptrs)
+            }
+            fn begin_defrag_session(&self) -> kvox_storage::Result<u32> {
+                self.inner.begin_defrag_session()
+            }
+            fn abort_defrag_session(&self, start_seg: u32) {
+                self.aborted_from_seg
+                    .store(u64::from(start_seg), Ordering::Release);
+                self.inner.abort_defrag_session(start_seg);
+            }
+            fn disk_bytes(&self) -> u64 {
+                self.inner.disk_bytes()
+            }
+            fn clear(&self) -> kvox_storage::Result<()> {
+                self.inner.clear()
+            }
+        }
+
+        let cold = Arc::new(FailDefragCold {
+            inner: MemColdLog::new(16 * 1024),
+            fail_after_appends: AtomicU64::new(0),
+            append_count: AtomicU64::new(0),
+            aborted_from_seg: AtomicU64::new(u64::MAX),
+        });
+        let store = MvccStore::with_cold_backend(
+            Arc::clone(&cold) as Arc<dyn ColdBackend>,
+            MvccConfig {
+                large_value_threshold: 64,
+                ..MvccConfig::default()
+            },
+        );
+        for i in 0..16u32 {
+            store
+                .apply(&StateMachineCommand::Put(PutCmd {
+                    key: Bytes::from(format!("df-{i:02}")),
+                    value: Bytes::from(vec![b'a' + (i as u8); 256]),
+                    lease: 0,
+                    prev_kv: false,
+                    ignore_value: false,
+                    ignore_lease: false,
+                }))
+                .expect("put");
+        }
+        // Fail on the 3rd append inside defragment_rewrite.
+        let cur = cold.append_count.load(Ordering::Acquire);
+        cold.fail_after_appends.store(cur + 3, Ordering::Release);
+        let res = store.defragment_rewrite();
+        assert!(res.is_err(), "defrag should fail on mid-flight ENOSPC");
+        assert_ne!(
+            cold.aborted_from_seg.load(Ordering::Acquire),
+            u64::MAX,
+            "failed defrag MUST call abort_defrag_session to clean up half-written segments"
+        );
+        // Disable failure injection and confirm all 16 live keys are still intact and readable!
+        cold.fail_after_appends.store(0, Ordering::Release);
+        let out = store
+            .range(&RangeCmd {
+                key: Bytes::from_static(b"df-"),
+                range_end: Bytes::from_static(b"df."),
+                limit: 0,
+                revision: 0,
+                sort_order: 0,
+                sort_target: 0,
+                keys_only: false,
+                count_only: false,
+                min_mod_revision: 0,
+                max_mod_revision: 0,
+                min_create_revision: 0,
+                max_create_revision: 0,
+            })
+            .expect("range after aborted defrag");
+        assert_eq!(out.kvs.len(), 16);
+        assert_eq!(out.kvs[0].value, Bytes::from(vec![b'a'; 256]));
+    }
+
+    #[test]
+    fn test_p0_relieve_memory_pressure_sheds_memory_during_active_snapshot() {
+        let cold = Arc::new(MemColdLog::new(1024 * 1024));
+        let store = Arc::new(MvccStore::with_cold_backend(
+            cold,
+            MvccConfig {
+                large_value_threshold: 4096,
+                ..MvccConfig::default()
+            },
+        ));
+        for i in 0..64u32 {
+            store
+                .apply(&StateMachineCommand::Put(PutCmd {
+                    key: Bytes::from(format!("mem-{i:03}")),
+                    value: Bytes::from(vec![b'm'; 1024]),
+                    lease: 0,
+                    prev_kv: false,
+                    ignore_value: false,
+                    ignore_lease: false,
+                }))
+                .expect("put");
+        }
+        let before_ram = store.inner.read().hot_ram_bytes;
+        // Hold an active snapshot pin while calling relieve_memory_pressure(true).
+        let pin = store.begin_snapshot(false, false);
+        store
+            .relieve_memory_pressure(true)
+            .expect("relieve during snapshot");
+        let after_ram = store.inner.read().hot_ram_bytes;
+        assert!(
+            after_ram < before_ram,
+            "relieve_memory_pressure must shed bounded memory (inline values + caches) even while snapshot is active: before={before_ram}, after={after_ram}"
+        );
+        // Snapshot still succeeds cleanly and all keys remain intact.
+        let mut buf = Vec::new();
+        store
+            .stream_local_full_pinned(pin, &mut buf)
+            .expect("snapshot completes cleanly");
+        let (_, kv) = store.fast_point_read_slice(b"mem-010").expect("read");
+        assert_eq!(kv.expect("present").value.len(), 1024);
+    }
+
+    #[test]
+    fn test_p0_txn_inverted_range_compare_does_not_panic() {
+        let store = MvccStore::new();
+        store
+            .apply(&StateMachineCommand::Put(PutCmd {
+                key: Bytes::from_static(b"m"),
+                value: Bytes::from_static(b"v"),
+                lease: 0,
+                prev_kv: false,
+                ignore_value: false,
+                ignore_lease: false,
+            }))
+            .expect("put");
+        // Inverted range compare `key="z" > range_end="a"` MUST NOT panic BTreeMap::range!
+        let txn = StateMachineCommand::Txn(TxnCmd {
+            compare: vec![CompareCmd {
+                key: Bytes::from_static(b"z"),
+                range_end: Bytes::from_static(b"a"),
+                op: CompareOp::Equal,
+                target: CompareTargetValue::Version(0),
+            }],
+            success: vec![TxnOp::Range(range_single(b"m", 0))],
+            failure: vec![],
+        });
+        let out = store.apply(&txn).expect("inverted compare must not panic");
+        match out.result {
+            CommandResult::Txn(out) => assert!(
+                out.succeeded,
+                "empty inverted range has no keys so Version == 0 succeeds cleanly"
+            ),
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_p1_txn_prevalidates_range_no_half_commit() {
+        let store = MvccStore::new();
+        let rev_before = store.current_revision();
+        let txn = StateMachineCommand::Txn(TxnCmd {
+            compare: vec![],
+            success: vec![
+                TxnOp::Put(PutCmd {
+                    key: Bytes::from_static(b"half"),
+                    value: Bytes::from_static(b"must-not-commit"),
+                    lease: 0,
+                    prev_kv: false,
+                    ignore_value: false,
+                    ignore_lease: false,
+                }),
+                TxnOp::Range(range_single(b"half", 999_999)),
+            ],
+            failure: vec![],
+        });
+        let err = store
+            .apply(&txn)
+            .expect_err("Txn with FutureRev Range must fail atomically");
+        assert!(matches!(err, MvccError::FutureRev(_)));
+        assert_eq!(
+            store.current_revision(),
+            rev_before,
+            "failed Txn MUST NOT advance MVCC revision!"
+        );
+        let r = store.range(&range_single(b"half", 0)).expect("range");
+        assert!(
+            r.kvs.is_empty(),
+            "failed Txn MUST NOT half-commit preceding Put!"
+        );
+    }
+
+    #[test]
+    fn test_p1_txn_nested_duplicate_key_order_independent() {
+        let store = MvccStore::new();
+        let make_put_txn = || {
+            TxnOp::Txn(TxnCmd {
+                compare: vec![],
+                success: vec![TxnOp::Put(PutCmd {
+                    key: Bytes::from_static(b"dup"),
+                    value: Bytes::from_static(b"v"),
+                    lease: 0,
+                    prev_kv: false,
+                    ignore_value: false,
+                    ignore_lease: false,
+                })],
+                failure: vec![],
+            })
+        };
+        let make_del_txn = || {
+            TxnOp::Txn(TxnCmd {
+                compare: vec![],
+                success: vec![TxnOp::DeleteRange(DeleteRangeCmd {
+                    key: Bytes::from_static(b"dup"),
+                    range_end: Bytes::new(),
+                    prev_kv: false,
+                })],
+                failure: vec![],
+            })
+        };
+        // Order 1: [Del, Put]
+        let err1 = store
+            .apply(&StateMachineCommand::Txn(TxnCmd {
+                compare: vec![],
+                success: vec![make_del_txn(), make_put_txn()],
+                failure: vec![],
+            }))
+            .expect_err("[Del, Put] must conflict");
+        assert!(matches!(err1, MvccError::DuplicateKeyInTxn));
+        // Order 2: [Put, Del] — MUST ALSO conflict (order-independent)!
+        let err2 = store
+            .apply(&StateMachineCommand::Txn(TxnCmd {
+                compare: vec![],
+                success: vec![make_put_txn(), make_del_txn()],
+                failure: vec![],
+            }))
+            .expect_err("[Put, Del] must ALSO conflict (order-independent)");
+        assert!(matches!(err2, MvccError::DuplicateKeyInTxn));
+    }
+
+    #[test]
+    fn test_p1_range_negative_rev_default_sort_ascend_and_txn_keys_only() {
+        let store = MvccStore::new();
+        for (k, v) in [(b"k1", b"z-val"), (b"k2", b"a-val"), (b"k3", b"m-val")] {
+            store
+                .apply(&StateMachineCommand::Put(PutCmd {
+                    key: Bytes::from_static(k),
+                    value: Bytes::from_static(v),
+                    lease: 0,
+                    prev_kv: false,
+                    ignore_value: false,
+                    ignore_lease: false,
+                }))
+                .expect("put");
+        }
+        // Negative revision MUST return ErrCompacted (not latest!)
+        assert!(matches!(
+            store.range(&range_single(b"k1", -1)),
+            Err(MvccError::Compacted(_))
+        ));
+        // sort_target=VALUE(4), sort_order=NONE(0) MUST default to ASCEND!
+        let sorted = store
+            .range(&RangeCmd {
+                key: Bytes::from_static(b"k"),
+                range_end: Bytes::from_static(b"l"),
+                limit: 0,
+                revision: 0,
+                sort_order: 0,  // NONE -> default ASCEND when sort_target != KEY
+                sort_target: 4, // VALUE
+                keys_only: false,
+                count_only: false,
+                min_mod_revision: 0,
+                max_mod_revision: 0,
+                min_create_revision: 0,
+                max_create_revision: 0,
+            })
+            .expect("sorted range");
+        let vals: Vec<&[u8]> = sorted.kvs.iter().map(|kv| kv.value.as_ref()).collect();
+        assert_eq!(vals, vec![b"a-val".as_slice(), b"m-val", b"z-val"]);
+
+        // Single-key Range with keys_only=true + sort_target=VALUE(4) MUST strip value!
+        let single_ko = store
+            .range(&RangeCmd {
+                key: Bytes::from_static(b"k1"),
+                range_end: Bytes::new(),
+                limit: 0,
+                revision: 0,
+                sort_order: 1,
+                sort_target: 4,
+                keys_only: true,
+                count_only: false,
+                min_mod_revision: 0,
+                max_mod_revision: 0,
+                min_create_revision: 0,
+                max_create_revision: 0,
+            })
+            .expect("single keys_only");
+        assert_eq!(single_ko.kvs.len(), 1);
+        assert!(
+            single_ko.kvs[0].value.is_empty(),
+            "keys_only=true MUST strip value even when sort_target=VALUE and matched.len()==1"
+        );
+    }
+
+    #[test]
+    fn test_p1_compact_same_rev_returns_compacted_and_hash_covers_history_and_state() {
+        let s1 = MvccStore::new();
+        let s2 = MvccStore::new();
+        // Both end up with k="final", but DIFFERENT uncompacted history at rev 2!
+        for (st, first_val) in [(&s1, b"hist-A"), (&s2, b"hist-B")] {
+            st.apply(&StateMachineCommand::Put(PutCmd {
+                key: Bytes::from_static(b"k"),
+                value: Bytes::from_static(first_val),
+                lease: 0,
+                prev_kv: false,
+                ignore_value: false,
+                ignore_lease: false,
+            }))
+            .expect("put 1");
+            st.apply(&StateMachineCommand::Put(PutCmd {
+                key: Bytes::from_static(b"k"),
+                value: Bytes::from_static(b"final"),
+                lease: 0,
+                prev_kv: false,
+                ignore_value: false,
+                ignore_lease: false,
+            }))
+            .expect("put 2");
+        }
+        let (h1, _, _) = s1.hash_kv(0).expect("h1");
+        let (h2, _, _) = s2.hash_kv(0).expect("h2");
+        assert_ne!(
+            h1, h2,
+            "hash_kv MUST cover uncompacted history, not just latest value!"
+        );
+
+        // Compact rev 3 once succeeds; compacting rev 3 AGAIN MUST return ErrCompacted!
+        let cur = s1.current_revision();
+        s1.apply(&StateMachineCommand::Compact { revision: cur })
+            .expect("first compact");
+        let err = s1
+            .apply(&StateMachineCommand::Compact { revision: cur })
+            .expect_err("re-compacting same rev must return ErrCompacted");
+        assert!(matches!(err, MvccError::Compacted(_)));
     }
 }

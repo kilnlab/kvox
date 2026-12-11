@@ -1,61 +1,71 @@
 #![allow(clippy::result_large_err)]
 //! Zero-code-change CURP 1-RTT transparent etcd v3 gRPC accelerator proxy (`kvox proxy`).
 //!
-//! Exposes a 100% standard etcd v3 gRPC endpoint (plaintext or hot-reloadable rustls TLS/mTLS)
-//! so unmodified `etcdctl`, Go `clientv3`, `benchmark`, or `kube-apiserver` can connect locally
-//! and automatically achieve **1-RTT WAN linearizable writes** against a geo-distributed
-//! `kvox` cluster:
+//! Powered by the same hardened `hyper 1.x` + `h2` + `tonic 0.12` engine as `kvox` server
+//! (`gzip` compression, `grpc-timeout`, CVE-2023-44487 Rapid Reset limits, Slowloris protection,
+//! hot-reloadable TLS/mTLS, and HTTP/1.1 + HTTP/2 `/health`, `/livez`, `/readyz`, `/version`,
+//! `/metrics` multiplexing):
 //! - Automatically discovers cluster membership, leader ID, and Raft term via `Curp.FetchCluster`
-//!   (refreshing periodically and immediately upon leadership/topology changes).
-//! - Translates mutating `KV.Put`, `KV.DeleteRange`, and `KV.Txn` into parallel broadcast
-//!   `Curp.Propose` (1-RTT Fast Path when conflict-free on Leader + Witness quorum; seamless
-//!   `Curp.WaitSynced` Raft slow-path fallback on conflict, witness loss, or `prev_kv` / lease ops).
-//! - Transparently routes `Range`, `Compact`, `Watch`, `Lease`, `Maintenance`, `Cluster`, and
-//!   `Auth` RPCs with automatic failover across cluster nodes.
+//!   (with `Cluster.MemberList` fallback when Auth is enabled without backend cert RBAC).
+//! - When opted in (`--enable-curp`), translates mutating `KV.Put`, `KV.DeleteRange`, and `KV.Txn`
+//!   into parallel broadcast `Curp.Propose` using the FULL cluster voter count for `fast_quorum`,
+//!   falling back seamlessly to `Curp.WaitSynced` on conflict or unreachable witnesses.
+//! - Enforces strict `--backend-cert` CN isolation so unauthenticated or mismatched-CN clients can
+//!   NEVER inherit the proxy's backend client certificate privileges.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::{FuturesUnordered, Stream, StreamExt};
+use http::StatusCode;
 use kvox_mvcc::TxnCmd;
 use kvox_proto::curppb;
 use kvox_proto::curppb::curp_client::CurpClient;
+use kvox_proto::curppb::curp_server::{Curp, CurpServer};
 use kvox_proto::etcdserverpb;
 use kvox_proto::etcdserverpb::auth_client::AuthClient;
+use kvox_proto::etcdserverpb::auth_server::{Auth, AuthServer};
 use kvox_proto::etcdserverpb::cluster_client::ClusterClient;
+use kvox_proto::etcdserverpb::cluster_server::{Cluster, ClusterServer};
 use kvox_proto::etcdserverpb::kv_client::KvClient;
+use kvox_proto::etcdserverpb::kv_server::{Kv, KvServer};
 use kvox_proto::etcdserverpb::lease_client::LeaseClient;
+use kvox_proto::etcdserverpb::lease_server::{Lease, LeaseServer};
 use kvox_proto::etcdserverpb::maintenance_client::MaintenanceClient;
+use kvox_proto::etcdserverpb::maintenance_server::{Maintenance, MaintenanceServer};
 use kvox_proto::etcdserverpb::watch_client::WatchClient;
+use kvox_proto::etcdserverpb::watch_server::{Watch, WatchServer};
+use kvox_proto::healthpb;
+use kvox_proto::healthpb::health_client::HealthClient;
+use kvox_proto::healthpb::health_server::{Health, HealthServer};
+use kvox_proto::v3electionpb;
+use kvox_proto::v3electionpb::election_client::ElectionClient;
+use kvox_proto::v3electionpb::election_server::{Election, ElectionServer};
+use kvox_proto::v3lockpb;
+use kvox_proto::v3lockpb::lock_client::LockClient;
+use kvox_proto::v3lockpb::lock_server::{Lock, LockServer};
 use parking_lot::RwLock;
-use prost::Message;
 use rand::RngCore;
 use rustc_hash::FxHashMap;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch as tokio_watch, Notify, Semaphore};
+use tokio::sync::{mpsc, watch as tokio_watch, Notify};
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::codec::CompressionEncoding;
 use tonic::metadata::MetadataValue;
+use tonic::service::Routes;
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Request, Status};
+use tonic::{Code, Request, Response, Status, Streaming};
 
-use crate::config::{TlsConfig, DEFAULT_TLS_RELOAD_INTERVAL_SECS};
-use crate::grpc::ETCD_COMPAT_VERSION;
-use crate::h2grpc::{
-    encode_conn_out, extract_grpc_payload_owned, extract_grpc_payload_slice, flush_write_buf,
-    strip_data_padding, strip_header_padding_and_priority, write_frame_header, write_goaway,
-    write_server_settings, write_settings_ack, write_unary_error, write_window_update, ConnOut,
-    H2FlowState, CLIENT_PREFACE, CONN_WINDOW_INC, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM,
-    FRAME_CONTINUATION, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_PING, FRAME_PRIORITY,
-    FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, MAX_CONN_PENDING_OUT_BYTES,
-    MAX_FORWARD_MSG_BYTES, WATCH_STREAM_MAX_INFLIGHT,
-};
-use crate::hpack::{HpackDecoder, RpcMethod, HTTP_503_JSON_HEADERS, HTTP_JSON_RESP_HEADERS};
+use crate::config::{extract_url_host, TlsConfig, DEFAULT_TLS_RELOAD_INTERVAL_SECS};
+use crate::grpc::{PeerCertCn, ETCD_COMPAT_VERSION};
+use crate::h2grpc::{serve_hyper_grpc, HttpProbeFn, MAX_FORWARD_MSG_BYTES};
 use crate::tls::{
-    build_tonic_client_tls, install_crypto_provider, spawn_tls_hot_reloader, ReloadableTlsAcceptor,
+    install_crypto_provider, spawn_tls_hot_reloader_with_backend, ReloadableBackendTls,
+    ReloadableTlsAcceptor,
 };
 
 #[derive(Debug, Clone)]
@@ -69,8 +79,7 @@ pub struct ProxyConfig {
     pub tls_reload_interval_secs: u64,
     /// Optional per-member simulated one-way WAN latency (ms) for reproducible A/B WAN benchmarks.
     pub wan_one_way_ms: Vec<u64>,
-    /// When `true`, bypasses CURP 1-RTT and forwards writes via standard etcd v3 2-RTT Raft
-    /// (for apples-to-apples WAN latency comparisons using unmodified Go `benchmark`/`etcdctl`).
+    /// When `true` (default), bypasses CURP 1-RTT and forwards writes via standard Raft.
     pub disable_curp: bool,
 }
 
@@ -85,7 +94,7 @@ impl Default for ProxyConfig {
             topology_refresh_ms: 2_000,
             tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
             wan_one_way_ms: Vec::new(),
-            disable_curp: false,
+            disable_curp: true,
         }
     }
 }
@@ -147,6 +156,9 @@ struct BackendMember {
 struct ClusterTopology {
     term: u64,
     leader_id: u64,
+    /// Total voting members reported by cluster topology (INCLUDING currently unreachable ones)
+    /// — MUST be used for CURP `fast_quorum` calculation.
+    total_voters: usize,
     members: Vec<BackendMember>,
 }
 
@@ -154,7 +166,16 @@ pub struct ProxyEngine {
     client_id: u64,
     seq: AtomicU64,
     seed_endpoints: Vec<String>,
-    backend_tls: TlsConfig,
+    backend_tls_reloader: Option<Arc<ReloadableBackendTls>>,
+    /// Generation counter bumped whenever `backend_tls_reloader` reloads certs/CA so
+    /// `refresh_topology` drops stale cached channels and dials fresh TLS sessions.
+    backend_tls_gen: AtomicU64,
+    applied_tls_gen: AtomicU64,
+    /// Whether inbound `--client-cert-auth` is enabled on the proxy listener.
+    client_cert_auth: bool,
+    /// Tracks whether backend Auth/RBAC is enabled (fail-closed `true` when `backend_cert_cn`
+    /// is set until `AuthStatus` confirms `enabled: false`).
+    backend_auth_enabled: AtomicBool,
     wan_one_way_ms: Vec<u64>,
     disable_curp: bool,
     topo: RwLock<Arc<ClusterTopology>>,
@@ -169,8 +190,14 @@ impl ProxyEngine {
             return Err("kvox proxy requires at least one --endpoints address".into());
         }
         install_crypto_provider();
+        let backend_tls_reloader =
+            ReloadableBackendTls::new("proxy-backend", cfg.backend_tls.clone())?;
+        let has_backend_cert_cn = backend_tls_reloader
+            .as_ref()
+            .and_then(|r| r.cert_cn())
+            .is_some();
         let mut seed_endpoints = Vec::with_capacity(cfg.endpoints.len());
-        let use_tls = cfg.backend_tls.is_configured();
+        let use_tls = backend_tls_reloader.is_some();
         for raw in &cfg.endpoints {
             let trimmed = raw.trim().trim_end_matches('/');
             if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -187,7 +214,11 @@ impl ProxyEngine {
             client_id,
             seq: AtomicU64::new(1),
             seed_endpoints,
-            backend_tls: cfg.backend_tls.clone(),
+            backend_tls_reloader,
+            backend_tls_gen: AtomicU64::new(1),
+            applied_tls_gen: AtomicU64::new(1),
+            backend_auth_enabled: AtomicBool::new(has_backend_cert_cn),
+            client_cert_auth: cfg.client_tls.client_cert_auth,
             wan_one_way_ms: cfg.wan_one_way_ms.clone(),
             disable_curp: cfg.disable_curp,
             topo: RwLock::new(Arc::new(ClusterTopology::default())),
@@ -198,6 +229,51 @@ impl ProxyEngine {
 
         engine.refresh_topology().await?;
         Ok(engine)
+    }
+
+    pub fn backend_tls_reloader(&self) -> Option<Arc<ReloadableBackendTls>> {
+        self.backend_tls_reloader.clone()
+    }
+
+    /// Invalidates cached backend channels after `--backend-cert`/`--backend-key`/`--backend-ca`
+    /// hot-reload so new backend connections immediately pick up rotated certificates & CAs.
+    pub fn on_backend_tls_reloaded(&self) {
+        self.backend_tls_gen.fetch_add(1, Ordering::AcqRel);
+        self.refresh_notify.notify_one();
+    }
+
+    /// Resolves the effective `token` metadata to attach when forwarding an RPC to backends.
+    ///
+    /// Security invariant: when `--backend-cert` is configured, an inbound client without an
+    /// explicit bearer token MUST NOT silently inherit `--backend-cert`'s X.509 CN identity on
+    /// backends with `--client-cert-auth` enabled unless the inbound client authenticated with
+    /// mTLS using the exact same CN. To prevent TOCTOU races with concurrent `AuthEnable`,
+    /// requests without a matching CN attach an empty `token: ""` header (ignored when backend
+    /// Auth is off, and rejected as `UNAUTHENTICATED` when Auth is on, bypassing `PeerCertCn`).
+    pub(crate) fn resolve_backend_token(
+        &self,
+        is_authenticate: bool,
+        auth_token: Option<&str>,
+        client_cert_cn: Option<&str>,
+    ) -> Result<Option<String>, Status> {
+        if is_authenticate {
+            return Ok(auth_token.map(ToOwned::to_owned));
+        }
+        if let Some(tok) = auth_token {
+            return Ok(Some(tok.to_owned()));
+        }
+        let backend_cn = self.backend_tls_reloader.as_ref().and_then(|r| r.cert_cn());
+        if let Some(ref backend_cn) = backend_cn {
+            let inbound_matches_backend =
+                self.client_cert_auth && client_cert_cn == Some(backend_cn.as_str());
+            if !inbound_matches_backend {
+                if self.backend_auth_enabled.load(Ordering::Acquire) {
+                    return Err(Status::unauthenticated("etcdserver: user name is empty"));
+                }
+                return Ok(Some(String::new()));
+            }
+        }
+        Ok(None)
     }
 
     fn one_way_for_idx(&self, idx: usize) -> u64 {
@@ -211,19 +287,18 @@ impl ProxyEngine {
     }
 
     async fn connect_channel(&self, uri: &str) -> Result<Channel, String> {
-        let domain = extract_host(uri);
+        let domain = extract_url_host(uri);
         let mut ep = Endpoint::from_shared(uri.to_string())
             .map_err(|e| format!("invalid backend URI '{uri}': {e}"))?
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(3))
             .initial_connection_window_size(16 * 1024 * 1024)
             .initial_stream_window_size(4 * 1024 * 1024);
-        if uri.starts_with("https://") || self.backend_tls.is_configured() {
-            if let Some(tls) = build_tonic_client_tls(&self.backend_tls, &domain)? {
-                ep = ep
-                    .tls_config(tls)
-                    .map_err(|e| format!("backend TLS error for '{uri}': {e}"))?;
-            }
+        if let Some(ref reloader) = self.backend_tls_reloader {
+            let tls = reloader.client_tls_config(&domain);
+            ep = ep
+                .tls_config(tls)
+                .map_err(|e| format!("backend TLS error for '{uri}': {e}"))?;
         }
         ep.connect()
             .await
@@ -234,7 +309,7 @@ impl ProxyEngine {
         let trimmed = raw.trim().trim_end_matches('/');
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             trimmed.to_string()
-        } else if self.backend_tls.is_configured()
+        } else if self.backend_tls_reloader.is_some()
             || self
                 .seed_endpoints
                 .first()
@@ -246,9 +321,15 @@ impl ProxyEngine {
         }
     }
 
-    /// Discovers current cluster members, leader, and term via `Curp.FetchCluster`.
+    /// Discovers current cluster members, leader, and term via `Curp.FetchCluster` (falling
+    /// back to `Cluster.MemberList` if backend Auth is enabled without backend-cert identity).
     pub async fn refresh_topology(&self) -> Result<(), String> {
-        let existing_channels: FxHashMap<String, Channel> = {
+        let cur_tls_gen = self.backend_tls_gen.load(Ordering::Acquire);
+        let prev_tls_gen = self.applied_tls_gen.swap(cur_tls_gen, Ordering::AcqRel);
+        let force_reconnect = cur_tls_gen != prev_tls_gen;
+        let existing_channels: FxHashMap<String, Channel> = if force_reconnect {
+            FxHashMap::default()
+        } else {
             let cur = self.topo.read();
             cur.members
                 .iter()
@@ -264,6 +345,7 @@ impl ProxyEngine {
         }
 
         let mut fetched: Option<curppb::FetchClusterResponse> = None;
+        let mut auth_probe_channel: Option<Channel> = None;
         let mut last_err = String::new();
         for url in &probe_urls {
             let ch = match existing_channels.get(url) {
@@ -276,7 +358,7 @@ impl ProxyEngine {
                     }
                 },
             };
-            let mut client = CurpClient::new(ch);
+            let mut client = CurpClient::new(ch.clone());
             match tokio::time::timeout(
                 Duration::from_secs(2),
                 client.fetch_cluster(curppb::FetchClusterRequest {}),
@@ -286,12 +368,70 @@ impl ProxyEngine {
                 Ok(Ok(resp)) => {
                     let body = resp.into_inner();
                     if !body.members.is_empty() {
+                        auth_probe_channel = Some(ch);
                         fetched = Some(body);
                         break;
                     }
                 }
+                Ok(Err(e))
+                    if matches!(e.code(), Code::Unauthenticated | Code::PermissionDenied) =>
+                {
+                    self.backend_auth_enabled.store(true, Ordering::Release);
+                    let mut cc = ClusterClient::new(ch.clone());
+                    if let Ok(Ok(ml)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        cc.member_list(etcdserverpb::MemberListRequest {
+                            linearizable: false,
+                        }),
+                    )
+                    .await
+                    {
+                        let ml_body = ml.into_inner();
+                        let term = ml_body.header.as_ref().map_or(0, |h| h.raft_term);
+                        let members: Vec<curppb::ClusterMember> = ml_body
+                            .members
+                            .into_iter()
+                            .filter(|m| !m.is_learner)
+                            .map(|m| curppb::ClusterMember {
+                                id: m.id,
+                                name: m.name,
+                                client_addr: m.client_ur_ls.into_iter().next().unwrap_or_default(),
+                            })
+                            .collect();
+                        if !members.is_empty() {
+                            fetched = Some(curppb::FetchClusterResponse {
+                                cluster_id: ml_body.header.as_ref().map_or(0, |h| h.cluster_id),
+                                term,
+                                leader_id: 0,
+                                members,
+                            });
+                            break;
+                        }
+                    }
+                    last_err = format!("FetchCluster on '{url}': {e}");
+                }
                 Ok(Err(e)) => last_err = format!("FetchCluster on '{url}': {e}"),
                 Err(_) => last_err = format!("FetchCluster timeout on '{url}'"),
+            }
+        }
+
+        if let Some(ch) = auth_probe_channel {
+            let mut ac = AuthClient::new(ch);
+            if let Ok(Ok(st)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                ac.auth_status(etcdserverpb::AuthStatusRequest {}),
+            )
+            .await
+            {
+                self.backend_auth_enabled
+                    .store(st.into_inner().enabled, Ordering::Release);
+            } else if self
+                .backend_tls_reloader
+                .as_ref()
+                .and_then(|r| r.cert_cn())
+                .is_some()
+            {
+                self.backend_auth_enabled.store(true, Ordering::Release);
             }
         }
 
@@ -301,6 +441,7 @@ impl ProxyEngine {
             ));
         };
 
+        let total_voters = cluster.members.len();
         let mut sorted_members = cluster.members;
         sorted_members.sort_by_key(|m| m.id);
 
@@ -336,6 +477,7 @@ impl ProxyEngine {
         let new_topo = Arc::new(ClusterTopology {
             term: cluster.term,
             leader_id: cluster.leader_id,
+            total_voters: total_voters.max(new_members.len()),
             members: new_members,
         });
         *self.topo.write() = new_topo;
@@ -442,12 +584,14 @@ impl ProxyEngine {
             }
 
             let topo = self.snapshot_topo();
-            let n = topo.members.len();
-            if n == 0 {
+            let reachable = topo.members.len();
+            if reachable == 0 {
                 continue;
             }
-            let f = (n.saturating_sub(1)) / 2;
-            let fast_quorum = f + (f / 2) + 1;
+            // Safety Invariant: compute CURP `fast_quorum` strictly over ALL voting members
+            // in the cluster (`topo.total_voters`), NEVER the reachable subset!
+            let total_voters = topo.total_voters.max(reachable);
+            let fast_quorum = kvox_consensus::curp_fast_quorum(total_voters);
 
             let mut futs = FuturesUnordered::new();
             for (idx, m) in topo.members.iter().enumerate() {
@@ -470,10 +614,11 @@ impl ProxyEngine {
             }
 
             let mut leader_idx: Option<usize> = None;
+            let mut leader_node_id: Option<u64> = None;
             let mut leader_term: Option<u64> = None;
             let mut leader_fast_ok = false;
             let mut leader_result: Option<curppb::curp_propose_response::Result> = None;
-            let mut witness_ok_terms: Vec<u64> = Vec::with_capacity(n);
+            let mut witness_ok_by_node: FxHashMap<u64, u64> = FxHashMap::default();
             let mut saw_conflict = false;
             let mut observed_leader_id = 0u64;
             let mut fatal_err: Option<Status> = None;
@@ -501,17 +646,20 @@ impl ProxyEngine {
                         }
                         if body.is_leader {
                             leader_idx = Some(idx);
+                            leader_node_id = Some(body.node_id);
                             leader_term = Some(body.term);
                             leader_fast_ok = body.fast_ok && !body.conflict;
                             leader_result = body.result;
-                        } else if body.fast_ok && !body.conflict {
-                            witness_ok_terms.push(body.term);
+                        } else if body.fast_ok && !body.conflict && body.node_id != 0 {
+                            witness_ok_by_node.insert(body.node_id, body.term);
                         }
 
                         if leader_fast_ok && !saw_conflict {
                             if let (Some(lt), Some(ref _res)) = (leader_term, &leader_result) {
-                                let matching_witnesses =
-                                    witness_ok_terms.iter().filter(|&&t| t == lt).count();
+                                let matching_witnesses = witness_ok_by_node
+                                    .iter()
+                                    .filter(|(&nid, &t)| t == lt && Some(nid) != leader_node_id)
+                                    .count();
                                 if 1 + matching_witnesses >= fast_quorum {
                                     self.metrics
                                         .curp_fast_path_total
@@ -530,7 +678,6 @@ impl ProxyEngine {
                 return Err(st);
             }
 
-            // Slow-path fallback: wait for Raft `after_sync` commit on the leader!
             let target_member = if let Some(li) = leader_idx {
                 Some(topo.members[li].clone())
             } else if observed_leader_id != 0 {
@@ -543,7 +690,6 @@ impl ProxyEngine {
             };
 
             let Some(leader) = target_member else {
-                // Leader did not respond (likely crashed / election in progress); refresh and retry!
                 continue;
             };
 
@@ -586,9 +732,7 @@ impl ProxyEngine {
                         body.error
                     }));
                 }
-                Err(st) if is_retryable_failover(&st) => {
-                    continue;
-                }
+                Err(st) if is_retryable_failover(&st) => continue,
                 Err(st) => return Err(st),
             }
         }
@@ -630,481 +774,957 @@ impl ProxyEngine {
         }
         Err(Status::unavailable("etcdserver: no leader"))
     }
+}
 
-    async fn handle_unary(
+/// Typed `tonic` gRPC service layer backing `kvox proxy`, delegating every RPC through
+/// [`ProxyEngine`] with consistent `--backend-cert` CN isolation and optional CURP 1-RTT.
+#[derive(Clone)]
+struct ProxyGrpcService {
+    engine: Arc<ProxyEngine>,
+}
+
+impl ProxyGrpcService {
+    fn new(engine: Arc<ProxyEngine>) -> Self {
+        Self { engine }
+    }
+
+    fn resolve_token<T>(
         &self,
-        method: RpcMethod,
-        auth_token: Option<&str>,
-        body: Bytes,
-    ) -> Result<Bytes, Status> {
-        match method {
-            RpcMethod::KvPut => {
-                let req = etcdserverpb::PutRequest::decode(body)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                if self.disable_curp {
-                    self.metrics
-                        .direct_write_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    let resp = self
-                        .call_with_failover(false, |m| {
-                            let r = req.clone();
-                            let tok = auth_token.map(ToOwned::to_owned);
-                            async move {
-                                let mut c = KvClient::new(m.channel)
-                                    .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
-                                    .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
-                                c.put(with_token(r, tok.as_deref()))
-                                    .await
-                                    .map(|x| x.into_inner())
-                            }
-                        })
-                        .await?;
-                    return encode_proto(&resp);
-                }
-                match self
-                    .execute_curp_cmd(curppb::curp_propose_request::Cmd::Put(req), auth_token)
-                    .await?
-                {
-                    curppb::curp_propose_response::Result::Put(pr) => encode_proto(&pr),
-                    _ => Err(Status::internal("unexpected CURP response for Put")),
-                }
-            }
-            RpcMethod::KvDeleteRange => {
-                let req = etcdserverpb::DeleteRangeRequest::decode(body)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                if self.disable_curp {
-                    self.metrics
-                        .direct_write_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    let resp = self
-                        .call_with_failover(false, |m| {
-                            let r = req.clone();
-                            let tok = auth_token.map(ToOwned::to_owned);
-                            async move {
-                                let mut c = KvClient::new(m.channel)
-                                    .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
-                                    .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
-                                c.delete_range(with_token(r, tok.as_deref()))
-                                    .await
-                                    .map(|x| x.into_inner())
-                            }
-                        })
-                        .await?;
-                    return encode_proto(&resp);
-                }
-                match self
-                    .execute_curp_cmd(
-                        curppb::curp_propose_request::Cmd::DeleteRange(req),
-                        auth_token,
-                    )
-                    .await?
-                {
-                    curppb::curp_propose_response::Result::DeleteRange(dr) => encode_proto(&dr),
-                    _ => Err(Status::internal("unexpected CURP response for DeleteRange")),
-                }
-            }
-            RpcMethod::KvTxn => {
-                let req = etcdserverpb::TxnRequest::decode(body)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                let is_readonly = TxnCmd::from_proto(req.clone()).is_readonly();
-                if self.disable_curp || is_readonly {
-                    self.metrics
-                        .forwarded_unary_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    let resp = self
-                        .call_with_failover(false, |m| {
-                            let r = req.clone();
-                            let tok = auth_token.map(ToOwned::to_owned);
-                            async move {
-                                let mut c = KvClient::new(m.channel)
-                                    .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
-                                    .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
-                                c.txn(with_token(r, tok.as_deref()))
-                                    .await
-                                    .map(|x| x.into_inner())
-                            }
-                        })
-                        .await?;
-                    return encode_proto(&resp);
-                }
-                match self
-                    .execute_curp_cmd(curppb::curp_propose_request::Cmd::Txn(req), auth_token)
-                    .await?
-                {
-                    curppb::curp_propose_response::Result::Txn(tr) => encode_proto(&tr),
-                    _ => Err(Status::internal("unexpected CURP response for Txn")),
+        req: &Request<T>,
+        is_authenticate: bool,
+    ) -> Result<Option<String>, Status> {
+        let auth_token = req
+            .metadata()
+            .get("token")
+            .or_else(|| req.metadata().get("authorization"))
+            .and_then(|v| v.to_str().ok());
+        let client_cn = req.extensions().get::<PeerCertCn>().map(|c| c.0.as_ref());
+        self.engine
+            .resolve_backend_token(is_authenticate, auth_token, client_cn)
+    }
+
+    async fn forward_unary<Req, Resp, F, Fut>(
+        &self,
+        request: Request<Req>,
+        is_authenticate: bool,
+        nearest: bool,
+        mut call: F,
+    ) -> Result<Response<Resp>, Status>
+    where
+        Req: Clone,
+        F: FnMut(Channel, Request<Req>) -> Fut,
+        Fut: std::future::Future<Output = Result<Response<Resp>, Status>>,
+    {
+        let tok = self.resolve_token(&request, is_authenticate)?;
+        self.engine
+            .metrics
+            .forwarded_unary_total
+            .fetch_add(1, Ordering::Relaxed);
+        let msg = request.into_inner();
+        self.engine
+            .call_with_failover(nearest, |m| {
+                let r = with_token(msg.clone(), tok.as_deref());
+                call(m.channel, r)
+            })
+            .await
+    }
+
+    fn kv_client(ch: Channel) -> KvClient<Channel> {
+        KvClient::new(ch)
+            .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+            .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+    }
+}
+
+#[tonic::async_trait]
+impl Kv for ProxyGrpcService {
+    type RangeStreamStream =
+        Pin<Box<dyn Stream<Item = Result<etcdserverpb::RangeStreamResponse, Status>> + Send>>;
+
+    async fn range(
+        &self,
+        request: Request<etcdserverpb::RangeRequest>,
+    ) -> Result<Response<etcdserverpb::RangeResponse>, Status> {
+        let nearest = request.get_ref().serializable;
+        self.forward_unary(request, false, nearest, |ch, r| async move {
+            Self::kv_client(ch).range(r).await
+        })
+        .await
+    }
+
+    async fn range_stream(
+        &self,
+        request: Request<etcdserverpb::RangeRequest>,
+    ) -> Result<Response<Self::RangeStreamStream>, Status> {
+        let tok = self.resolve_token(&request, false)?;
+        self.engine
+            .metrics
+            .forwarded_stream_total
+            .fetch_add(1, Ordering::Relaxed);
+        let msg = request.into_inner();
+        let nearest = msg.serializable;
+        let resp = self
+            .engine
+            .call_with_failover(nearest, |m| {
+                let r = with_token(msg.clone(), tok.as_deref());
+                async move { Self::kv_client(m.channel).range_stream(r).await }
+            })
+            .await?;
+        let mut backend = resp.into_inner();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Some(item) = backend.next().await {
+                if tx.send(item).await.is_err() {
+                    break;
                 }
             }
-            RpcMethod::KvRange => {
-                self.metrics
-                    .forwarded_unary_total
-                    .fetch_add(1, Ordering::Relaxed);
-                let req = etcdserverpb::RangeRequest::decode(body)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                let nearest = req.serializable;
-                let resp = self
-                    .call_with_failover(nearest, |m| {
-                        let r = req.clone();
-                        let tok = auth_token.map(ToOwned::to_owned);
-                        async move {
-                            let mut c = KvClient::new(m.channel)
-                                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
-                                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
-                            c.range(with_token(r, tok.as_deref()))
-                                .await
-                                .map(|x| x.into_inner())
-                        }
-                    })
-                    .await?;
-                encode_proto(&resp)
-            }
-            RpcMethod::KvCompact => {
-                self.metrics
-                    .forwarded_unary_total
-                    .fetch_add(1, Ordering::Relaxed);
-                let req = etcdserverpb::CompactionRequest::decode(body)
-                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
-                let resp = self
-                    .call_with_failover(false, |m| {
-                        let r = req;
-                        let tok = auth_token.map(ToOwned::to_owned);
-                        async move {
-                            let mut c = KvClient::new(m.channel);
-                            c.compact(with_token(r, tok.as_deref()))
-                                .await
-                                .map(|x| x.into_inner())
-                        }
-                    })
-                    .await?;
-                encode_proto(&resp)
-            }
-            RpcMethod::LeaseGrant => {
-                self.forward_unary_msg::<etcdserverpb::LeaseGrantRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { LeaseClient::new(ch).lease_grant(r).await },
-                )
-                .await
-            }
-            RpcMethod::LeaseRevoke => {
-                self.forward_unary_msg::<etcdserverpb::LeaseRevokeRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { LeaseClient::new(ch).lease_revoke(r).await },
-                )
-                .await
-            }
-            RpcMethod::LeaseTimeToLive => {
-                self.forward_unary_msg::<etcdserverpb::LeaseTimeToLiveRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { LeaseClient::new(ch).lease_time_to_live(r).await },
-                )
-                .await
-            }
-            RpcMethod::LeaseLeases => {
-                self.forward_unary_msg::<etcdserverpb::LeaseLeasesRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { LeaseClient::new(ch).lease_leases(r).await },
-                )
-                .await
-            }
-            RpcMethod::MaintenanceStatus => {
-                self.forward_unary_msg::<etcdserverpb::StatusRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { MaintenanceClient::new(ch).status(r).await },
-                )
-                .await
-            }
-            RpcMethod::MaintenanceAlarm => {
-                self.forward_unary_msg::<etcdserverpb::AlarmRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { MaintenanceClient::new(ch).alarm(r).await },
-                )
-                .await
-            }
-            RpcMethod::MaintenanceDefragment => {
-                self.forward_unary_msg::<etcdserverpb::DefragmentRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { MaintenanceClient::new(ch).defragment(r).await },
-                )
-                .await
-            }
-            RpcMethod::MaintenanceHash => {
-                self.forward_unary_msg::<etcdserverpb::HashRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { MaintenanceClient::new(ch).hash(r).await },
-                )
-                .await
-            }
-            RpcMethod::MaintenanceHashKv => {
-                self.forward_unary_msg::<etcdserverpb::HashKvRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { MaintenanceClient::new(ch).hash_kv(r).await },
-                )
-                .await
-            }
-            RpcMethod::MaintenanceMoveLeader => {
-                self.forward_unary_msg::<etcdserverpb::MoveLeaderRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { MaintenanceClient::new(ch).move_leader(r).await },
-                )
-                .await
-            }
-            RpcMethod::ClusterMemberList => {
-                self.forward_unary_msg::<etcdserverpb::MemberListRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { ClusterClient::new(ch).member_list(r).await },
-                )
-                .await
-            }
-            RpcMethod::ClusterMemberAdd => {
-                self.forward_unary_msg::<etcdserverpb::MemberAddRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { ClusterClient::new(ch).member_add(r).await },
-                )
-                .await
-            }
-            RpcMethod::ClusterMemberRemove => {
-                self.forward_unary_msg::<etcdserverpb::MemberRemoveRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { ClusterClient::new(ch).member_remove(r).await },
-                )
-                .await
-            }
-            RpcMethod::ClusterMemberUpdate => {
-                self.forward_unary_msg::<etcdserverpb::MemberUpdateRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { ClusterClient::new(ch).member_update(r).await },
-                )
-                .await
-            }
-            RpcMethod::ClusterMemberPromote => {
-                self.forward_unary_msg::<etcdserverpb::MemberPromoteRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { ClusterClient::new(ch).member_promote(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthEnable => {
-                self.forward_unary_msg::<etcdserverpb::AuthEnableRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).auth_enable(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthDisable => {
-                self.forward_unary_msg::<etcdserverpb::AuthDisableRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).auth_disable(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthStatus => {
-                self.forward_unary_msg::<etcdserverpb::AuthStatusRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    true,
-                    |ch, r| async move { AuthClient::new(ch).auth_status(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthAuthenticate => {
-                self.forward_unary_msg::<etcdserverpb::AuthenticateRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    true,
-                    |ch, r| async move { AuthClient::new(ch).authenticate(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthUserAdd => {
-                self.forward_unary_msg::<etcdserverpb::AuthUserAddRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).user_add(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthUserGet => {
-                self.forward_unary_msg::<etcdserverpb::AuthUserGetRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).user_get(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthUserList => {
-                self.forward_unary_msg::<etcdserverpb::AuthUserListRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).user_list(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthUserDelete => {
-                self.forward_unary_msg::<etcdserverpb::AuthUserDeleteRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).user_delete(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthUserChangePassword => {
-                self.forward_unary_msg::<etcdserverpb::AuthUserChangePasswordRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).user_change_password(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthUserGrantRole => {
-                self.forward_unary_msg::<etcdserverpb::AuthUserGrantRoleRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).user_grant_role(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthUserRevokeRole => {
-                self.forward_unary_msg::<etcdserverpb::AuthUserRevokeRoleRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).user_revoke_role(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthRoleAdd => {
-                self.forward_unary_msg::<etcdserverpb::AuthRoleAddRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).role_add(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthRoleGet => {
-                self.forward_unary_msg::<etcdserverpb::AuthRoleGetRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).role_get(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthRoleList => {
-                self.forward_unary_msg::<etcdserverpb::AuthRoleListRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).role_list(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthRoleDelete => {
-                self.forward_unary_msg::<etcdserverpb::AuthRoleDeleteRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).role_delete(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthRoleGrantPermission => {
-                self.forward_unary_msg::<etcdserverpb::AuthRoleGrantPermissionRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).role_grant_permission(r).await },
-                )
-                .await
-            }
-            RpcMethod::AuthRoleRevokePermission => {
-                self.forward_unary_msg::<etcdserverpb::AuthRoleRevokePermissionRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    false,
-                    |ch, r| async move { AuthClient::new(ch).role_revoke_permission(r).await },
-                )
-                .await
-            }
-            RpcMethod::CurpFetchCluster => {
-                self.forward_unary_msg::<curppb::FetchClusterRequest, _, _, _>(
-                    body,
-                    auth_token,
-                    true,
-                    |ch, r| async move { CurpClient::new(ch).fetch_cluster(r).await },
-                )
-                .await
-            }
-            _ => Err(Status::unimplemented("unimplemented RPC in kvox proxy")),
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn put(
+        &self,
+        request: Request<etcdserverpb::PutRequest>,
+    ) -> Result<Response<etcdserverpb::PutResponse>, Status> {
+        let tok = self.resolve_token(&request, false)?;
+        let req = request.into_inner();
+        if self.engine.disable_curp {
+            self.engine
+                .metrics
+                .direct_write_total
+                .fetch_add(1, Ordering::Relaxed);
+            return self
+                .engine
+                .call_with_failover(false, |m| {
+                    let r = with_token(req.clone(), tok.as_deref());
+                    async move { Self::kv_client(m.channel).put(r).await }
+                })
+                .await;
+        }
+        match self
+            .engine
+            .execute_curp_cmd(curppb::curp_propose_request::Cmd::Put(req), tok.as_deref())
+            .await?
+        {
+            curppb::curp_propose_response::Result::Put(pr) => Ok(Response::new(pr)),
+            _ => Err(Status::internal("unexpected CURP response for Put")),
         }
     }
 
-    async fn forward_unary_msg<Req, Resp, F, Fut>(
+    async fn delete_range(
         &self,
-        body: Bytes,
-        auth_token: Option<&str>,
-        nearest: bool,
-        mut call: F,
-    ) -> Result<Bytes, Status>
-    where
-        Req: Message + Default + Clone,
-        Resp: Message,
-        F: FnMut(Channel, Request<Req>) -> Fut,
-        Fut: std::future::Future<Output = Result<tonic::Response<Resp>, Status>>,
-    {
-        self.metrics
-            .forwarded_unary_total
+        request: Request<etcdserverpb::DeleteRangeRequest>,
+    ) -> Result<Response<etcdserverpb::DeleteRangeResponse>, Status> {
+        let tok = self.resolve_token(&request, false)?;
+        let req = request.into_inner();
+        if self.engine.disable_curp {
+            self.engine
+                .metrics
+                .direct_write_total
+                .fetch_add(1, Ordering::Relaxed);
+            return self
+                .engine
+                .call_with_failover(false, |m| {
+                    let r = with_token(req.clone(), tok.as_deref());
+                    async move { Self::kv_client(m.channel).delete_range(r).await }
+                })
+                .await;
+        }
+        match self
+            .engine
+            .execute_curp_cmd(
+                curppb::curp_propose_request::Cmd::DeleteRange(req),
+                tok.as_deref(),
+            )
+            .await?
+        {
+            curppb::curp_propose_response::Result::DeleteRange(dr) => Ok(Response::new(dr)),
+            _ => Err(Status::internal("unexpected CURP response for DeleteRange")),
+        }
+    }
+
+    async fn txn(
+        &self,
+        request: Request<etcdserverpb::TxnRequest>,
+    ) -> Result<Response<etcdserverpb::TxnResponse>, Status> {
+        let tok = self.resolve_token(&request, false)?;
+        let req = request.into_inner();
+        let is_readonly = TxnCmd::from_proto(req.clone()).is_readonly();
+        if self.engine.disable_curp || is_readonly {
+            self.engine
+                .metrics
+                .forwarded_unary_total
+                .fetch_add(1, Ordering::Relaxed);
+            return self
+                .engine
+                .call_with_failover(false, |m| {
+                    let r = with_token(req.clone(), tok.as_deref());
+                    async move { Self::kv_client(m.channel).txn(r).await }
+                })
+                .await;
+        }
+        match self
+            .engine
+            .execute_curp_cmd(curppb::curp_propose_request::Cmd::Txn(req), tok.as_deref())
+            .await?
+        {
+            curppb::curp_propose_response::Result::Txn(tr) => Ok(Response::new(tr)),
+            _ => Err(Status::internal("unexpected CURP response for Txn")),
+        }
+    }
+
+    async fn compact(
+        &self,
+        request: Request<etcdserverpb::CompactionRequest>,
+    ) -> Result<Response<etcdserverpb::CompactionResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            Self::kv_client(ch).compact(r).await
+        })
+        .await
+    }
+}
+
+#[tonic::async_trait]
+impl Watch for ProxyGrpcService {
+    type WatchStream =
+        Pin<Box<dyn Stream<Item = Result<etcdserverpb::WatchResponse, Status>> + Send>>;
+
+    async fn watch(
+        &self,
+        request: Request<Streaming<etcdserverpb::WatchRequest>>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let tok = self.resolve_token(&request, false)?;
+        self.engine
+            .metrics
+            .forwarded_stream_total
             .fetch_add(1, Ordering::Relaxed);
-        let req = Req::decode(body).map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let resp = self
-            .call_with_failover(nearest, |m| {
-                let r = with_token(req.clone(), auth_token);
-                call(m.channel, r)
-            })
+        let member = self.engine.pick_nearest_or_rr()?;
+        let mut inbound = request.into_inner();
+        let (req_tx, req_rx) = mpsc::channel::<etcdserverpb::WatchRequest>(128);
+        let mut wc = WatchClient::new(member.channel)
+            .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+            .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
+        let mut backend_stream = wc
+            .watch(with_token(ReceiverStream::new(req_rx), tok.as_deref()))
             .await?
             .into_inner();
-        encode_proto(&resp)
+
+        let (out_tx, out_rx) = mpsc::channel::<Result<etcdserverpb::WatchResponse, Status>>(32);
+        let pump_in = tokio::spawn(async move {
+            while let Some(item) = inbound.next().await {
+                match item {
+                    Ok(wreq) => {
+                        if req_tx.send(wreq).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(item) = backend_stream.next().await {
+                if out_tx.send(item).await.is_err() {
+                    break;
+                }
+            }
+            pump_in.abort();
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
     }
+}
+
+#[tonic::async_trait]
+impl Lease for ProxyGrpcService {
+    type LeaseKeepAliveStream =
+        Pin<Box<dyn Stream<Item = Result<etcdserverpb::LeaseKeepAliveResponse, Status>> + Send>>;
+
+    async fn lease_grant(
+        &self,
+        request: Request<etcdserverpb::LeaseGrantRequest>,
+    ) -> Result<Response<etcdserverpb::LeaseGrantResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            LeaseClient::new(ch).lease_grant(r).await
+        })
+        .await
+    }
+
+    async fn lease_revoke(
+        &self,
+        request: Request<etcdserverpb::LeaseRevokeRequest>,
+    ) -> Result<Response<etcdserverpb::LeaseRevokeResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            LeaseClient::new(ch).lease_revoke(r).await
+        })
+        .await
+    }
+
+    async fn lease_keep_alive(
+        &self,
+        request: Request<Streaming<etcdserverpb::LeaseKeepAliveRequest>>,
+    ) -> Result<Response<Self::LeaseKeepAliveStream>, Status> {
+        let tok = self.resolve_token(&request, false)?;
+        self.engine
+            .metrics
+            .forwarded_stream_total
+            .fetch_add(1, Ordering::Relaxed);
+        let member = self.engine.pick_leader()?;
+        let mut inbound = request.into_inner();
+        let (req_tx, req_rx) = mpsc::channel::<etcdserverpb::LeaseKeepAliveRequest>(64);
+        let mut lc = LeaseClient::new(member.channel);
+        let mut backend_stream = lc
+            .lease_keep_alive(with_token(ReceiverStream::new(req_rx), tok.as_deref()))
+            .await?
+            .into_inner();
+
+        let (out_tx, out_rx) = mpsc::channel(32);
+        let pump_in = tokio::spawn(async move {
+            while let Some(item) = inbound.next().await {
+                match item {
+                    Ok(req) => {
+                        if req_tx.send(req).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(item) = backend_stream.next().await {
+                if out_tx.send(item).await.is_err() {
+                    break;
+                }
+            }
+            pump_in.abort();
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+    }
+
+    async fn lease_time_to_live(
+        &self,
+        request: Request<etcdserverpb::LeaseTimeToLiveRequest>,
+    ) -> Result<Response<etcdserverpb::LeaseTimeToLiveResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            LeaseClient::new(ch).lease_time_to_live(r).await
+        })
+        .await
+    }
+
+    async fn lease_leases(
+        &self,
+        request: Request<etcdserverpb::LeaseLeasesRequest>,
+    ) -> Result<Response<etcdserverpb::LeaseLeasesResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            LeaseClient::new(ch).lease_leases(r).await
+        })
+        .await
+    }
+}
+
+#[tonic::async_trait]
+impl Maintenance for ProxyGrpcService {
+    type SnapshotStream =
+        Pin<Box<dyn Stream<Item = Result<etcdserverpb::SnapshotResponse, Status>> + Send>>;
+
+    async fn alarm(
+        &self,
+        request: Request<etcdserverpb::AlarmRequest>,
+    ) -> Result<Response<etcdserverpb::AlarmResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            MaintenanceClient::new(ch).alarm(r).await
+        })
+        .await
+    }
+
+    async fn status(
+        &self,
+        request: Request<etcdserverpb::StatusRequest>,
+    ) -> Result<Response<etcdserverpb::StatusResponse>, Status> {
+        self.forward_unary(request, false, true, |ch, r| async move {
+            MaintenanceClient::new(ch).status(r).await
+        })
+        .await
+    }
+
+    async fn defragment(
+        &self,
+        request: Request<etcdserverpb::DefragmentRequest>,
+    ) -> Result<Response<etcdserverpb::DefragmentResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            MaintenanceClient::new(ch).defragment(r).await
+        })
+        .await
+    }
+
+    async fn hash(
+        &self,
+        request: Request<etcdserverpb::HashRequest>,
+    ) -> Result<Response<etcdserverpb::HashResponse>, Status> {
+        self.forward_unary(request, false, true, |ch, r| async move {
+            MaintenanceClient::new(ch).hash(r).await
+        })
+        .await
+    }
+
+    async fn hash_kv(
+        &self,
+        request: Request<etcdserverpb::HashKvRequest>,
+    ) -> Result<Response<etcdserverpb::HashKvResponse>, Status> {
+        self.forward_unary(request, false, true, |ch, r| async move {
+            MaintenanceClient::new(ch).hash_kv(r).await
+        })
+        .await
+    }
+
+    async fn snapshot(
+        &self,
+        request: Request<etcdserverpb::SnapshotRequest>,
+    ) -> Result<Response<Self::SnapshotStream>, Status> {
+        let tok = self.resolve_token(&request, false)?;
+        self.engine
+            .metrics
+            .forwarded_stream_total
+            .fetch_add(1, Ordering::Relaxed);
+        let member = self.engine.pick_leader()?;
+        let mut mc = MaintenanceClient::new(member.channel)
+            .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+            .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
+        let mut backend = mc
+            .snapshot(with_token(request.into_inner(), tok.as_deref()))
+            .await?
+            .into_inner();
+        let (out_tx, out_rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            while let Some(item) = backend.next().await {
+                if out_tx.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+    }
+
+    async fn move_leader(
+        &self,
+        request: Request<etcdserverpb::MoveLeaderRequest>,
+    ) -> Result<Response<etcdserverpb::MoveLeaderResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            MaintenanceClient::new(ch).move_leader(r).await
+        })
+        .await
+    }
+
+    async fn downgrade(
+        &self,
+        request: Request<etcdserverpb::DowngradeRequest>,
+    ) -> Result<Response<etcdserverpb::DowngradeResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            MaintenanceClient::new(ch).downgrade(r).await
+        })
+        .await
+    }
+}
+
+#[tonic::async_trait]
+impl Cluster for ProxyGrpcService {
+    async fn member_add(
+        &self,
+        request: Request<etcdserverpb::MemberAddRequest>,
+    ) -> Result<Response<etcdserverpb::MemberAddResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            ClusterClient::new(ch).member_add(r).await
+        })
+        .await
+    }
+
+    async fn member_remove(
+        &self,
+        request: Request<etcdserverpb::MemberRemoveRequest>,
+    ) -> Result<Response<etcdserverpb::MemberRemoveResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            ClusterClient::new(ch).member_remove(r).await
+        })
+        .await
+    }
+
+    async fn member_update(
+        &self,
+        request: Request<etcdserverpb::MemberUpdateRequest>,
+    ) -> Result<Response<etcdserverpb::MemberUpdateResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            ClusterClient::new(ch).member_update(r).await
+        })
+        .await
+    }
+
+    async fn member_list(
+        &self,
+        request: Request<etcdserverpb::MemberListRequest>,
+    ) -> Result<Response<etcdserverpb::MemberListResponse>, Status> {
+        self.forward_unary(request, false, true, |ch, r| async move {
+            ClusterClient::new(ch).member_list(r).await
+        })
+        .await
+    }
+
+    async fn member_promote(
+        &self,
+        request: Request<etcdserverpb::MemberPromoteRequest>,
+    ) -> Result<Response<etcdserverpb::MemberPromoteResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            ClusterClient::new(ch).member_promote(r).await
+        })
+        .await
+    }
+}
+
+#[tonic::async_trait]
+impl Auth for ProxyGrpcService {
+    async fn auth_enable(
+        &self,
+        request: Request<etcdserverpb::AuthEnableRequest>,
+    ) -> Result<Response<etcdserverpb::AuthEnableResponse>, Status> {
+        let resp = self
+            .forward_unary(request, false, false, |ch, r| async move {
+                AuthClient::new(ch).auth_enable(r).await
+            })
+            .await?;
+        self.engine
+            .backend_auth_enabled
+            .store(true, Ordering::Release);
+        Ok(resp)
+    }
+
+    async fn auth_disable(
+        &self,
+        request: Request<etcdserverpb::AuthDisableRequest>,
+    ) -> Result<Response<etcdserverpb::AuthDisableResponse>, Status> {
+        let resp = self
+            .forward_unary(request, false, false, |ch, r| async move {
+                AuthClient::new(ch).auth_disable(r).await
+            })
+            .await?;
+        self.engine
+            .backend_auth_enabled
+            .store(false, Ordering::Release);
+        Ok(resp)
+    }
+
+    async fn auth_status(
+        &self,
+        request: Request<etcdserverpb::AuthStatusRequest>,
+    ) -> Result<Response<etcdserverpb::AuthStatusResponse>, Status> {
+        self.forward_unary(request, false, true, |ch, r| async move {
+            AuthClient::new(ch).auth_status(r).await
+        })
+        .await
+    }
+
+    async fn authenticate(
+        &self,
+        request: Request<etcdserverpb::AuthenticateRequest>,
+    ) -> Result<Response<etcdserverpb::AuthenticateResponse>, Status> {
+        self.forward_unary(request, true, true, |ch, r| async move {
+            AuthClient::new(ch).authenticate(r).await
+        })
+        .await
+    }
+
+    async fn user_add(
+        &self,
+        request: Request<etcdserverpb::AuthUserAddRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserAddResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).user_add(r).await
+        })
+        .await
+    }
+
+    async fn user_get(
+        &self,
+        request: Request<etcdserverpb::AuthUserGetRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserGetResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).user_get(r).await
+        })
+        .await
+    }
+
+    async fn user_list(
+        &self,
+        request: Request<etcdserverpb::AuthUserListRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserListResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).user_list(r).await
+        })
+        .await
+    }
+
+    async fn user_delete(
+        &self,
+        request: Request<etcdserverpb::AuthUserDeleteRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserDeleteResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).user_delete(r).await
+        })
+        .await
+    }
+
+    async fn user_change_password(
+        &self,
+        request: Request<etcdserverpb::AuthUserChangePasswordRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserChangePasswordResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).user_change_password(r).await
+        })
+        .await
+    }
+
+    async fn user_grant_role(
+        &self,
+        request: Request<etcdserverpb::AuthUserGrantRoleRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserGrantRoleResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).user_grant_role(r).await
+        })
+        .await
+    }
+
+    async fn user_revoke_role(
+        &self,
+        request: Request<etcdserverpb::AuthUserRevokeRoleRequest>,
+    ) -> Result<Response<etcdserverpb::AuthUserRevokeRoleResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).user_revoke_role(r).await
+        })
+        .await
+    }
+
+    async fn role_add(
+        &self,
+        request: Request<etcdserverpb::AuthRoleAddRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleAddResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).role_add(r).await
+        })
+        .await
+    }
+
+    async fn role_get(
+        &self,
+        request: Request<etcdserverpb::AuthRoleGetRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleGetResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).role_get(r).await
+        })
+        .await
+    }
+
+    async fn role_list(
+        &self,
+        request: Request<etcdserverpb::AuthRoleListRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleListResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).role_list(r).await
+        })
+        .await
+    }
+
+    async fn role_delete(
+        &self,
+        request: Request<etcdserverpb::AuthRoleDeleteRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleDeleteResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).role_delete(r).await
+        })
+        .await
+    }
+
+    async fn role_grant_permission(
+        &self,
+        request: Request<etcdserverpb::AuthRoleGrantPermissionRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleGrantPermissionResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).role_grant_permission(r).await
+        })
+        .await
+    }
+
+    async fn role_revoke_permission(
+        &self,
+        request: Request<etcdserverpb::AuthRoleRevokePermissionRequest>,
+    ) -> Result<Response<etcdserverpb::AuthRoleRevokePermissionResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            AuthClient::new(ch).role_revoke_permission(r).await
+        })
+        .await
+    }
+}
+
+#[tonic::async_trait]
+impl Curp for ProxyGrpcService {
+    async fn propose(
+        &self,
+        request: Request<curppb::CurpProposeRequest>,
+    ) -> Result<Response<curppb::CurpProposeResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            CurpClient::new(ch)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .propose(r)
+                .await
+        })
+        .await
+    }
+
+    async fn wait_synced(
+        &self,
+        request: Request<curppb::CurpWaitSyncedRequest>,
+    ) -> Result<Response<curppb::CurpWaitSyncedResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            CurpClient::new(ch)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .wait_synced(r)
+                .await
+        })
+        .await
+    }
+
+    async fn fetch_cluster(
+        &self,
+        request: Request<curppb::FetchClusterRequest>,
+    ) -> Result<Response<curppb::FetchClusterResponse>, Status> {
+        self.forward_unary(request, false, true, |ch, r| async move {
+            CurpClient::new(ch).fetch_cluster(r).await
+        })
+        .await
+    }
+}
+
+#[tonic::async_trait]
+impl Health for ProxyGrpcService {
+    type WatchStream =
+        Pin<Box<dyn Stream<Item = Result<healthpb::HealthCheckResponse, Status>> + Send>>;
+
+    async fn check(
+        &self,
+        request: Request<healthpb::HealthCheckRequest>,
+    ) -> Result<Response<healthpb::HealthCheckResponse>, Status> {
+        self.forward_unary(request, false, true, |ch, r| async move {
+            HealthClient::new(ch).check(r).await
+        })
+        .await
+    }
+
+    async fn watch(
+        &self,
+        request: Request<healthpb::HealthCheckRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let tok = self.resolve_token(&request, false)?;
+        let msg = request.into_inner();
+        let resp = self
+            .engine
+            .call_with_failover(true, |m| {
+                let r = with_token(msg.clone(), tok.as_deref());
+                async move { HealthClient::new(m.channel).watch(r).await }
+            })
+            .await?;
+        Ok(Response::new(Box::pin(resp.into_inner())))
+    }
+}
+
+#[tonic::async_trait]
+impl Lock for ProxyGrpcService {
+    async fn lock(
+        &self,
+        request: Request<v3lockpb::LockRequest>,
+    ) -> Result<Response<v3lockpb::LockResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            LockClient::new(ch)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .lock(r)
+                .await
+        })
+        .await
+    }
+
+    async fn unlock(
+        &self,
+        request: Request<v3lockpb::UnlockRequest>,
+    ) -> Result<Response<v3lockpb::UnlockResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            LockClient::new(ch)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .unlock(r)
+                .await
+        })
+        .await
+    }
+}
+
+#[tonic::async_trait]
+impl Election for ProxyGrpcService {
+    type ObserveStream =
+        Pin<Box<dyn Stream<Item = Result<v3electionpb::LeaderResponse, Status>> + Send>>;
+
+    async fn campaign(
+        &self,
+        request: Request<v3electionpb::CampaignRequest>,
+    ) -> Result<Response<v3electionpb::CampaignResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            ElectionClient::new(ch)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .campaign(r)
+                .await
+        })
+        .await
+    }
+
+    async fn proclaim(
+        &self,
+        request: Request<v3electionpb::ProclaimRequest>,
+    ) -> Result<Response<v3electionpb::ProclaimResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            ElectionClient::new(ch)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .proclaim(r)
+                .await
+        })
+        .await
+    }
+
+    async fn leader(
+        &self,
+        request: Request<v3electionpb::LeaderRequest>,
+    ) -> Result<Response<v3electionpb::LeaderResponse>, Status> {
+        self.forward_unary(request, false, true, |ch, r| async move {
+            ElectionClient::new(ch)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .leader(r)
+                .await
+        })
+        .await
+    }
+
+    async fn observe(
+        &self,
+        request: Request<v3electionpb::LeaderRequest>,
+    ) -> Result<Response<Self::ObserveStream>, Status> {
+        let tok = self.resolve_token(&request, false)?;
+        let msg = request.into_inner();
+        let resp = self
+            .engine
+            .call_with_failover(false, |m| {
+                let r = with_token(msg.clone(), tok.as_deref());
+                async move {
+                    ElectionClient::new(m.channel)
+                        .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                        .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+                        .observe(r)
+                        .await
+                }
+            })
+            .await?;
+        Ok(Response::new(Box::pin(resp.into_inner())))
+    }
+
+    async fn resign(
+        &self,
+        request: Request<v3electionpb::ResignRequest>,
+    ) -> Result<Response<v3electionpb::ResignResponse>, Status> {
+        self.forward_unary(request, false, false, |ch, r| async move {
+            ElectionClient::new(ch)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .resign(r)
+                .await
+        })
+        .await
+    }
+}
+
+fn build_proxy_routes(svc: ProxyGrpcService) -> Routes {
+    let mut builder = Routes::builder();
+    builder
+        .add_service(
+            KvServer::new(svc.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        )
+        .add_service(
+            WatchServer::new(svc.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        )
+        .add_service(
+            LeaseServer::new(svc.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        )
+        .add_service(
+            MaintenanceServer::new(svc.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        )
+        .add_service(
+            ClusterServer::new(svc.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        )
+        .add_service(
+            AuthServer::new(svc.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        )
+        .add_service(
+            CurpServer::new(svc.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        )
+        .add_service(
+            HealthServer::new(svc.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        )
+        .add_service(
+            LockServer::new(svc.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        )
+        .add_service(
+            ElectionServer::new(svc)
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
+                .max_encoding_message_size(MAX_FORWARD_MSG_BYTES),
+        );
+    builder.routes()
 }
 
 fn map_wait_synced_result(
@@ -1153,39 +1773,6 @@ fn with_token<T>(msg: T, token: Option<&str>) -> Request<T> {
     req
 }
 
-fn encode_proto<M: Message>(msg: &M) -> Result<Bytes, Status> {
-    let mut out = BytesMut::with_capacity(msg.encoded_len());
-    msg.encode(&mut out)
-        .map_err(|e| Status::internal(e.to_string()))?;
-    Ok(out.freeze())
-}
-
-fn extract_host(uri: &str) -> String {
-    let stripped = uri
-        .strip_prefix("https://")
-        .or_else(|| uri.strip_prefix("http://"))
-        .unwrap_or(uri);
-    let host_port = stripped.split('/').next().unwrap_or(stripped);
-    if let Some(bracket_end) = host_port.find(']') {
-        host_port[1..bracket_end].to_string()
-    } else {
-        host_port
-            .split(':')
-            .next()
-            .unwrap_or("localhost")
-            .to_string()
-    }
-}
-
-struct ProxyStream {
-    method: RpcMethod,
-    auth_token: Option<Arc<str>>,
-    header_buf: Vec<u8>,
-    data_buf: BytesMut,
-    stream_in_tx: Option<mpsc::Sender<Bytes>>,
-    recv_unacked: u32,
-}
-
 /// Runs the `kvox proxy` HTTP/2 gRPC & HTTP/1.1 health/metrics server until `shutdown` fires.
 pub async fn run_proxy(
     cfg: ProxyConfig,
@@ -1199,18 +1786,24 @@ pub async fn run_proxy(
     )
     .map_err(|e| format!("invalid proxy TLS config: {e}"))?;
 
-    spawn_tls_hot_reloader(
+    let engine = ProxyEngine::connect(&cfg).await?;
+    engine.spawn_topology_refresher(cfg.topology_refresh_ms, shutdown.clone());
+
+    let reload_eng = Arc::clone(&engine);
+    let on_backend_reload: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        reload_eng.on_backend_tls_reloaded();
+    });
+    spawn_tls_hot_reloader_with_backend(
         tls_acceptor.clone(),
         None,
         None,
+        engine.backend_tls_reloader(),
         Duration::from_secs(cfg.tls_reload_interval_secs),
         None,
+        Some(on_backend_reload),
         None,
         shutdown.clone(),
     );
-
-    let engine = ProxyEngine::connect(&cfg).await?;
-    engine.spawn_topology_refresher(cfg.topology_refresh_ms, shutdown.clone());
 
     if let Some(maddr) = cfg.metrics_addr {
         let eng = Arc::clone(&engine);
@@ -1220,7 +1813,6 @@ pub async fn run_proxy(
         });
     }
 
-    let listener = TcpListener::bind(cfg.listen_addr).await?;
     tracing::info!(
         listen_addr = %cfg.listen_addr,
         members = engine.member_count(),
@@ -1228,48 +1820,82 @@ pub async fn run_proxy(
         curp_enabled = !cfg.disable_curp,
         inbound_tls = tls_acceptor.is_some(),
         backend_tls = cfg.backend_tls.is_configured(),
-        "kvox CURP 1-RTT transparent proxy listening"
+        "kvox proxy listening (hyper/h2/tonic)"
     );
 
-    let mut sd = shutdown;
-    loop {
-        tokio::select! {
-            _ = sd.changed() => {
-                if *sd.borrow() {
-                    break;
-                }
-            }
-            accepted = listener.accept() => {
-                let (stream, remote) = match accepted {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "proxy TCP accept error");
-                        continue;
-                    }
-                };
-                let _ = stream.set_nodelay(true);
-                let eng = Arc::clone(&engine);
-                let conn_sd = sd.clone();
-                let acc = tls_acceptor.as_ref().map(|r| r.current());
-                tokio::spawn(async move {
-                    if let Some(acceptor) = acc {
-                        match acceptor.accept(stream).await {
-                            Ok(tls_stream) => {
-                                if let Err(e) = handle_proxy_connection(tls_stream, eng, conn_sd).await {
-                                    tracing::debug!(%remote, error = %e, "proxy TLS connection ended");
-                                }
-                            }
-                            Err(e) => {
-                                tracing::debug!(%remote, error = %e, "proxy TLS handshake failed");
-                            }
-                        }
-                    } else if let Err(e) = handle_proxy_connection(stream, eng, conn_sd).await {
-                        tracing::debug!(%remote, error = %e, "proxy connection ended");
-                    }
-                });
+    let probe_eng = Arc::clone(&engine);
+    let http_probe: HttpProbeFn = Arc::new(move |path: &str| {
+        match path {
+        "/health" => {
+            if probe_eng.leader_id() != 0 {
+                (
+                    StatusCode::OK,
+                    "application/json",
+                    "{\"health\":\"true\",\"reason\":\"\"}\n".to_string(),
+                )
+            } else {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "application/json",
+                    "{\"health\":\"false\",\"reason\":\"no leader\"}\n".to_string(),
+                )
             }
         }
+        "/livez" => (StatusCode::OK, "text/plain", "ok\n".to_string()),
+        "/readyz" => {
+            if probe_eng.leader_id() != 0 {
+                (StatusCode::OK, "text/plain", "ok\n".to_string())
+            } else {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "text/plain",
+                    "not ready\n".to_string(),
+                )
+            }
+        }
+        "/version" => (
+            StatusCode::OK,
+            "application/json",
+            format!(
+                "{{\"etcdserver\":\"{ETCD_COMPAT_VERSION}\",\"etcdcluster\":\"3.7.0\",\"storage\":\"3.7.0\"}}\n"
+            ),
+        ),
+        "/metrics" => (
+            StatusCode::OK,
+            "text/plain; version=0.0.4",
+            probe_eng
+                .metrics
+                .render_prometheus(probe_eng.leader_id(), probe_eng.member_count()),
+        ),
+        _ => (
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            "404 page not found\n".to_string(),
+        ),
     }
+    });
+
+    let leader_eng = Arc::clone(&engine);
+    let has_leader: Arc<dyn Fn() -> bool + Send + Sync> =
+        Arc::new(move || leader_eng.leader_id() != 0);
+
+    let routes = build_proxy_routes(ProxyGrpcService::new(engine));
+    serve_hyper_grpc(
+        cfg.listen_addr,
+        routes,
+        http_probe,
+        tls_acceptor,
+        cfg.client_tls.client_cert_auth,
+        2048,
+        None,
+        Some(has_leader),
+        None,
+        None,
+        None,
+        MAX_FORWARD_MSG_BYTES,
+        shutdown,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1294,8 +1920,8 @@ async fn serve_proxy_metrics_http(
                 let eng = Arc::clone(&engine);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
-                    let n = match stream.read(&mut buf).await {
-                        Ok(n) if n > 0 => n,
+                    let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => n,
                         _ => return,
                     };
                     let req = String::from_utf8_lossy(&buf[..n]);
@@ -1325,827 +1951,6 @@ async fn serve_proxy_metrics_http(
     }
 }
 
-async fn handle_proxy_http1<S: AsyncRead + AsyncWrite + Unpin>(
-    mut tcp: S,
-    first4: [u8; 4],
-    engine: &ProxyEngine,
-) -> std::io::Result<()> {
-    let mut buf = Vec::with_capacity(1024);
-    buf.extend_from_slice(&first4);
-    let mut tmp = [0u8; 1024];
-    let n = tokio::time::timeout(Duration::from_millis(500), tcp.read(&mut tmp))
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or(0);
-    buf.extend_from_slice(&tmp[..n]);
-    let req = String::from_utf8_lossy(&buf);
-    let path = req
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
-    let path_clean = path.split('?').next().unwrap_or(path);
-    let (status, ct, body) = match path_clean {
-        "/health" => {
-            if engine.leader_id() != 0 {
-                ("200 OK", "application/json", "{\"health\":\"true\",\"reason\":\"\"}\n".to_string())
-            } else {
-                ("503 Service Unavailable", "application/json", "{\"health\":\"false\",\"reason\":\"no leader\"}\n".to_string())
-            }
-        }
-        "/livez" | "/readyz" => ("200 OK", "text/plain", "ok\n".to_string()),
-        "/version" => (
-            "200 OK",
-            "application/json",
-            format!("{{\"etcdserver\":\"{ETCD_COMPAT_VERSION}\",\"etcdcluster\":\"3.7.0\",\"storage\":\"3.7.0\"}}\n"),
-        ),
-        "/metrics" => (
-            "200 OK",
-            "text/plain; version=0.0.4",
-            engine
-                .metrics
-                .render_prometheus(engine.leader_id(), engine.member_count()),
-        ),
-        _ => ("404 Not Found", "text/plain", "404 page not found\n".to_string()),
-    };
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = tcp.write_all(resp.as_bytes()).await;
-    let _ = tcp.flush().await;
-    let _ = tcp.shutdown().await;
-    Ok(())
-}
-
-async fn handle_proxy_connection<S: AsyncRead + AsyncWrite + Unpin>(
-    mut tcp: S,
-    engine: Arc<ProxyEngine>,
-    mut shutdown: tokio_watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    let mut first4 = [0u8; 4];
-    tcp.read_exact(&mut first4).await?;
-    if &first4 != b"PRI " {
-        return handle_proxy_http1(tcp, first4, &engine).await;
-    }
-    let mut rest_preface = [0u8; 20];
-    tcp.read_exact(&mut rest_preface).await?;
-    if rest_preface != CLIENT_PREFACE[4..] {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid HTTP/2 client preface",
-        ));
-    }
-
-    let mut read_buf = BytesMut::with_capacity(128 * 1024);
-    let mut write_buf = BytesMut::with_capacity(128 * 1024);
-    let mut hpack = HpackDecoder::new(4096);
-    let mut streams: FxHashMap<u32, ProxyStream> = FxHashMap::default();
-    let mut flow = H2FlowState::new();
-    let mut conn_recv_unacked: u32 = 0;
-
-    let (out_tx, mut out_rx) = mpsc::channel::<ConnOut>(1024);
-
-    write_server_settings(&mut write_buf);
-    write_window_update(&mut write_buf, 0, CONN_WINDOW_INC);
-    tcp.write_all(&write_buf).await?;
-    tcp.flush().await?;
-    write_buf.clear();
-
-    loop {
-        tokio::select! {
-            biased;
-
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    write_goaway(&mut write_buf, 0, 0);
-                    let _ = tcp.write_all(&write_buf).await;
-                    break;
-                }
-            }
-
-            Some(msg) = out_rx.recv() => {
-                encode_conn_out(msg, &mut flow, &mut write_buf);
-                for _ in 0..512 {
-                    match out_rx.try_recv() {
-                        Ok(m) => encode_conn_out(m, &mut flow, &mut write_buf),
-                        Err(_) => break,
-                    }
-                    if write_buf.len() >= 256 * 1024 {
-                        break;
-                    }
-                }
-                if !write_buf.is_empty() || flow.has_sendable_pending() {
-                    flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
-                }
-                if flow.pending_bytes() > MAX_CONN_PENDING_OUT_BYTES {
-                    write_goaway(&mut write_buf, 0, 0x0b);
-                    let _ = tcp.write_all(&write_buf).await;
-                    let _ = tcp.flush().await;
-                    return Ok(());
-                }
-            }
-
-            read_res = tcp.read_buf(&mut read_buf) => {
-                let n = read_res?;
-                if n == 0 {
-                    break;
-                }
-
-                while read_buf.len() >= 9 {
-                    let frame_len = ((read_buf[0] as usize) << 16)
-                        | ((read_buf[1] as usize) << 8)
-                        | (read_buf[2] as usize);
-                    if read_buf.len() < 9 + frame_len {
-                        break;
-                    }
-                    let frame_type = read_buf[3];
-                    let flags = read_buf[4];
-                    let stream_id = u32::from_be_bytes([
-                        read_buf[5] & 0x7f,
-                        read_buf[6],
-                        read_buf[7],
-                        read_buf[8],
-                    ]);
-                    read_buf.advance(9);
-                    let payload = read_buf.split_to(frame_len);
-
-                    match frame_type {
-                        FRAME_SETTINGS if (flags & FLAG_ACK) == 0 => {
-                            let mut pos = 0;
-                            while pos + 6 <= payload.len() {
-                                let id = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
-                                let val = u32::from_be_bytes([
-                                    payload[pos + 2],
-                                    payload[pos + 3],
-                                    payload[pos + 4],
-                                    payload[pos + 5],
-                                ]);
-                                if id == 0x04 {
-                                    flow.on_peer_initial_window(val as i64);
-                                } else if id == 0x05 && (16_384..=16_777_215).contains(&val) {
-                                    flow.peer_max_frame_size = val as usize;
-                                }
-                                pos += 6;
-                            }
-                            write_settings_ack(&mut write_buf);
-                            flow.flush_pending(&mut write_buf);
-                        }
-                        FRAME_PING if (flags & FLAG_ACK) == 0 && payload.len() == 8 => {
-                            write_frame_header(&mut write_buf, 8, FRAME_PING, FLAG_ACK, 0);
-                            write_buf.put_slice(&payload);
-                        }
-                        FRAME_WINDOW_UPDATE if payload.len() == 4 => {
-                            let inc = u32::from_be_bytes([
-                                payload[0] & 0x7f,
-                                payload[1],
-                                payload[2],
-                                payload[3],
-                            ]);
-                            if inc > 0 {
-                                flow.on_window_update(stream_id, inc);
-                                flow.flush_pending(&mut write_buf);
-                            }
-                        }
-                        FRAME_SETTINGS | FRAME_PING | FRAME_WINDOW_UPDATE | FRAME_PRIORITY => {}
-                        FRAME_GOAWAY => return Ok(()),
-                        FRAME_RST_STREAM => {
-                            streams.remove(&stream_id);
-                            flow.on_stream_reset(stream_id);
-                        }
-                        FRAME_HEADERS => {
-                            let frag = strip_header_padding_and_priority(&payload, flags)?;
-                            let end_headers = (flags & FLAG_END_HEADERS) != 0;
-                            let end_stream = (flags & FLAG_END_STREAM) != 0;
-                            if end_headers {
-                                // Always capture auth token so proxy transparently forwards tokens!
-                                let (method, auth_token) = hpack
-                                    .decode_headers(frag, true)
-                                    .map_err(|e| {
-                                        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
-                                    })?;
-                                if method.is_streaming() {
-                                    let st = start_proxy_streaming(
-                                        stream_id,
-                                        method,
-                                        auth_token,
-                                        &engine,
-                                        out_tx.clone(),
-                                    );
-                                    streams.insert(stream_id, st);
-                                    if end_stream {
-                                        if let Some(s) = streams.get_mut(&stream_id) {
-                                            s.stream_in_tx = None;
-                                        }
-                                    }
-                                } else if method.is_http_get() {
-                                    write_proxy_h2_http_get(
-                                        &mut write_buf,
-                                        stream_id,
-                                        method,
-                                        &engine,
-                                    );
-                                } else if end_stream {
-                                    dispatch_proxy_unary(
-                                        stream_id,
-                                        method,
-                                        auth_token,
-                                        Bytes::new(),
-                                        &engine,
-                                        &out_tx,
-                                        &mut write_buf,
-                                    );
-                                } else {
-                                    streams.insert(
-                                        stream_id,
-                                        ProxyStream {
-                                            method,
-                                            auth_token,
-                                            header_buf: Vec::new(),
-                                            data_buf: BytesMut::new(),
-                                            stream_in_tx: None,
-                                            recv_unacked: 0,
-                                        },
-                                    );
-                                }
-                            } else {
-                                let mut hb = Vec::with_capacity(frag.len());
-                                hb.extend_from_slice(frag);
-                                streams.insert(
-                                    stream_id,
-                                    ProxyStream {
-                                        method: RpcMethod::Unknown,
-                                        auth_token: None,
-                                        header_buf: hb,
-                                        data_buf: BytesMut::new(),
-                                        stream_in_tx: None,
-                                        recv_unacked: 0,
-                                    },
-                                );
-                            }
-                        }
-                        FRAME_CONTINUATION => {
-                            let end_headers = (flags & FLAG_END_HEADERS) != 0;
-                            if let Some(st) = streams.get_mut(&stream_id) {
-                                st.header_buf.extend_from_slice(&payload);
-                                if end_headers {
-                                    let (method, auth_token) = hpack
-                                        .decode_headers(&st.header_buf, true)
-                                        .map_err(|e| {
-                                            std::io::Error::new(
-                                                std::io::ErrorKind::InvalidData,
-                                                e,
-                                            )
-                                        })?;
-                                    st.header_buf.clear();
-                                    st.method = method;
-                                    st.auth_token = auth_token.clone();
-                                    if method.is_streaming() {
-                                        *st = start_proxy_streaming(
-                                            stream_id,
-                                            method,
-                                            auth_token,
-                                            &engine,
-                                            out_tx.clone(),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        FRAME_DATA => {
-                            let raw_len = payload.len() as u32;
-                            conn_recv_unacked = conn_recv_unacked.saturating_add(raw_len);
-                            if conn_recv_unacked >= 4 * 1024 * 1024 {
-                                write_window_update(&mut write_buf, 0, conn_recv_unacked);
-                                conn_recv_unacked = 0;
-                            }
-                            let data_slice = strip_data_padding(&payload, flags)?;
-                            let end_stream = (flags & FLAG_END_STREAM) != 0;
-                            if let Some(mut st) = streams.remove(&stream_id) {
-                                if st.method.is_streaming() {
-                                    st.data_buf.extend_from_slice(data_slice);
-                                    st.recv_unacked = st.recv_unacked.saturating_add(raw_len);
-                                    if st.recv_unacked >= 2 * 1024 * 1024 {
-                                        write_window_update(
-                                            &mut write_buf,
-                                            stream_id,
-                                            st.recv_unacked,
-                                        );
-                                        st.recv_unacked = 0;
-                                    }
-                                    while st.data_buf.len() >= 5 {
-                                        let msg_len = u32::from_be_bytes([
-                                            st.data_buf[1],
-                                            st.data_buf[2],
-                                            st.data_buf[3],
-                                            st.data_buf[4],
-                                        ]) as usize;
-                                        if st.data_buf.len() < 5 + msg_len {
-                                            break;
-                                        }
-                                        st.data_buf.advance(5);
-                                        let msg = st.data_buf.split_to(msg_len).freeze();
-                                        if let Some(ref tx) = st.stream_in_tx {
-                                            let _ = tx.try_send(msg);
-                                        }
-                                    }
-                                    if end_stream {
-                                        st.stream_in_tx = None;
-                                    } else {
-                                        streams.insert(stream_id, st);
-                                    }
-                                } else if end_stream {
-                                    let body_bytes = if st.data_buf.is_empty() {
-                                        extract_grpc_payload_slice(data_slice)
-                                            .map(Bytes::copy_from_slice)
-                                            .unwrap_or_default()
-                                    } else {
-                                        st.data_buf.extend_from_slice(data_slice);
-                                        extract_grpc_payload_owned(st.data_buf)
-                                    };
-                                    dispatch_proxy_unary(
-                                        stream_id,
-                                        st.method,
-                                        st.auth_token,
-                                        body_bytes,
-                                        &engine,
-                                        &out_tx,
-                                        &mut write_buf,
-                                    );
-                                } else {
-                                    st.data_buf.extend_from_slice(data_slice);
-                                    st.recv_unacked = st.recv_unacked.saturating_add(raw_len);
-                                    if st.recv_unacked >= 2 * 1024 * 1024 {
-                                        write_window_update(
-                                            &mut write_buf,
-                                            stream_id,
-                                            st.recv_unacked,
-                                        );
-                                        st.recv_unacked = 0;
-                                    }
-                                    streams.insert(stream_id, st);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                while let Ok(m) = out_rx.try_recv() {
-                    encode_conn_out(m, &mut flow, &mut write_buf);
-                    if write_buf.len() >= 256 * 1024 {
-                        break;
-                    }
-                }
-                if flow.has_pending() && write_buf.len() < 256 * 1024 {
-                    flow.flush_pending(&mut write_buf);
-                }
-                if !write_buf.is_empty() || flow.has_sendable_pending() {
-                    flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
-                }
-                if flow.pending_bytes() > MAX_CONN_PENDING_OUT_BYTES {
-                    write_goaway(&mut write_buf, 0, 0x0b);
-                    let _ = tcp.write_all(&write_buf).await;
-                    let _ = tcp.flush().await;
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn dispatch_proxy_unary(
-    stream_id: u32,
-    method: RpcMethod,
-    auth_token: Option<Arc<str>>,
-    body: Bytes,
-    engine: &Arc<ProxyEngine>,
-    out_tx: &mpsc::Sender<ConnOut>,
-    write_buf: &mut BytesMut,
-) {
-    if method == RpcMethod::Unknown {
-        write_unary_error(write_buf, stream_id, 12, "unimplemented method");
-        return;
-    }
-    let eng = Arc::clone(engine);
-    let tx = out_tx.clone();
-    tokio::spawn(async move {
-        match eng.handle_unary(method, auth_token.as_deref(), body).await {
-            Ok(proto_bytes) => {
-                let _ = tx
-                    .send(ConnOut::UnaryOk {
-                        stream_id,
-                        proto_bytes,
-                    })
-                    .await;
-            }
-            Err(st) => {
-                let _ = tx
-                    .send(ConnOut::UnaryErr {
-                        stream_id,
-                        code: st.code() as u32,
-                        message: st.message().to_string(),
-                    })
-                    .await;
-            }
-        }
-    });
-}
-
-fn start_proxy_streaming(
-    stream_id: u32,
-    method: RpcMethod,
-    auth_token: Option<Arc<str>>,
-    engine: &Arc<ProxyEngine>,
-    out_tx: mpsc::Sender<ConnOut>,
-) -> ProxyStream {
-    let (in_tx, mut in_rx) = mpsc::channel::<Bytes>(256);
-    let eng = Arc::clone(engine);
-    eng.metrics
-        .forwarded_stream_total
-        .fetch_add(1, Ordering::Relaxed);
-
-    match method {
-        RpcMethod::Watch => {
-            let tok = auth_token.clone();
-            tokio::spawn(async move {
-                if out_tx
-                    .send(ConnOut::StreamHeaders { stream_id })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let member = match eng.pick_nearest_or_rr() {
-                    Ok(m) => m,
-                    Err(st) => {
-                        let _ = out_tx
-                            .send(ConnOut::StreamEnd {
-                                stream_id,
-                                code: st.code() as u32,
-                                message: st.message().to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                };
-                let (req_tx, req_rx) = mpsc::channel::<etcdserverpb::WatchRequest>(128);
-                let mut wc = WatchClient::new(member.channel)
-                    .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
-                    .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
-                let backend_stream = match wc
-                    .watch(with_token(ReceiverStream::new(req_rx), tok.as_deref()))
-                    .await
-                {
-                    Ok(r) => r.into_inner(),
-                    Err(st) => {
-                        let _ = out_tx
-                            .send(ConnOut::StreamEnd {
-                                stream_id,
-                                code: st.code() as u32,
-                                message: st.message().to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                };
-
-                let pump_in = tokio::spawn(async move {
-                    while let Some(raw) = in_rx.recv().await {
-                        let Ok(wreq) = etcdserverpb::WatchRequest::decode(raw) else {
-                            break;
-                        };
-                        if req_tx.send(wreq).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                let inflight = Arc::new(Semaphore::new(WATCH_STREAM_MAX_INFLIGHT));
-                let mut backend_stream = backend_stream;
-                let mut end_status: (u32, String) = (0, String::new());
-                while let Some(item) = backend_stream.next().await {
-                    match item {
-                        Ok(resp) => {
-                            let Ok(permit) = Arc::clone(&inflight).acquire_owned().await else {
-                                break;
-                            };
-                            let mut buf = BytesMut::with_capacity(resp.encoded_len());
-                            if resp.encode(&mut buf).is_ok()
-                                && out_tx
-                                    .send(ConnOut::StreamData {
-                                        stream_id,
-                                        proto_bytes: buf.freeze(),
-                                        permit: Some(permit),
-                                    })
-                                    .await
-                                    .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(st) => {
-                            end_status = (st.code() as u32, st.message().to_string());
-                            break;
-                        }
-                    }
-                }
-                pump_in.abort();
-                let _ = out_tx
-                    .send(ConnOut::StreamEnd {
-                        stream_id,
-                        code: end_status.0,
-                        message: end_status.1,
-                    })
-                    .await;
-            });
-        }
-        RpcMethod::LeaseKeepAlive => {
-            let tok = auth_token.clone();
-            tokio::spawn(async move {
-                if out_tx
-                    .send(ConnOut::StreamHeaders { stream_id })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let member = match eng.pick_leader() {
-                    Ok(m) => m,
-                    Err(st) => {
-                        let _ = out_tx
-                            .send(ConnOut::StreamEnd {
-                                stream_id,
-                                code: st.code() as u32,
-                                message: st.message().to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                };
-                let (req_tx, req_rx) = mpsc::channel::<etcdserverpb::LeaseKeepAliveRequest>(64);
-                let mut lc = LeaseClient::new(member.channel);
-                let mut backend_stream = match lc
-                    .lease_keep_alive(with_token(ReceiverStream::new(req_rx), tok.as_deref()))
-                    .await
-                {
-                    Ok(r) => r.into_inner(),
-                    Err(st) => {
-                        let _ = out_tx
-                            .send(ConnOut::StreamEnd {
-                                stream_id,
-                                code: st.code() as u32,
-                                message: st.message().to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                };
-                let pump_in = tokio::spawn(async move {
-                    while let Some(raw) = in_rx.recv().await {
-                        let Ok(req) = etcdserverpb::LeaseKeepAliveRequest::decode(raw) else {
-                            break;
-                        };
-                        if req_tx.send(req).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-                let mut end_status = (0u32, String::new());
-                while let Some(item) = backend_stream.next().await {
-                    match item {
-                        Ok(resp) => {
-                            let mut buf = BytesMut::with_capacity(resp.encoded_len());
-                            if resp.encode(&mut buf).is_ok()
-                                && out_tx
-                                    .send(ConnOut::StreamData {
-                                        stream_id,
-                                        proto_bytes: buf.freeze(),
-                                        permit: None,
-                                    })
-                                    .await
-                                    .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(st) => {
-                            end_status = (st.code() as u32, st.message().to_string());
-                            break;
-                        }
-                    }
-                }
-                pump_in.abort();
-                let _ = out_tx
-                    .send(ConnOut::StreamEnd {
-                        stream_id,
-                        code: end_status.0,
-                        message: end_status.1,
-                    })
-                    .await;
-            });
-        }
-        RpcMethod::KvRangeStream => {
-            let tok = auth_token.clone();
-            tokio::spawn(async move {
-                if out_tx
-                    .send(ConnOut::StreamHeaders { stream_id })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let Some(body) = in_rx.recv().await else {
-                    let _ = out_tx
-                        .send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: 3,
-                            message: "empty RangeStream request".into(),
-                        })
-                        .await;
-                    return;
-                };
-                match eng
-                    .handle_unary(RpcMethod::KvRange, tok.as_deref(), body)
-                    .await
-                {
-                    Ok(range_bytes) => {
-                        if let Ok(rr) = etcdserverpb::RangeResponse::decode(range_bytes) {
-                            let sr = etcdserverpb::RangeStreamResponse {
-                                range_response: Some(rr),
-                            };
-                            if let Ok(pb) = encode_proto(&sr) {
-                                let _ = out_tx
-                                    .send(ConnOut::StreamData {
-                                        stream_id,
-                                        proto_bytes: pb,
-                                        permit: None,
-                                    })
-                                    .await;
-                            }
-                        }
-                        let _ = out_tx
-                            .send(ConnOut::StreamEnd {
-                                stream_id,
-                                code: 0,
-                                message: String::new(),
-                            })
-                            .await;
-                    }
-                    Err(st) => {
-                        let _ = out_tx
-                            .send(ConnOut::StreamEnd {
-                                stream_id,
-                                code: st.code() as u32,
-                                message: st.message().to_string(),
-                            })
-                            .await;
-                    }
-                }
-            });
-        }
-        RpcMethod::MaintenanceSnapshot => {
-            let tok = auth_token.clone();
-            tokio::spawn(async move {
-                let _ = in_rx.recv().await;
-                if out_tx
-                    .send(ConnOut::StreamHeaders { stream_id })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let member = match eng.pick_leader() {
-                    Ok(m) => m,
-                    Err(st) => {
-                        let _ = out_tx
-                            .send(ConnOut::StreamEnd {
-                                stream_id,
-                                code: st.code() as u32,
-                                message: st.message().to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                };
-                let mut mc = MaintenanceClient::new(member.channel)
-                    .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
-                    .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
-                let mut stream = match mc
-                    .snapshot(with_token(etcdserverpb::SnapshotRequest {}, tok.as_deref()))
-                    .await
-                {
-                    Ok(r) => r.into_inner(),
-                    Err(st) => {
-                        let _ = out_tx
-                            .send(ConnOut::StreamEnd {
-                                stream_id,
-                                code: st.code() as u32,
-                                message: st.message().to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                };
-                let mut end_status = (0u32, String::new());
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(resp) => {
-                            if let Ok(pb) = encode_proto(&resp) {
-                                if out_tx
-                                    .send(ConnOut::StreamData {
-                                        stream_id,
-                                        proto_bytes: pb,
-                                        permit: None,
-                                    })
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(st) => {
-                            end_status = (st.code() as u32, st.message().to_string());
-                            break;
-                        }
-                    }
-                }
-                let _ = out_tx
-                    .send(ConnOut::StreamEnd {
-                        stream_id,
-                        code: end_status.0,
-                        message: end_status.1,
-                    })
-                    .await;
-            });
-        }
-        _ => {}
-    }
-
-    ProxyStream {
-        method,
-        auth_token,
-        header_buf: Vec::new(),
-        data_buf: BytesMut::new(),
-        stream_in_tx: Some(in_tx),
-        recv_unacked: 0,
-    }
-}
-
-fn write_proxy_h2_http_get(
-    dst: &mut BytesMut,
-    stream_id: u32,
-    method: RpcMethod,
-    engine: &ProxyEngine,
-) {
-    let (ok, body): (bool, Vec<u8>) = match method {
-        RpcMethod::HttpHealth => {
-            if engine.leader_id() != 0 {
-                (true, b"{\"health\":\"true\"}\n".to_vec())
-            } else {
-                (false, b"{\"health\":\"false\"}\n".to_vec())
-            }
-        }
-        RpcMethod::HttpVersion => (
-            true,
-            format!("{{\"etcdserver\":\"{ETCD_COMPAT_VERSION}\",\"etcdcluster\":\"3.7.0\"}}\n")
-                .into_bytes(),
-        ),
-        RpcMethod::HttpMetrics => (
-            true,
-            engine
-                .metrics
-                .render_prometheus(engine.leader_id(), engine.member_count())
-                .into_bytes(),
-        ),
-        _ => (false, b"{}\n".to_vec()),
-    };
-    let hdr = if ok {
-        HTTP_JSON_RESP_HEADERS
-    } else {
-        HTTP_503_JSON_HEADERS
-    };
-    write_frame_header(dst, hdr.len(), FRAME_HEADERS, FLAG_END_HEADERS, stream_id);
-    dst.put_slice(hdr);
-    let max_frame = 16_384usize;
-    let mut off = 0usize;
-    while off < body.len() {
-        let end = (off + max_frame).min(body.len());
-        let flags = if end == body.len() {
-            FLAG_END_STREAM
-        } else {
-            0
-        };
-        write_frame_header(dst, end - off, FRAME_DATA, flags, stream_id);
-        dst.put_slice(&body[off..end]);
-        off = end;
-    }
-}
-
 /// Parses optional comma-separated per-endpoint one-way WAN latencies in milliseconds.
 pub fn parse_wan_delays(raw: Option<&str>) -> Result<Vec<u64>, String> {
     let Some(s) = raw else {
@@ -2167,13 +1972,18 @@ mod tests {
     use crate::config::{PeerSpec, ServerConfig};
     use crate::h2grpc::serve_h2_grpc;
     use crate::node::KvoxNode;
+    use bytes::Bytes;
     use kvox_storage::SyncMode;
+
+    async fn free_addr() -> SocketAddr {
+        let s = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        s.local_addr().expect("local_addr")
+    }
 
     #[tokio::test]
     async fn test_proxy_curp_1rtt_put_delete_txn_watch_and_failover() {
         let tmp = tempfile::tempdir().expect("tempdir");
 
-        // Allocate 3 peer + 3 client ports + 1 proxy port.
         let mut peer_addrs = Vec::new();
         let mut client_addrs = Vec::new();
         for _ in 0..3 {
@@ -2192,8 +2002,8 @@ mod tests {
             .map(|i| PeerSpec {
                 id: (i + 1) as u64,
                 name: format!("pnode-{}", i + 1),
-                peer_addr: peer_addrs[i],
-                client_addr: client_addrs[i],
+                peer_addr: peer_addrs[i].into(),
+                client_addr: client_addrs[i].into(),
             })
             .collect();
 
@@ -2227,6 +2037,7 @@ mod tests {
                 client_tls: TlsConfig::default(),
                 peer_tls: TlsConfig::default(),
                 tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+                enable_curp: true,
                 ..ServerConfig::default()
             };
             let node = KvoxNode::start(cfg, sd_rx.clone()).expect("start node");
@@ -2239,7 +2050,6 @@ mod tests {
             nodes.push(node);
         }
 
-        // Wait for 3-node leader election.
         for _ in 0..100 {
             if nodes.iter().any(|n| n.is_leader()) {
                 break;
@@ -2248,10 +2058,10 @@ mod tests {
         }
         assert!(nodes.iter().any(|n| n.is_leader()));
 
-        // Start kvox proxy!
         let pcfg = ProxyConfig {
             listen_addr: proxy_addr,
             endpoints: client_addrs.iter().map(|a| format!("http://{a}")).collect(),
+            disable_curp: false,
             ..Default::default()
         };
         let p_sd = sd_rx.clone();
@@ -2259,7 +2069,6 @@ mod tests {
             let _ = run_proxy(pcfg, p_sd).await;
         });
 
-        // Connect standard unmodified tonic etcd v3 client directly to kvox proxy!
         let ch = {
             let mut connected = None;
             for _ in 0..50 {
@@ -2280,7 +2089,6 @@ mod tests {
         let mut wc = WatchClient::new(ch.clone());
         let mut mc = MaintenanceClient::new(ch.clone());
 
-        // 1. Start Watch via proxy!
         let (w_tx, w_rx) = mpsc::channel(8);
         w_tx.send(etcdserverpb::WatchRequest {
             request_union: Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(
@@ -2301,7 +2109,6 @@ mod tests {
         let created = wstream.next().await.expect("msg").expect("created");
         assert!(created.created);
 
-        // 2. Put via proxy (CURP 1-RTT Fast Path!) + linearizable Get!
         kv.put(etcdserverpb::PutRequest {
             key: Bytes::from_static(b"px/k1"),
             value: Bytes::from_static(b"v1"),
@@ -2321,7 +2128,6 @@ mod tests {
         assert_eq!(got.kvs.len(), 1);
         assert_eq!(got.kvs[0].value.as_ref(), b"v1");
 
-        // 3. Verify Watch delivered Put event via proxy!
         let wev = tokio::time::timeout(Duration::from_secs(5), wstream.next())
             .await
             .expect("watch timeout")
@@ -2333,7 +2139,6 @@ mod tests {
             b"px/k1"
         );
 
-        // 4. CAS Txn via proxy (CURP 1-RTT)!
         let txn_resp = kv
             .txn(etcdserverpb::TxnRequest {
                 compare: vec![etcdserverpb::Compare {
@@ -2361,7 +2166,6 @@ mod tests {
             .into_inner();
         assert!(txn_resp.succeeded);
 
-        // 5. DeleteRange via proxy (CURP 1-RTT)!
         let del_resp = kv
             .delete_range(etcdserverpb::DeleteRangeRequest {
                 key: Bytes::from_static(b"px/k1"),
@@ -2372,7 +2176,6 @@ mod tests {
             .into_inner();
         assert_eq!(del_resp.deleted, 1);
 
-        // 6. Status via proxy + verify CURP fast path actually executed on cluster!
         let st = mc
             .status(etcdserverpb::StatusRequest {})
             .await
@@ -2395,5 +2198,431 @@ mod tests {
         for t in srv_tasks {
             let _ = t.await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_p0_proxy_curp_fast_quorum_uses_total_voters_not_reachable_subset() {
+        assert!(
+            ProxyConfig::default().disable_curp,
+            "ProxyConfig::default() must disable CURP fast path unless explicitly opted in"
+        );
+        assert_eq!(kvox_consensus::curp_fast_quorum(1), 1);
+        assert_eq!(kvox_consensus::curp_fast_quorum(2), 2);
+        assert_eq!(kvox_consensus::curp_fast_quorum(3), 3);
+        assert_eq!(kvox_consensus::curp_fast_quorum(5), 4);
+        assert_eq!(kvox_consensus::curp_fast_quorum(7), 6);
+
+        let peer_addrs = [free_addr().await, free_addr().await, free_addr().await];
+        let client_addrs = [free_addr().await, free_addr().await, free_addr().await];
+        let proxy_addr = free_addr().await;
+        let peers: Vec<PeerSpec> = (0..3)
+            .map(|i| PeerSpec {
+                id: (i + 1) as u64,
+                name: format!("q-kvox{}", i + 1),
+                peer_addr: peer_addrs[i].into(),
+                client_addr: client_addrs[i].into(),
+            })
+            .collect();
+
+        let (sd_all_tx, sd_all_rx) = tokio_watch::channel(false);
+        let (sd_n3_tx, sd_n3_rx) = tokio_watch::channel(false);
+        let mut dirs = Vec::new();
+        let mut nodes = Vec::new();
+        let mut srv_tasks = Vec::new();
+
+        for i in 0..3 {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cfg = ServerConfig {
+                node_id: (i + 1) as u64,
+                name: format!("q-kvox{}", i + 1),
+                cluster_id: 902,
+                listen_client_addr: client_addrs[i],
+                listen_peer_addr: peer_addrs[i],
+                data_dir: dir.path().to_path_buf(),
+                peers: peers.clone(),
+                wal_sync_mode: kvox_storage::SyncMode::None,
+                election_timeout_min_ms: 150,
+                election_timeout_max_ms: 300,
+                heartbeat_interval_ms: 30,
+                enable_curp: true,
+                ..ServerConfig::default()
+            };
+            let rx = if i == 2 {
+                sd_n3_rx.clone()
+            } else {
+                sd_all_rx.clone()
+            };
+            let node = KvoxNode::start(cfg, rx.clone()).expect("start node");
+            let srv_node = Arc::clone(&node);
+            let ca = client_addrs[i];
+            srv_tasks.push(tokio::spawn(async move {
+                let _ = serve_h2_grpc(ca, srv_node, None, rx).await;
+            }));
+            nodes.push(node);
+            dirs.push(dir);
+        }
+
+        for _ in 0..100 {
+            if nodes.iter().any(|n| n.is_leader()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(nodes.iter().any(|n| n.is_leader()));
+
+        let _ = sd_n3_tx.send(true);
+        let t3 = srv_tasks.pop().expect("t3");
+        let _ = t3.await;
+        drop(nodes.pop());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        for _ in 0..100 {
+            if nodes.iter().any(|n| n.is_leader()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(nodes.iter().any(|n| n.is_leader()));
+
+        let pcfg = ProxyConfig {
+            listen_addr: proxy_addr,
+            endpoints: vec![
+                format!("http://{}", client_addrs[0]),
+                format!("http://{}", client_addrs[1]),
+            ],
+            disable_curp: false,
+            ..Default::default()
+        };
+        let engine = ProxyEngine::connect(&pcfg).await.expect("connect proxy");
+        {
+            let topo = engine.snapshot_topo();
+            assert_eq!(
+                topo.total_voters, 3,
+                "total_voters must reflect all 3 cluster voters"
+            );
+            assert_eq!(
+                topo.members.len(),
+                2,
+                "only 2 voters are currently reachable"
+            );
+        }
+        let res = engine
+            .execute_curp_cmd(
+                curppb::curp_propose_request::Cmd::Put(etcdserverpb::PutRequest {
+                    key: Bytes::from_static(b"degraded-quorum-key"),
+                    value: Bytes::from_static(b"v"),
+                    ..Default::default()
+                }),
+                None,
+            )
+            .await
+            .expect("put must succeed via Raft slow path");
+        assert!(matches!(res, curppb::curp_propose_response::Result::Put(_)));
+        assert_eq!(
+            engine.metrics.curp_fast_path_total.load(Ordering::Relaxed),
+            0,
+            "proxy MUST NOT fast-commit on 2/3 reachable nodes when total_voters=3 requires fast_quorum=3!"
+        );
+        assert!(
+            engine.metrics.curp_slow_path_total.load(Ordering::Relaxed) >= 1,
+            "proxy must cleanly fall back to Raft slow path WaitSynced when 1/3 node is down"
+        );
+
+        let _ = sd_all_tx.send(true);
+        for t in srv_tasks {
+            let _ = t.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_p0_proxy_unauthenticated_client_cannot_inherit_backend_cert_cn() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_ssl = |args: &[&str]| {
+            let out = Command::new("openssl")
+                .args(args)
+                .output()
+                .expect("run openssl");
+            assert!(
+                out.status.success(),
+                "openssl failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let p = |path: &std::path::Path| path.to_str().expect("utf8").to_string();
+
+        let ca_key = dir.path().join("ca.key");
+        let ca_crt = dir.path().join("ca.crt");
+        let srv_key = dir.path().join("srv.key");
+        let srv_csr = dir.path().join("srv.csr");
+        let srv_crt = dir.path().join("srv.crt");
+        let root_key = dir.path().join("root.key");
+        let root_csr = dir.path().join("root.csr");
+        let root_crt = dir.path().join("root.crt");
+        let ext = dir.path().join("ext.cnf");
+        std::fs::write(
+            &ext,
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth\n",
+        )
+        .expect("write ext");
+
+        run_ssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            &p(&ca_key),
+            "-out",
+            &p(&ca_crt),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=proxy-test-ca",
+        ]);
+        for (key, csr, crt, subj) in [
+            (&srv_key, &srv_csr, &srv_crt, "/CN=127.0.0.1"),
+            (&root_key, &root_csr, &root_crt, "/CN=root"),
+        ] {
+            run_ssl(&[
+                "req",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                &p(key),
+                "-out",
+                &p(csr),
+                "-subj",
+                subj,
+            ]);
+            run_ssl(&[
+                "x509",
+                "-req",
+                "-in",
+                &p(csr),
+                "-CA",
+                &p(&ca_crt),
+                "-CAkey",
+                &p(&ca_key),
+                "-CAcreateserial",
+                "-out",
+                &p(crt),
+                "-days",
+                "1",
+                "-extfile",
+                &p(&ext),
+            ]);
+        }
+
+        let peer_addr = free_addr().await;
+        let client_addr = free_addr().await;
+        let proxy_addr = free_addr().await;
+        let (sd_tx, sd_rx) = tokio_watch::channel(false);
+
+        let backend_client_tls = TlsConfig {
+            cert_file: Some(srv_crt),
+            key_file: Some(srv_key),
+            trusted_ca_file: Some(ca_crt.clone()),
+            client_cert_auth: true,
+        };
+        let node_cfg = ServerConfig {
+            node_id: 1,
+            name: "n1".into(),
+            cluster_id: 1,
+            data_dir: dir.path().join("n1"),
+            listen_client_addr: client_addr,
+            listen_peer_addr: peer_addr,
+            advertise_client_urls: vec![format!("https://{client_addr}")],
+            advertise_peer_urls: vec![format!("http://{peer_addr}")],
+            peers: vec![PeerSpec {
+                id: 1,
+                name: "n1".into(),
+                peer_addr: peer_addr.into(),
+                client_addr: client_addr.into(),
+            }],
+            wal_sync_mode: kvox_storage::SyncMode::None,
+            wal_segment_size: 4 * 1024 * 1024,
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 30,
+            client_tls: backend_client_tls.clone(),
+            ..ServerConfig::default()
+        };
+        let node = KvoxNode::start(node_cfg, sd_rx.clone()).expect("start mTLS backend node");
+        let acc = ReloadableTlsAcceptor::new("test-client", backend_client_tls, &[b"h2"])
+            .expect("acceptor")
+            .expect("some acceptor");
+        let srv_node = Arc::clone(&node);
+        let srv_sd = sd_rx.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = serve_h2_grpc(client_addr, srv_node, Some(acc), srv_sd).await;
+        });
+
+        for _ in 0..100 {
+            if node.is_leader() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(node.is_leader());
+
+        let svc = crate::grpc::GrpcService::new(Arc::clone(&node));
+        use kvox_proto::etcdserverpb::auth_server::Auth as AuthTrait;
+        use kvox_proto::etcdserverpb::kv_server::Kv as KvTrait;
+        svc.user_add(Request::new(etcdserverpb::AuthUserAddRequest {
+            name: "root".into(),
+            password: "rootpass".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("add root");
+        svc.role_add(Request::new(etcdserverpb::AuthRoleAddRequest {
+            name: "root".into(),
+        }))
+        .await
+        .expect("add root role");
+        svc.user_grant_role(Request::new(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "root".into(),
+            role: "root".into(),
+        }))
+        .await
+        .expect("grant root");
+        svc.user_add(Request::new(etcdserverpb::AuthUserAddRequest {
+            name: "alice".into(),
+            password: "alicepass".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("add alice");
+        svc.role_add(Request::new(etcdserverpb::AuthRoleAddRequest {
+            name: "app-rw".into(),
+        }))
+        .await
+        .expect("add app-rw");
+        svc.role_grant_permission(Request::new(etcdserverpb::AuthRoleGrantPermissionRequest {
+            name: "app-rw".into(),
+            perm: Some(kvox_proto::authpb::Permission {
+                perm_type: kvox_proto::authpb::permission::Type::Readwrite as i32,
+                key: b"/app/".to_vec().into(),
+                range_end: b"/app0".to_vec().into(),
+            }),
+        }))
+        .await
+        .expect("grant /app/");
+        svc.user_grant_role(Request::new(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "alice".into(),
+            role: "app-rw".into(),
+        }))
+        .await
+        .expect("grant alice app-rw");
+        svc.put(Request::new(etcdserverpb::PutRequest {
+            key: Bytes::from_static(b"/secret/flag"),
+            value: Bytes::from_static(b"top-secret"),
+            ..Default::default()
+        }))
+        .await
+        .expect("seed secret");
+        svc.auth_enable(Request::new(etcdserverpb::AuthEnableRequest {}))
+            .await
+            .expect("enable auth");
+
+        let pcfg = ProxyConfig {
+            listen_addr: proxy_addr,
+            endpoints: vec![format!("https://{client_addr}")],
+            backend_tls: TlsConfig {
+                cert_file: Some(root_crt),
+                key_file: Some(root_key),
+                trusted_ca_file: Some(ca_crt),
+                client_cert_auth: false,
+            },
+            disable_curp: true,
+            ..Default::default()
+        };
+        let proxy_sd = sd_rx.clone();
+        let proxy_task = tokio::spawn(async move {
+            let _ = run_proxy(pcfg, proxy_sd).await;
+        });
+
+        let ch = loop {
+            match Endpoint::from_shared(format!("http://{proxy_addr}"))
+                .expect("uri")
+                .connect()
+                .await
+            {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+
+        let mut kvc = KvClient::new(ch.clone());
+        let unauth_range = kvc
+            .range(etcdserverpb::RangeRequest {
+                key: Bytes::from_static(b"/secret/flag"),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            unauth_range.is_err(),
+            "unauthenticated proxy client MUST NOT inherit backend-cert CN=root for Range!"
+        );
+        assert_eq!(unauth_range.unwrap_err().code(), Code::Unauthenticated);
+
+        let unauth_put = kvc
+            .put(etcdserverpb::PutRequest {
+                key: Bytes::from_static(b"/secret/pwn"),
+                value: Bytes::from_static(b"bad"),
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            unauth_put.is_err(),
+            "unauthenticated proxy client MUST NOT inherit backend-cert CN=root for Put!"
+        );
+
+        let mut ac = AuthClient::new(ch.clone());
+        let alice_tok = ac
+            .authenticate(etcdserverpb::AuthenticateRequest {
+                name: "alice".into(),
+                password: "alicepass".into(),
+            })
+            .await
+            .expect("alice authenticate via proxy")
+            .into_inner()
+            .token;
+
+        let ok_put = kvc
+            .put(with_token(
+                etcdserverpb::PutRequest {
+                    key: Bytes::from_static(b"/app/ok"),
+                    value: Bytes::from_static(b"yes"),
+                    ..Default::default()
+                },
+                Some(&alice_tok),
+            ))
+            .await;
+        assert!(ok_put.is_ok(), "alice token should write /app/ok");
+
+        let denied_secret = kvc
+            .range(with_token(
+                etcdserverpb::RangeRequest {
+                    key: Bytes::from_static(b"/secret/flag"),
+                    ..Default::default()
+                },
+                Some(&alice_tok),
+            ))
+            .await;
+        assert!(denied_secret.is_err());
+        assert_eq!(denied_secret.unwrap_err().code(), Code::PermissionDenied);
+
+        let _ = sd_tx.send(true);
+        let _ = proxy_task.await;
+        let _ = srv_task.await;
     }
 }

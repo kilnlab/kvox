@@ -5,6 +5,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "kvox.labels" . | nindent 4 }}
+    kvox.io/service: client
   {{- with .Values.service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}

@@ -71,7 +71,7 @@
   <line x1="500" y1="426" x2="474" y2="426" stroke="#0284c7" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arrCyan)"/>
   <rect x="504" y="332" width="240" height="60" rx="9" fill="#ffffff" stroke="#7dd3fc" stroke-width="1.1"/>
   <text x="516" y="352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">64-Shard Hot Point Cache</text>
-  <text x="516" y="370" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#475569">Seqlock O(1) ~950k QPS</text>
+  <text x="516" y="370" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#475569">Seqlock O(1) 313k–525k QPS</text>
   <text x="516" y="385.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#475569">Bounded to 20% RAM budget</text>
   <rect x="754" y="332" width="246" height="60" rx="9" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.1"/>
   <text x="766" y="352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Zero-Drop WatchHub</text>

@@ -84,6 +84,9 @@ pub enum StateMachineCommand {
     LeaseRevoke {
         id: i64,
     },
+    LeaseCheckpoint {
+        checkpoints: Vec<(i64, i64)>,
+    },
     Alarm {
         action: AlarmAction,
         member_id: u64,
@@ -246,35 +249,121 @@ impl TxnCmd {
         ops_cost(&self.success).max(ops_cost(&self.failure))
     }
 
+    /// Strictly parses a protobuf `TxnRequest` per etcd v3 semantics:
+    /// - Branches `Compare` by `c.target` FIRST (defaulting to 0 / empty bytes when unset).
+    /// - Rejects empty `RequestOp { request: None }` or unknown compare target/result codes.
+    pub fn try_from_proto(
+        req: etcdserverpb::TxnRequest,
+    ) -> std::result::Result<Self, &'static str> {
+        let mut compare = Vec::with_capacity(req.compare.len());
+        for c in req.compare {
+            if !(0..=3).contains(&c.result) {
+                return Err("etcdserver: invalid compare result");
+            }
+            let target = match c.target {
+                0 => {
+                    let v = match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::Version(v)) => v,
+                        _ => 0,
+                    };
+                    CompareTargetValue::Version(v)
+                }
+                1 => {
+                    let v = match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::CreateRevision(v)) => v,
+                        _ => 0,
+                    };
+                    CompareTargetValue::CreateRevision(v)
+                }
+                2 => {
+                    let v = match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::ModRevision(v)) => v,
+                        _ => 0,
+                    };
+                    CompareTargetValue::ModRevision(v)
+                }
+                3 => {
+                    let v = match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::Value(v)) => v,
+                        _ => Bytes::new(),
+                    };
+                    CompareTargetValue::Value(v)
+                }
+                4 => {
+                    let v = match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::Lease(v)) => v,
+                        _ => 0,
+                    };
+                    CompareTargetValue::Lease(v)
+                }
+                _ => return Err("etcdserver: invalid compare target"),
+            };
+            compare.push(CompareCmd {
+                op: CompareOp::from_i32(c.result),
+                key: c.key,
+                range_end: c.range_end,
+                target,
+            });
+        }
+
+        fn convert_ops(
+            ops: Vec<etcdserverpb::RequestOp>,
+        ) -> std::result::Result<Vec<TxnOp>, &'static str> {
+            let mut out = Vec::with_capacity(ops.len());
+            for op in ops {
+                match op.request {
+                    Some(etcdserverpb::request_op::Request::RequestRange(r)) => {
+                        out.push(TxnOp::Range(RangeCmd::from_proto(r)));
+                    }
+                    Some(etcdserverpb::request_op::Request::RequestPut(p)) => {
+                        out.push(TxnOp::Put(PutCmd::from_proto(p)));
+                    }
+                    Some(etcdserverpb::request_op::Request::RequestDeleteRange(d)) => {
+                        out.push(TxnOp::DeleteRange(DeleteRangeCmd::from_proto(d)));
+                    }
+                    Some(etcdserverpb::request_op::Request::RequestTxn(t)) => {
+                        out.push(TxnOp::Txn(TxnCmd::try_from_proto(t)?));
+                    }
+                    None => return Err("etcdserver: request op is empty"),
+                }
+            }
+            Ok(out)
+        }
+
+        Ok(Self {
+            compare,
+            success: convert_ops(req.success)?,
+            failure: convert_ops(req.failure)?,
+        })
+    }
+
     pub fn from_proto(req: etcdserverpb::TxnRequest) -> Self {
         let compare = req
             .compare
             .into_iter()
             .map(|c| {
-                let target = match c.target_union {
-                    Some(etcdserverpb::compare::TargetUnion::Version(v)) => {
-                        CompareTargetValue::Version(v)
-                    }
-                    Some(etcdserverpb::compare::TargetUnion::CreateRevision(v)) => {
-                        CompareTargetValue::CreateRevision(v)
-                    }
-                    Some(etcdserverpb::compare::TargetUnion::ModRevision(v)) => {
-                        CompareTargetValue::ModRevision(v)
-                    }
-                    Some(etcdserverpb::compare::TargetUnion::Value(v)) => {
-                        CompareTargetValue::Value(v)
-                    }
-                    Some(etcdserverpb::compare::TargetUnion::Lease(v)) => {
-                        CompareTargetValue::Lease(v)
-                    }
-                    None => match c.target {
-                        0 => CompareTargetValue::Version(0),
-                        1 => CompareTargetValue::CreateRevision(0),
-                        2 => CompareTargetValue::ModRevision(0),
-                        3 => CompareTargetValue::Value(Bytes::new()),
-                        4 => CompareTargetValue::Lease(0),
-                        _ => CompareTargetValue::Version(0),
-                    },
+                let target = match c.target {
+                    0 => CompareTargetValue::Version(match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::Version(v)) => v,
+                        _ => 0,
+                    }),
+                    1 => CompareTargetValue::CreateRevision(match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::CreateRevision(v)) => v,
+                        _ => 0,
+                    }),
+                    2 => CompareTargetValue::ModRevision(match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::ModRevision(v)) => v,
+                        _ => 0,
+                    }),
+                    3 => CompareTargetValue::Value(match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::Value(v)) => v,
+                        _ => Bytes::new(),
+                    }),
+                    4 => CompareTargetValue::Lease(match c.target_union {
+                        Some(etcdserverpb::compare::TargetUnion::Lease(v)) => v,
+                        _ => 0,
+                    }),
+                    _ => CompareTargetValue::Version(0),
                 };
                 CompareCmd {
                     op: CompareOp::from_i32(c.result),
@@ -285,7 +374,7 @@ impl TxnCmd {
             })
             .collect();
 
-        let convert_ops = |ops: Vec<etcdserverpb::RequestOp>| -> Vec<TxnOp> {
+        fn convert_ops(ops: Vec<etcdserverpb::RequestOp>) -> Vec<TxnOp> {
             ops.into_iter()
                 .filter_map(|op| match op.request? {
                     etcdserverpb::request_op::Request::RequestRange(r) => {
@@ -302,7 +391,7 @@ impl TxnCmd {
                     }
                 })
                 .collect()
-        };
+        }
 
         Self {
             compare,
@@ -325,6 +414,7 @@ impl StateMachineCommand {
             Self::Compact { .. }
             | Self::LeaseGrant { .. }
             | Self::LeaseRevoke { .. }
+            | Self::LeaseCheckpoint { .. }
             | Self::Alarm { .. }
             | Self::Auth(_) => {
                 out.push(KeyRange::all());
@@ -383,6 +473,14 @@ impl StateMachineCommand {
                 buf.put_u8(8);
                 encode_auth_cmd(a, buf);
             }
+            Self::LeaseCheckpoint { checkpoints } => {
+                buf.put_u8(9);
+                buf.put_u32_le(checkpoints.len() as u32);
+                for &(id, rem_ttl) in checkpoints {
+                    buf.put_i64_le(id);
+                    buf.put_i64_le(rem_ttl);
+                }
+            }
         }
     }
 
@@ -417,6 +515,20 @@ impl StateMachineCommand {
                 let cmd = decode_auth_cmd(&cur.data, &mut pos)?;
                 cur.pos = pos;
                 Ok(Self::Auth(cmd))
+            }
+            9 => {
+                let cnt = cur.get_u32()? as usize;
+                let rem = cur.data.len().saturating_sub(cur.pos);
+                if cnt > rem / 16 {
+                    return Err(MvccError::Codec("truncated LeaseCheckpoint entries".into()));
+                }
+                let mut checkpoints = Vec::with_capacity(cnt);
+                for _ in 0..cnt {
+                    let id = cur.get_i64()?;
+                    let rem_ttl = cur.get_i64()?;
+                    checkpoints.push((id, rem_ttl));
+                }
+                Ok(Self::LeaseCheckpoint { checkpoints })
             }
             other => Err(MvccError::Codec(format!("unknown command tag {other}"))),
         }
@@ -742,6 +854,9 @@ pub enum CommandResult {
         revision: i64,
     },
     LeaseRevoke {
+        revision: i64,
+    },
+    LeaseCheckpoint {
         revision: i64,
     },
     Alarm {

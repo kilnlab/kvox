@@ -8,8 +8,9 @@ pub(crate) mod paged;
 pub mod store;
 
 pub use auth::{
-    hash_password_with_salt, verify_password, AuthCommand, AuthIdentity, AuthPermType,
-    AuthPermission, AuthRole, AuthState, AuthUser,
+    complete_login, hash_password_with_salt, is_valid_hashed_password, verify_password,
+    AuthCommand, AuthIdentity, AuthPermType, AuthPermission, AuthRole, AuthState, AuthUser,
+    PreparedLogin,
 };
 pub use command::{
     AlarmAction, AlarmMember, AlarmType, ApplyOutput, CommandResult, CompareCmd, CompareOp,
@@ -19,6 +20,6 @@ pub use command::{
 pub use error::{MvccError, Result};
 pub use key_range::{prefix_end, KeyRange};
 pub use store::{
-    CapturedLocalSnapshot, EventKind, LeaseInfo, MvccConfig, MvccEvent, MvccStore,
-    PortableSnapMeta, SnapshotPointInTime, StoredKv,
+    CapturedLocalSnapshot, EventKind, KvSliceRef, LeaseInfo, MvccConfig, MvccEvent, MvccStore,
+    PortableSnapMeta, PortableSnapshotStreamWriter, SnapshotPointInTime, StagedRestore, StoredKv,
 };

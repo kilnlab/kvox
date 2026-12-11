@@ -24,4 +24,21 @@ pub mod kvox {
     }
 }
 
+pub mod grpc {
+    pub mod health {
+        pub mod v1 {
+            tonic::include_proto!("grpc.health.v1");
+        }
+    }
+}
+
+pub mod v3lockpb {
+    tonic::include_proto!("v3lockpb");
+}
+
+pub mod v3electionpb {
+    tonic::include_proto!("v3electionpb");
+}
+
+pub use grpc::health::v1 as healthpb;
 pub use kvox::curp as curppb;

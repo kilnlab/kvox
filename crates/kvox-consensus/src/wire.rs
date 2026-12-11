@@ -116,7 +116,7 @@ pub fn negotiate_handshake(
             local.min_version, local.max_version, remote.min_version, remote.max_version
         )));
     }
-    if local.cluster_id != 0 && remote.cluster_id != 0 && local.cluster_id != remote.cluster_id {
+    if local.cluster_id != 0 && remote.cluster_id != local.cluster_id {
         return Err(ConsensusError::Wire(format!(
             "peer cluster_id mismatch: local={}, remote={}",
             local.cluster_id, remote.cluster_id
@@ -337,6 +337,16 @@ pub fn encode_message(msg: &RaftMessage, dst: &mut BytesMut) {
             dst.put_u64_le(*match_index);
             dst.put_u64_le(*echo_send_ms);
         }
+        RaftMessage::AlarmReport {
+            from,
+            activate,
+            alarm,
+        } => {
+            dst.put_u8(13);
+            dst.put_u64_le(*from);
+            dst.put_u8(u8::from(*activate));
+            dst.put_u8(*alarm);
+        }
     }
 }
 
@@ -372,6 +382,140 @@ fn encode_spec_entry(s: &SpecEntry, dst: &mut BytesMut) {
     }
 }
 
+/// Zero-allocation decoder for fixed-size control/heartbeat frames directly from a borrowed
+/// receive buffer slice; falls back to exact-sized `Bytes` copy only for frames carrying
+/// variable payloads (`AppendEntriesReq` with entries, snapshots, etc.) so large receive slabs
+/// are never pinned in RAM.
+pub fn decode_message_slice(raw: &[u8]) -> Result<RaftMessage, ConsensusError> {
+    #[inline]
+    fn read_u8(buf: &[u8], pos: &mut usize) -> Result<u8, ConsensusError> {
+        let b = *buf
+            .get(*pos)
+            .ok_or_else(|| ConsensusError::Wire("unexpected eof".into()))?;
+        *pos += 1;
+        Ok(b)
+    }
+    #[inline]
+    fn read_u32(buf: &[u8], pos: &mut usize) -> Result<u32, ConsensusError> {
+        if buf.len().saturating_sub(*pos) < 4 {
+            return Err(ConsensusError::Wire("unexpected eof".into()));
+        }
+        let v = u32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+        *pos += 4;
+        Ok(v)
+    }
+    #[inline]
+    fn read_u64(buf: &[u8], pos: &mut usize) -> Result<u64, ConsensusError> {
+        if buf.len().saturating_sub(*pos) < 8 {
+            return Err(ConsensusError::Wire("unexpected eof".into()));
+        }
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&buf[*pos..*pos + 8]);
+        *pos += 8;
+        Ok(u64::from_le_bytes(arr))
+    }
+
+    let mut pos = 0usize;
+    let tag = read_u8(raw, &mut pos)?;
+    match tag {
+        1 => Ok(RaftMessage::PreVoteReq {
+            term: read_u64(raw, &mut pos)?,
+            candidate_id: read_u64(raw, &mut pos)?,
+            last_log_index: read_u64(raw, &mut pos)?,
+            last_log_term: read_u64(raw, &mut pos)?,
+        }),
+        2 => Ok(RaftMessage::PreVoteResp {
+            term: read_u64(raw, &mut pos)?,
+            from: read_u64(raw, &mut pos)?,
+            vote_granted: read_u8(raw, &mut pos)? != 0,
+        }),
+        3 => Ok(RaftMessage::RequestVoteReq {
+            term: read_u64(raw, &mut pos)?,
+            candidate_id: read_u64(raw, &mut pos)?,
+            last_log_index: read_u64(raw, &mut pos)?,
+            last_log_term: read_u64(raw, &mut pos)?,
+            is_leader_transfer: read_u8(raw, &mut pos)? != 0,
+        }),
+        5 => {
+            let term = read_u64(raw, &mut pos)?;
+            let leader_id = read_u64(raw, &mut pos)?;
+            let prev_log_index = read_u64(raw, &mut pos)?;
+            let prev_log_term = read_u64(raw, &mut pos)?;
+            let leader_commit = read_u64(raw, &mut pos)?;
+            let send_ms = read_u64(raw, &mut pos)?;
+            let read_round = read_u64(raw, &mut pos)?;
+            let n = read_u32(raw, &mut pos)?;
+            if n == 0 {
+                // Hot empty heartbeat / ReadIndex path: zero heap allocations!
+                return Ok(RaftMessage::AppendEntriesReq {
+                    term,
+                    leader_id,
+                    prev_log_index,
+                    prev_log_term,
+                    entries: Vec::new(),
+                    leader_commit,
+                    send_ms,
+                    read_round,
+                });
+            }
+            decode_message(Bytes::copy_from_slice(raw))
+        }
+        6 => {
+            let term = read_u64(raw, &mut pos)?;
+            let from = read_u64(raw, &mut pos)?;
+            let success = read_u8(raw, &mut pos)? != 0;
+            let match_index = read_u64(raw, &mut pos)?;
+            let conflict_term = read_u64(raw, &mut pos)?;
+            let conflict_index = read_u64(raw, &mut pos)?;
+            let echo_send_ms = read_u64(raw, &mut pos)?;
+            let echo_read_round = read_u64(raw, &mut pos)?;
+            let peer_clock_ms = if raw.len().saturating_sub(pos) >= 8 {
+                read_u64(raw, &mut pos)?
+            } else {
+                0
+            };
+            Ok(RaftMessage::AppendEntriesResp {
+                term,
+                from,
+                success,
+                match_index,
+                conflict_term,
+                conflict_index,
+                echo_send_ms,
+                echo_read_round,
+                peer_clock_ms,
+            })
+        }
+        8 => Ok(RaftMessage::InstallSnapshotResp {
+            term: read_u64(raw, &mut pos)?,
+            from: read_u64(raw, &mut pos)?,
+            success: read_u8(raw, &mut pos)? != 0,
+            match_index: read_u64(raw, &mut pos)?,
+            echo_send_ms: read_u64(raw, &mut pos)?,
+        }),
+        9 => Ok(RaftMessage::TimeoutNow {
+            term: read_u64(raw, &mut pos)?,
+            leader_id: read_u64(raw, &mut pos)?,
+        }),
+        12 => Ok(RaftMessage::InstallSnapshotChunkResp {
+            term: read_u64(raw, &mut pos)?,
+            from: read_u64(raw, &mut pos)?,
+            snapshot_id: read_u64(raw, &mut pos)?,
+            accepted: read_u8(raw, &mut pos)? != 0,
+            next_offset: read_u64(raw, &mut pos)?,
+            done: read_u8(raw, &mut pos)? != 0,
+            match_index: read_u64(raw, &mut pos)?,
+            echo_send_ms: read_u64(raw, &mut pos)?,
+        }),
+        13 => Ok(RaftMessage::AlarmReport {
+            from: read_u64(raw, &mut pos)?,
+            activate: read_u8(raw, &mut pos)? != 0,
+            alarm: read_u8(raw, &mut pos)?,
+        }),
+        _ => decode_message(Bytes::copy_from_slice(raw)),
+    }
+}
+
 pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
     let mut c = Reader { data, pos: 0 };
     let tag = c.u8()?;
@@ -399,6 +543,12 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
             let from = c.u64()?;
             let vote_granted = c.u8()? != 0;
             let n = c.u32()? as usize;
+            // Minimum SpecEntry size on wire: 8+8+8+4+4 = 32 bytes.
+            if n > c.remaining() / 32 {
+                return Err(ConsensusError::Wire(format!(
+                    "spec_pool count {n} exceeds remaining payload"
+                )));
+            }
             let mut spec_pool = Vec::with_capacity(n);
             for _ in 0..n {
                 spec_pool.push(decode_spec_entry(&mut c)?);
@@ -419,6 +569,12 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
             let send_ms = c.u64()?;
             let read_round = c.u64()?;
             let n = c.u32()? as usize;
+            // Minimum LogEntry size on wire: 8+8+1+4 = 21 bytes.
+            if n > c.remaining() / 21 {
+                return Err(ConsensusError::Wire(format!(
+                    "entries count {n} exceeds remaining payload"
+                )));
+            }
             let mut entries = Vec::with_capacity(n);
             for _ in 0..n {
                 let index = c.u64()?;
@@ -506,6 +662,11 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
             let name = String::from_utf8(name_b.to_vec())
                 .map_err(|e| ConsensusError::Wire(format!("invalid name utf8: {e}")))?;
             let n = c.u32()? as usize;
+            if n > c.remaining() / 4 {
+                return Err(ConsensusError::Wire(format!(
+                    "client_urls count {n} exceeds remaining payload"
+                )));
+            }
             let mut client_urls = Vec::with_capacity(n);
             for _ in 0..n {
                 let ub = c.bytes()?;
@@ -540,6 +701,11 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
             match_index: c.u64()?,
             echo_send_ms: c.u64()?,
         }),
+        13 => Ok(RaftMessage::AlarmReport {
+            from: c.u64()?,
+            activate: c.u8()? != 0,
+            alarm: c.u8()?,
+        }),
         other => Err(ConsensusError::Wire(format!("unknown message tag {other}"))),
     }
 }
@@ -550,6 +716,12 @@ fn decode_spec_entry(c: &mut Reader) -> Result<SpecEntry, ConsensusError> {
     let term = c.u64()?;
     let data = c.bytes()?;
     let n = c.u32()? as usize;
+    // Minimum KeySpan size on wire is 1 byte (KeySpan::All).
+    if n > c.remaining() {
+        return Err(ConsensusError::Wire(format!(
+            "spec_entry spans count {n} exceeds remaining payload"
+        )));
+    }
     let mut spans = SmallVec::with_capacity(n);
     for _ in 0..n {
         match c.u8()? {
@@ -619,11 +791,88 @@ impl Reader {
 
     fn bytes(&mut self) -> Result<Bytes, ConsensusError> {
         let len = self.u32()? as usize;
-        if self.pos + len > self.data.len() {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| ConsensusError::Wire("bytes len overflow".into()))?;
+        if end > self.data.len() {
             return Err(ConsensusError::Wire("eof bytes".into()));
         }
-        let b = self.data.slice(self.pos..self.pos + len);
-        self.pos += len;
+        let b = self.data.slice(self.pos..end);
+        self.pos = end;
         Ok(b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ClusterConfig, ConfChange};
+
+    #[test]
+    fn test_p0_wire_malformed_u32_max_counts_do_not_oom_or_panic() {
+        // 1. Tag 4 (RequestVoteResp): 1 + 8 + 8 + 1 + 4 = 22 bytes claiming u32::MAX spec entries
+        let mut rv = BytesMut::new();
+        rv.put_u8(4);
+        rv.put_u64_le(1);
+        rv.put_u64_le(2);
+        rv.put_u8(1);
+        rv.put_u32_le(u32::MAX);
+        assert!(decode_message(rv.freeze()).is_err());
+
+        // 2. Tag 5 (AppendEntriesReq): 1 + 7*8 + 4 = 61 bytes claiming u32::MAX entries
+        let mut ae = BytesMut::new();
+        ae.put_u8(5);
+        for _ in 0..7 {
+            ae.put_u64_le(1);
+        }
+        ae.put_u32_le(u32::MAX);
+        assert!(decode_message(ae.freeze()).is_err());
+
+        // 3. Tag 10 (MemberAttrsAnnounce): 1 + 8 + 4 + 4 = 17 bytes claiming u32::MAX client_urls
+        let mut ma = BytesMut::new();
+        ma.put_u8(10);
+        ma.put_u64_le(1);
+        ma.put_u32_le(0);
+        ma.put_u32_le(u32::MAX);
+        assert!(decode_message(ma.freeze()).is_err());
+
+        // 4. Tag 4 with 1 SpecEntry claiming u32::MAX KeySpans (22 + 32 = 54 bytes)
+        let mut sp = BytesMut::new();
+        sp.put_u8(4);
+        sp.put_u64_le(1);
+        sp.put_u64_le(2);
+        sp.put_u8(1);
+        sp.put_u32_le(1);
+        sp.put_u64_le(10);
+        sp.put_u64_le(1);
+        sp.put_u64_le(1);
+        sp.put_u32_le(0);
+        sp.put_u32_le(u32::MAX);
+        assert!(decode_message(sp.freeze()).is_err());
+
+        // 5. ClusterConfig::decode claiming u32::MAX members in 16 bytes
+        let mut cc = BytesMut::new();
+        cc.put_u32_le(1);
+        cc.put_u64_le(1);
+        cc.put_u32_le(u32::MAX);
+        assert!(ClusterConfig::decode(&cc).is_err());
+
+        // 6. ConfChange::decode UpdatePeer claiming u32::MAX peer_urls in 13 bytes
+        let mut ccu = BytesMut::new();
+        ccu.put_u8(4);
+        ccu.put_u64_le(1);
+        ccu.put_u32_le(u32::MAX);
+        assert!(ConfChange::decode(&ccu).is_err());
+    }
+
+    #[test]
+    fn test_p0_handshake_rejects_zero_remote_cluster_id_spoof() {
+        let local = PeerHandshake::current(1, 0xCAFE_BABE);
+        let spoof = PeerHandshake::current(2, 0);
+        assert!(
+            negotiate_handshake(local, spoof).is_err(),
+            "remote cluster_id == 0 must be rejected when local cluster_id != 0"
+        );
     }
 }

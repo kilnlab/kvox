@@ -41,22 +41,29 @@ pub fn default_memory_budget_bytes() -> usize {
     clamped as usize
 }
 
-/// Returns the current resident set size (RSS) of this process in bytes, or `0` if unavailable.
+/// Returns the current resident set size / container working set (bytes) of this process.
+/// On Linux, takes the maximum of `/proc/self/statm` RSS and cgroup v2/v1 working set
+/// (`memory.current - inactive_file` or `memory.usage_in_bytes - total_inactive_file`) so
+/// Kubernetes container OOM limits are tracked accurately.
 pub fn current_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
+        let mut rss = 0u64;
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
             if let Some(res_pages_str) = statm.split_whitespace().nth(1) {
                 if let Ok(res_pages) = res_pages_str.parse::<u64>() {
                     // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions or pointers.
                     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
                     if page_size > 0 {
-                        return res_pages.saturating_mul(page_size as u64);
+                        rss = res_pages.saturating_mul(page_size as u64);
                     }
                 }
             }
         }
-        0
+        if let Some(cg_usage) = detect_linux_cgroup_memory_usage() {
+            return rss.max(cg_usage);
+        }
+        rss
     }
 
     #[cfg(target_os = "macos")]
@@ -245,26 +252,118 @@ fn detect_host_memory_bytes() -> u64 {
     4 * 1024 * 1024 * 1024 // conservative 4 GiB fallback
 }
 
+/// Extracts the cgroup v2 relative hierarchy path from `/proc/self/cgroup` (`0::/path`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_cgroup_v2_path(cg_content: &str) -> Option<&str> {
+    for line in cg_content.lines() {
+        if let Some(rel) = line.strip_prefix("0::") {
+            return Some(rel.trim().trim_start_matches('/'));
+        }
+    }
+    None
+}
+
+/// Extracts the cgroup v1 `memory` controller relative hierarchy path from `/proc/self/cgroup`
+/// (lines of form `<id>:<controllers>:/<path>` where `controllers` contains `memory`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_proc_cgroup_v1_memory_path(cg_content: &str) -> Option<&str> {
+    for line in cg_content.lines() {
+        let mut parts = line.splitn(3, ':');
+        let _id = parts.next()?;
+        let controllers = parts.next()?;
+        let path = parts.next()?;
+        if controllers.split(',').any(|c| c == "memory") {
+            return Some(path.trim().trim_start_matches('/'));
+        }
+    }
+    None
+}
+
+/// Computes Kubernetes-style working set bytes (`current - inactive_file`) from cgroup stats.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn compute_cgroup_working_set(current: u64, stat_content: Option<&str>) -> u64 {
+    let inactive_file = stat_content
+        .and_then(|s| {
+            s.lines().find_map(|line| {
+                let mut it = line.split_whitespace();
+                let key = it.next()?;
+                if key == "inactive_file" || key == "total_inactive_file" {
+                    it.next()?.parse::<u64>().ok()
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or(0);
+    current.saturating_sub(inactive_file)
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_cgroup_memory_usage() -> Option<u64> {
+    let cg_file = std::fs::read_to_string("/proc/self/cgroup").ok();
+    // 1. Cgroup v2 `memory.current` + `memory.stat`.
+    if let Some(ref content) = cg_file {
+        if let Some(rel) = parse_proc_cgroup_v2_path(content) {
+            let mut dir = std::path::PathBuf::from("/sys/fs/cgroup");
+            if !rel.is_empty() {
+                dir.push(rel);
+            }
+            if let Ok(cur_s) = std::fs::read_to_string(dir.join("memory.current")) {
+                if let Ok(cur) = cur_s.trim().parse::<u64>() {
+                    let stat = std::fs::read_to_string(dir.join("memory.stat")).ok();
+                    return Some(compute_cgroup_working_set(cur, stat.as_deref()));
+                }
+            }
+        }
+    }
+    if let Ok(cur_s) = std::fs::read_to_string("/sys/fs/cgroup/memory.current") {
+        if let Ok(cur) = cur_s.trim().parse::<u64>() {
+            let stat = std::fs::read_to_string("/sys/fs/cgroup/memory.stat").ok();
+            return Some(compute_cgroup_working_set(cur, stat.as_deref()));
+        }
+    }
+    // 2. Cgroup v1 `memory.usage_in_bytes` + `memory.stat` along `/proc/self/cgroup` path.
+    if let Some(ref content) = cg_file {
+        if let Some(rel) = parse_proc_cgroup_v1_memory_path(content) {
+            let mut dir = std::path::PathBuf::from("/sys/fs/cgroup/memory");
+            if !rel.is_empty() {
+                dir.push(rel);
+            }
+            if let Ok(cur_s) = std::fs::read_to_string(dir.join("memory.usage_in_bytes")) {
+                if let Ok(cur) = cur_s.trim().parse::<u64>() {
+                    let stat = std::fs::read_to_string(dir.join("memory.stat")).ok();
+                    return Some(compute_cgroup_working_set(cur, stat.as_deref()));
+                }
+            }
+        }
+    }
+    if let Ok(cur_s) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes") {
+        if let Ok(cur) = cur_s.trim().parse::<u64>() {
+            let stat = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.stat").ok();
+            return Some(compute_cgroup_working_set(cur, stat.as_deref()));
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn detect_linux_cgroup_memory_limit(host_mem: u64) -> Option<u64> {
     let mut best: Option<u64> = None;
+    let cg_file = std::fs::read_to_string("/proc/self/cgroup").ok();
 
     // 1. Check cgroup v2 hierarchy via `/proc/self/cgroup` (`0::/path`).
-    if let Ok(cg_file) = std::fs::read_to_string("/proc/self/cgroup") {
-        for line in cg_file.lines() {
-            if let Some(rel) = line.strip_prefix("0::") {
-                let rel_trimmed = rel.trim().trim_start_matches('/');
-                let mut cur = std::path::PathBuf::from("/sys/fs/cgroup");
-                if !rel_trimmed.is_empty() {
-                    cur.push(rel_trimmed);
+    if let Some(ref content) = cg_file {
+        if let Some(rel_trimmed) = parse_proc_cgroup_v2_path(content) {
+            let mut cur = std::path::PathBuf::from("/sys/fs/cgroup");
+            if !rel_trimmed.is_empty() {
+                cur.push(rel_trimmed);
+            }
+            loop {
+                if let Some(limit) = parse_cgroup_mem_file(&cur.join("memory.max"), host_mem) {
+                    best = Some(best.map_or(limit, |b| b.min(limit)));
                 }
-                loop {
-                    if let Some(limit) = parse_cgroup_mem_file(&cur.join("memory.max"), host_mem) {
-                        best = Some(best.map_or(limit, |b| b.min(limit)));
-                    }
-                    if cur == Path::new("/sys/fs/cgroup") || !cur.pop() {
-                        break;
-                    }
+                if cur == Path::new("/sys/fs/cgroup") || !cur.pop() {
+                    break;
                 }
             }
         }
@@ -275,7 +374,29 @@ fn detect_linux_cgroup_memory_limit(host_mem: u64) -> Option<u64> {
         best = Some(best.map_or(limit, |b| b.min(limit)));
     }
 
-    // 3. Fallback cgroup v1 (`memory.limit_in_bytes`).
+    // 3. Check cgroup v1 hierarchy via `/proc/self/cgroup` (`<id>:...memory...:/path`).
+    if best.is_none() {
+        if let Some(ref content) = cg_file {
+            if let Some(rel_trimmed) = parse_proc_cgroup_v1_memory_path(content) {
+                let mut cur = std::path::PathBuf::from("/sys/fs/cgroup/memory");
+                if !rel_trimmed.is_empty() {
+                    cur.push(rel_trimmed);
+                }
+                loop {
+                    if let Some(limit) =
+                        parse_cgroup_mem_file(&cur.join("memory.limit_in_bytes"), host_mem)
+                    {
+                        best = Some(best.map_or(limit, |b| b.min(limit)));
+                    }
+                    if cur == Path::new("/sys/fs/cgroup/memory") || !cur.pop() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Fallback direct cgroup v1 root mount (`memory.limit_in_bytes`).
     if best.is_none() {
         if let Some(limit) = parse_cgroup_mem_file(
             Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
@@ -303,24 +424,27 @@ fn parse_cgroup_mem_file(path: &Path, host_mem: u64) -> Option<u64> {
     Some(val)
 }
 
-/// Configures mimalloc (when linked via `mimalloc-trim`) for rapid OS page return (25ms
+/// Configures mimalloc (when linked via `mimalloc-trim`) for rapid OS page return (50ms
 /// purge delay instead of mimalloc v3's 1,000ms default) so bursty multi-MiB payloads never
-/// linger in allocator free pools. MUST be invoked once at process startup before spawning
-/// worker threads.
+/// linger in allocator free pools. Guarded by [`std::sync::Once`] so concurrent calls are safe
+/// and idempotent; should be invoked early at startup before heavy thread allocation.
 pub fn configure_allocator_low_rss() {
     #[cfg(feature = "mimalloc-trim")]
     {
-        // Keep `mimalloc` crate referenced so linker retains `libmimalloc-sys` symbols.
-        let _ = core::mem::size_of::<mimalloc::MiMalloc>();
-        extern "C" {
-            fn mi_option_set(option: libc::c_int, value: libc::c_long);
-        }
-        // `mi_option_purge_delay` == 15 in both mimalloc v2 and v3.
-        const MI_OPTION_PURGE_DELAY: libc::c_int = 15;
-        // SAFETY: Called once single-threaded at process startup before Tokio threads spawn.
-        unsafe {
-            mi_option_set(MI_OPTION_PURGE_DELAY, 50);
-        }
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // Keep `mimalloc` crate referenced so linker retains `libmimalloc-sys` symbols.
+            let _ = core::mem::size_of::<mimalloc::MiMalloc>();
+            extern "C" {
+                fn mi_option_set(option: libc::c_int, value: libc::c_long);
+            }
+            // `mi_option_purge_delay` == 15 in both mimalloc v2 and v3.
+            const MI_OPTION_PURGE_DELAY: libc::c_int = 15;
+            // SAFETY: Executed at most once via `std::sync::Once` for a global allocator option.
+            unsafe {
+                mi_option_set(MI_OPTION_PURGE_DELAY, 50);
+            }
+        });
     }
 }
 
@@ -399,6 +523,25 @@ mod tests {
         assert_eq!(
             adaptive_disk_min_free_bytes(2 * 1024 * 1024 * 1024),
             2 * 1024 * 1024 * 1024 / 10
+        );
+
+        // Verify cgroup v2 & v1 /proc/self/cgroup parsing and working-set calculation.
+        assert_eq!(
+            parse_proc_cgroup_v2_path("0::/kubepods.slice/pod-123/cri.scope\n"),
+            Some("kubepods.slice/pod-123/cri.scope")
+        );
+        assert_eq!(
+            parse_proc_cgroup_v1_memory_path(
+                "12:cpu,cpuacct:/kubepods/pod1\n4:memory:/kubepods/burstable/pod1\n"
+            ),
+            Some("kubepods/burstable/pod1")
+        );
+        assert_eq!(
+            compute_cgroup_working_set(
+                100_000_000,
+                Some("anon 40000000\ninactive_file 30000000\n")
+            ),
+            70_000_000
         );
     }
 }

@@ -3,11 +3,12 @@ use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use kvox_server::config::{
-    normalize_url_with_scheme, parse_auto_compaction_retention, parse_first_url_socket_addr,
-    parse_initial_cluster, parse_node_id, stable_hash_id, AutoCompactionMode, EtcdYamlConfig,
-    TlsConfig, DEFAULT_GRACEFUL_TRANSFER_TIMEOUT_MS, DEFAULT_MAX_REQUEST_BYTES,
-    DEFAULT_MAX_WATCHERS_GLOBAL, DEFAULT_MAX_WATCHERS_PER_STREAM, DEFAULT_QUOTA_BACKEND_BYTES,
-    DEFAULT_SNAPSHOT_BYTES, DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+    normalize_url_with_scheme, parse_all_url_socket_addrs, parse_auto_compaction_retention,
+    parse_first_url_socket_addr, parse_initial_cluster, parse_node_id, stable_hash_id,
+    AutoCompactionMode, EtcdYamlConfig, PeerEndpoint, TlsConfig,
+    DEFAULT_GRACEFUL_TRANSFER_TIMEOUT_MS, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_WATCHERS_GLOBAL,
+    DEFAULT_MAX_WATCHERS_PER_STREAM, DEFAULT_QUOTA_BACKEND_BYTES, DEFAULT_SNAPSHOT_BYTES,
+    DEFAULT_TLS_RELOAD_INTERVAL_SECS,
 };
 use kvox_server::proxy::parse_wan_delays;
 use kvox_server::{run_proxy, run_server, ProxyConfig, ServerConfig};
@@ -37,7 +38,18 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum KvoxSubcommand {
     /// Run a transparent etcd v3 gRPC accelerator proxy using CURP 1-RTT Fast Path.
-    Proxy(ProxyArgs),
+    Proxy(Box<ProxyArgs>),
+    /// Built-in distroless-compatible HTTP health probe (no curl/sh required).
+    Healthcheck {
+        /// Optional explicit HTTP probe URL (defaults to trying 127.0.0.1:9091/health then 127.0.0.1:2379/livez).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Built-in distroless-compatible sleep utility for Kubernetes `preStop` lifecycle hooks.
+    Sleep {
+        /// Seconds to sleep before exiting 0.
+        seconds: u64,
+    },
 }
 
 #[derive(Debug, ClapArgs)]
@@ -94,7 +106,13 @@ struct ProxyArgs {
     #[arg(long)]
     wan_one_way_ms: Option<String>,
 
-    /// Bypass CURP 1-RTT Fast Path and forward writes over standard 2-RTT Raft (for A/B WAN benchmarks).
+    /// Opt-in CURP 1-RTT Fast Path in `kvox proxy` (default: false — forwards standard 2-RTT Raft
+    /// unless `--enable-curp` is explicitly enabled and backend nodes run with `--enable-curp`).
+    #[arg(long, default_value_t = false)]
+    enable_curp: bool,
+
+    /// Explicitly bypass CURP 1-RTT Fast Path and forward writes over standard 2-RTT Raft
+    /// (overrides `--enable-curp` for A/B WAN benchmarks).
     #[arg(long, default_value_t = false)]
     disable_curp: bool,
 }
@@ -105,9 +123,9 @@ struct ServerArgs {
     #[arg(long)]
     config_file: Option<PathBuf>,
 
-    /// Unique numeric node ID in the cluster (decimal or `0x`-prefixed hex, e.g. 1, 2, 3, 0x4).
-    #[arg(long, value_parser = parse_node_id)]
-    id: Option<u64>,
+    /// Unique numeric node ID in the cluster (decimal, `0x`-hex, or `auto` to derive `ordinal + 1` from StatefulSet `--name` / `POD_NAME`).
+    #[arg(long)]
+    id: Option<String>,
 
     /// Human-readable member name (native etcd `--name` / `ETCD_NAME`).
     #[arg(long)]
@@ -205,9 +223,19 @@ struct ServerArgs {
     #[arg(long)]
     snapshot_bytes: Option<u64>,
 
-    /// Enable 0-RTT monotonic-clock LeaseRead on the leader (with automatic clock-drift self-check).
+    /// Opt-in 0-RTT monotonic-clock LeaseRead on the leader (default: false; uses quorum Batched
+    /// ReadIndex by default. Only enable when host monotonic clock drift is strictly bounded and
+    /// unbounded VM live-migration/SIGSTOP pauses cannot occur).
     #[arg(long, action = clap::ArgAction::Set)]
     lease_read: Option<bool>,
+
+    /// Opt-in CURP 1-RTT Fast Path (`Curp.Propose` / `Curp.WaitSynced`; default: false).
+    #[arg(long, default_value_t = false)]
+    enable_curp: bool,
+
+    /// Reject membership changes that would lose active quorum (default: true).
+    #[arg(long, action = clap::ArgAction::Set)]
+    strict_reconfig_check: Option<bool>,
 
     /// Artificial one-way latency injected on peer TCP links (ms) for WAN benchmarks.
     #[arg(long)]
@@ -316,6 +344,75 @@ struct ServerArgs {
     /// Log level (`error`, `warn`, `info`, `debug`, `trace`; overridden by `RUST_LOG`).
     #[arg(long)]
     log_level: Option<String>,
+
+    // ---- Common kubeadm / systemd etcd CLI compatibility flags ----
+    /// Rejects `true` explicitly (etcd v2 API is not supported).
+    #[arg(long, action = clap::ArgAction::Set)]
+    enable_v2: Option<bool>,
+
+    /// Rejects `true` explicitly (use `kvoxutl snapshot restore` for safe disaster recovery).
+    #[arg(long, default_value_t = false)]
+    force_new_cluster: bool,
+
+    /// Rejects non-empty values explicitly (kvox uses rustls safe TLS 1.2/1.3 defaults).
+    #[arg(long)]
+    cipher_suites: Option<String>,
+
+    /// Rejects `true` explicitly (provide explicit PEM certs via --cert-file/--key-file).
+    #[arg(long, default_value_t = false)]
+    auto_tls: bool,
+
+    /// Rejects `true` explicitly (provide explicit PEM certs via --peer-cert-file/--peer-key-file).
+    #[arg(long, default_value_t = false)]
+    peer_auto_tls: bool,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (cosmetic/no-op).
+    #[arg(long)]
+    logger: Option<String>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (cosmetic/no-op).
+    #[arg(long)]
+    log_outputs: Option<String>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (`basic` or `extensive`).
+    #[arg(long)]
+    metrics: Option<String>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (kvox always verifies WAL/cold CRC32C on startup).
+    #[arg(long, action = clap::ArgAction::Set)]
+    experimental_initial_corrupt_check: Option<bool>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (mapped to `--watch-progress-notify-interval-secs`).
+    #[arg(long)]
+    experimental_watch_progress_notify_interval: Option<String>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (cosmetic/no-op).
+    #[arg(long)]
+    max_snapshots: Option<u64>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (cosmetic/no-op).
+    #[arg(long)]
+    max_wals: Option<u64>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (cosmetic/no-op).
+    #[arg(long, action = clap::ArgAction::Set)]
+    enable_pprof: Option<bool>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (cosmetic/no-op).
+    #[arg(long, action = clap::ArgAction::Set)]
+    initial_election_tick_advance: Option<bool>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (cosmetic/no-op).
+    #[arg(long)]
+    grpc_keepalive_min_time: Option<String>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (cosmetic/no-op).
+    #[arg(long)]
+    grpc_keepalive_interval: Option<String>,
+
+    /// Accepted for drop-in kubeadm/systemd etcd compatibility (cosmetic/no-op).
+    #[arg(long)]
+    grpc_keepalive_timeout: Option<String>,
 }
 
 fn env_str(key: &str) -> Option<String> {
@@ -359,6 +456,32 @@ fn split_urls(raw: &str, tls: bool) -> anyhow::Result<Vec<String>> {
 }
 
 fn resolve_server_config(args: ServerArgs) -> anyhow::Result<(ServerConfig, String)> {
+    // 0. Fail-closed validation for unsupported security- or recovery-critical etcd CLI flags.
+    if args.enable_v2 == Some(true) || env_bool("ETCD_ENABLE_V2") == Some(true) {
+        anyhow::bail!("unsupported flag '--enable-v2=true': kvox supports etcd v3 API only");
+    }
+    if args.force_new_cluster || env_bool("ETCD_FORCE_NEW_CLUSTER") == Some(true) {
+        anyhow::bail!(
+            "unsupported flag '--force-new-cluster': use `kvoxutl snapshot restore` for safe disaster recovery"
+        );
+    }
+    if args
+        .cipher_suites
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || env_str("ETCD_CIPHER_SUITES").is_some()
+    {
+        anyhow::bail!(
+            "unsupported security flag '--cipher-suites': kvox uses rustls safe TLS 1.2/1.3 defaults and refuses to silently ignore cipher-suite restrictions"
+        );
+    }
+    if args.auto_tls || env_bool("ETCD_AUTO_TLS") == Some(true) {
+        anyhow::bail!("unsupported security flag '--auto-tls': provide explicit PEM certs via --cert-file/--key-file");
+    }
+    if args.peer_auto_tls || env_bool("ETCD_PEER_AUTO_TLS") == Some(true) {
+        anyhow::bail!("unsupported security flag '--peer-auto-tls': provide explicit PEM certs via --peer-cert-file/--peer-key-file");
+    }
+
     // 1. Load optional YAML config file (lowest precedence below env & explicit CLI).
     let cfg_file = args
         .config_file
@@ -408,32 +531,34 @@ fn resolve_server_config(args: ServerArgs) -> anyhow::Result<(ServerConfig, Stri
             || env_bool("ETCD_PEER_CLIENT_CERT_AUTH").unwrap_or(yaml.peer_tls.client_cert_auth),
     };
 
-    // 3. Listen & advertise addresses (supports both kvox SocketAddr and native etcd URLs).
+    // 3. Listen & advertise addresses (supports both kvox SocketAddr and ALL comma-separated etcd URLs!).
     let listen_client_urls_raw = args
         .listen_client_urls
         .or_else(|| env_str("ETCD_LISTEN_CLIENT_URLS"))
         .or(yaml.listen_client_urls);
-    let listen_client_addr = if let Some(addr) = args.listen_client_addr {
-        addr
+    let listen_client_addrs = if let Some(addr) = args.listen_client_addr {
+        vec![addr]
     } else if let Some(ref urls) = listen_client_urls_raw {
-        parse_first_url_socket_addr(urls)
+        parse_all_url_socket_addrs(urls)
             .map_err(|e| anyhow::anyhow!("invalid --listen-client-urls: {e}"))?
     } else {
-        SocketAddr::from(([127, 0, 0, 1], 2379))
+        vec![SocketAddr::from(([127, 0, 0, 1], 2379))]
     };
+    let listen_client_addr = listen_client_addrs[0];
 
     let listen_peer_urls_raw = args
         .listen_peer_urls
         .or_else(|| env_str("ETCD_LISTEN_PEER_URLS"))
         .or(yaml.listen_peer_urls);
-    let listen_peer_addr = if let Some(addr) = args.listen_peer_addr {
-        addr
+    let listen_peer_addrs = if let Some(addr) = args.listen_peer_addr {
+        vec![addr]
     } else if let Some(ref urls) = listen_peer_urls_raw {
-        parse_first_url_socket_addr(urls)
+        parse_all_url_socket_addrs(urls)
             .map_err(|e| anyhow::anyhow!("invalid --listen-peer-urls: {e}"))?
     } else {
-        SocketAddr::from(([127, 0, 0, 1], 2380))
+        vec![SocketAddr::from(([127, 0, 0, 1], 2380))]
     };
+    let listen_peer_addr = listen_peer_addrs[0];
 
     let advertise_client_urls_raw = args
         .advertise_client_urls
@@ -456,29 +581,49 @@ fn resolve_server_config(args: ServerArgs) -> anyhow::Result<(ServerConfig, Stri
         Some(ref raw) => split_urls(raw, peer_tls.is_configured())?,
         None => Vec::new(),
     };
-    let effective_self_peer_addr = advertise_peer_urls
+    let effective_self_peer_ep = advertise_peer_urls
         .first()
-        .and_then(|u| parse_first_url_socket_addr(u).ok())
-        .unwrap_or(listen_peer_addr);
+        .and_then(|u| PeerEndpoint::parse(u).ok())
+        .unwrap_or_else(|| PeerEndpoint::from_socket_addr(listen_peer_addr));
 
-    let metrics_addr = if let Some(addr) = args.metrics_addr {
-        Some(addr)
+    let listen_metrics_addrs = if let Some(addr) = args.metrics_addr {
+        vec![addr]
     } else if let Some(ref urls) = args
         .listen_metrics_urls
         .or_else(|| env_str("ETCD_LISTEN_METRICS_URLS"))
         .or(yaml.listen_metrics_urls)
     {
-        Some(
-            parse_first_url_socket_addr(urls)
-                .map_err(|e| anyhow::anyhow!("invalid --listen-metrics-urls: {e}"))?,
-        )
+        parse_all_url_socket_addrs(urls)
+            .map_err(|e| anyhow::anyhow!("invalid --listen-metrics-urls: {e}"))?
     } else {
-        None
+        Vec::new()
     };
+    let metrics_addr = listen_metrics_addrs.first().copied();
 
     // 4. Cluster topology, member ID, name, and cluster ID.
-    let explicit_id = args.id.or(yaml.id);
-    let name_opt = args.name.or_else(|| env_str("ETCD_NAME")).or(yaml.name);
+    let name_opt = args
+        .name
+        .or_else(|| env_str("ETCD_NAME"))
+        .or_else(|| env_str("POD_NAME"))
+        .or(yaml.name);
+    let explicit_id: Option<u64> = match args.id.as_deref() {
+        Some(s) if s.eq_ignore_ascii_case("auto") => {
+            let pod = name_opt
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("--id=auto requires --name or POD_NAME"))?;
+            let ordinal: u64 = pod
+                .rsplit_once('-')
+                .and_then(|(_, n)| n.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--id=auto could not parse StatefulSet ordinal suffix from name '{pod}'"
+                    )
+                })?;
+            Some(ordinal + 1)
+        }
+        Some(s) => Some(parse_node_id(s).map_err(|e| anyhow::anyhow!("{e}"))?),
+        None => yaml.id,
+    };
     let initial_cluster_token = args
         .initial_cluster_token
         .or_else(|| env_str("ETCD_INITIAL_CLUSTER_TOKEN"))
@@ -506,7 +651,7 @@ fn resolve_server_config(args: ServerArgs) -> anyhow::Result<(ServerConfig, Stri
         let id = explicit_id.unwrap_or(1);
         let name = name_opt.unwrap_or_else(|| format!("kvox-{id}"));
         let peers = ServerConfig::parse_peers(&format!(
-            "{id}={effective_self_peer_addr}|{effective_self_client_addr}"
+            "{id}={effective_self_peer_ep}|{effective_self_client_addr}"
         ))
         .map_err(|e| anyhow::anyhow!("invalid single-node peer spec: {e}"))?;
         (id, name, peers)
@@ -603,6 +748,9 @@ fn resolve_server_config(args: ServerArgs) -> anyhow::Result<(ServerConfig, Stri
         cluster_id,
         listen_client_addr,
         listen_peer_addr,
+        listen_client_addrs,
+        listen_peer_addrs,
+        listen_metrics_addrs,
         advertise_client_urls,
         advertise_peer_urls,
         metrics_addr,
@@ -618,7 +766,22 @@ fn resolve_server_config(args: ServerArgs) -> anyhow::Result<(ServerConfig, Stri
         heartbeat_interval_ms,
         snapshot_entries,
         snapshot_bytes,
-        lease_read_enabled: args.lease_read.or(yaml.lease_read).unwrap_or(true),
+        lease_read_enabled: args
+            .lease_read
+            .or_else(|| env_bool("KVOX_LEASE_READ"))
+            .or(yaml.lease_read)
+            .unwrap_or(false),
+        enable_curp: args.enable_curp
+            || env_bool("KVOX_ENABLE_CURP")
+                .or(yaml.enable_curp)
+                .unwrap_or(false),
+        strict_reconfig_check: args
+            .strict_reconfig_check
+            .or_else(|| env_bool("ETCD_STRICT_RECONFIG_CHECK"))
+            .or_else(|| env_bool("KVOX_STRICT_RECONFIG_CHECK"))
+            .or(yaml.strict_reconfig_check)
+            .unwrap_or(true),
+        lease_checkpoint_interval_ms: 300_000,
         peer_latency_ms: args.peer_latency_ms.unwrap_or(0),
         quota_backend_bytes,
         memory_budget_bytes: args
@@ -642,7 +805,15 @@ fn resolve_server_config(args: ServerArgs) -> anyhow::Result<(ServerConfig, Stri
         cold_cache_bytes: args.cold_cache_mib.unwrap_or(4) * 1024 * 1024,
         cold_segment_bytes: args.cold_segment_mib.unwrap_or(16) * 1024 * 1024,
         snapshot_rate_bytes_per_sec: args.snapshot_rate_mib.unwrap_or(16) * 1024 * 1024,
-        watch_progress_notify_interval_secs: args.watch_progress_notify_interval_secs.unwrap_or(10),
+        watch_progress_notify_interval_secs: args
+            .watch_progress_notify_interval_secs
+            .or_else(|| {
+                args.experimental_watch_progress_notify_interval
+                    .as_deref()
+                    .and_then(|s| kvox_server::config::parse_go_duration(s).ok())
+                    .map(|d| d.as_secs().max(1))
+            })
+            .unwrap_or(10),
         initial_cluster_state_existing,
         client_tls,
         peer_tls,
@@ -692,50 +863,98 @@ fn main() -> anyhow::Result<()> {
         .block_on(async_main())
 }
 
+async fn run_http_probe(url: &str) -> bool {
+    let trimmed = url.trim().strip_prefix("http://").unwrap_or(url.trim());
+    let (host_port, path) = match trimmed.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (trimmed, "/health".to_string()),
+    };
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::TcpStream::connect(host_port),
+    )
+    .await
+    else {
+        return false;
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    match tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
+            let line = String::from_utf8_lossy(&buf[..n]);
+            line.starts_with("HTTP/1.1 200") || line.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
 async fn async_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    if let Some(KvoxSubcommand::Proxy(p)) = cli.command {
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .init();
-        let sd_rx = spawn_shutdown_signal();
-        let endpoints: Vec<String> = p
-            .endpoints
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let wan_one_way_ms =
-            parse_wan_delays(p.wan_one_way_ms.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let pcfg = ProxyConfig {
-            listen_addr: p.listen_addr,
-            endpoints,
-            client_tls: TlsConfig {
-                cert_file: p.cert_file,
-                key_file: p.key_file,
-                trusted_ca_file: p.trusted_ca_file,
-                client_cert_auth: p.client_cert_auth,
-            },
-            backend_tls: TlsConfig {
-                cert_file: p.backend_cert,
-                key_file: p.backend_key,
-                trusted_ca_file: p.backend_cacert,
-                client_cert_auth: false,
-            },
-            metrics_addr: p.metrics_addr,
-            topology_refresh_ms: p.topology_refresh_ms,
-            tls_reload_interval_secs: p.tls_reload_interval_secs,
-            wan_one_way_ms,
-            disable_curp: p.disable_curp,
-        };
-        run_proxy(pcfg, sd_rx)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        return Ok(());
+    match cli.command {
+        Some(KvoxSubcommand::Healthcheck { url }) => {
+            let ok = if let Some(u) = url {
+                run_http_probe(&u).await
+            } else {
+                run_http_probe("http://127.0.0.1:9091/health").await
+                    || run_http_probe("http://127.0.0.1:2379/livez").await
+            };
+            if ok {
+                return Ok(());
+            }
+            anyhow::bail!("healthcheck failed");
+        }
+        Some(KvoxSubcommand::Sleep { seconds }) => {
+            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            return Ok(());
+        }
+        Some(KvoxSubcommand::Proxy(p)) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .init();
+            let sd_rx = spawn_shutdown_signal();
+            let endpoints: Vec<String> = p
+                .endpoints
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let wan_one_way_ms = parse_wan_delays(p.wan_one_way_ms.as_deref())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let pcfg = ProxyConfig {
+                listen_addr: p.listen_addr,
+                endpoints,
+                client_tls: TlsConfig {
+                    cert_file: p.cert_file,
+                    key_file: p.key_file,
+                    trusted_ca_file: p.trusted_ca_file,
+                    client_cert_auth: p.client_cert_auth,
+                },
+                backend_tls: TlsConfig {
+                    cert_file: p.backend_cert,
+                    key_file: p.backend_key,
+                    trusted_ca_file: p.backend_cacert,
+                    client_cert_auth: false,
+                },
+                metrics_addr: p.metrics_addr,
+                topology_refresh_ms: p.topology_refresh_ms,
+                tls_reload_interval_secs: p.tls_reload_interval_secs,
+                wan_one_way_ms,
+                disable_curp: p.disable_curp || !p.enable_curp,
+            };
+            run_proxy(pcfg, sd_rx)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            return Ok(());
+        }
+        None => {}
     }
 
     let (cfg, log_level) = resolve_server_config(cli.server)?;

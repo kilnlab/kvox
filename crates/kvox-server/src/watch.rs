@@ -231,6 +231,17 @@ impl PrefixRadixTrie {
         removed
     }
 
+    fn collect_all(&self, out: &mut Vec<Arc<Watcher>>) {
+        Self::collect_all_rec(&self.root, out);
+    }
+
+    fn collect_all_rec(node: &RadixNode, out: &mut Vec<Arc<Watcher>>) {
+        out.extend(node.watchers.iter().cloned());
+        for c in &node.children {
+            Self::collect_all_rec(c, out);
+        }
+    }
+
     /// Visits every watcher whose prefix matches `key` in $O(|key| + M)$ with zero allocations.
     #[inline]
     fn collect_matching(&self, key: &[u8], mut f: impl FnMut(&Arc<Watcher>)) {
@@ -504,6 +515,19 @@ impl IntervalTree {
     }
 
     #[inline]
+    fn collect_all(&self, out: &mut Vec<Arc<Watcher>>) {
+        Self::collect_all_rec(&self.root, out);
+    }
+
+    fn collect_all_rec(node: &Option<Box<IntervalNode>>, out: &mut Vec<Arc<Watcher>>) {
+        let Some(n) = node else {
+            return;
+        };
+        Self::collect_all_rec(&n.left, out);
+        out.extend(n.watchers.iter().cloned());
+        Self::collect_all_rec(&n.right, out);
+    }
+
     fn collect_matching(&self, key: &[u8], mut f: impl FnMut(&Arc<Watcher>)) {
         if let Some(ref root) = self.root {
             root.collect_matching(key, &mut f);
@@ -631,6 +655,28 @@ impl SyncedState {
                 }
             }
         }
+    }
+
+    fn collect_lagged(&self, snap_rev: i64) -> Vec<Arc<Watcher>> {
+        let mut all = Vec::new();
+        if self.exact_count > 0 {
+            for shard in self.exact_shards.iter() {
+                for list in shard.values() {
+                    all.extend(list.iter().cloned());
+                }
+            }
+        }
+        if self.prefix_count > 0 {
+            self.prefix_trie.collect_all(&mut all);
+        }
+        if self.interval_count > 0 {
+            self.interval_tree.collect_all(&mut all);
+        }
+        if self.all_count > 0 {
+            all.extend(self.all_watchers.iter().cloned());
+        }
+        all.retain(|w| w.next_rev.load(Ordering::Acquire) <= snap_rev);
+        all
     }
 }
 
@@ -891,6 +937,79 @@ impl WatchHub {
         drop(unsynced);
         drop(synced);
         self.mirror_metrics();
+    }
+
+    /// Called after a Raft snapshot (`InstallSnapshot` / streaming snapshot) replaces MVCC state
+    /// at `snap_rev`. Demotes every `synced` watcher whose `next_rev <= snap_rev` to `unsynced`
+    /// so the recovery loop immediately replays missing revisions `next_rev..=snap_rev` (or
+    /// cancels with `compact_revision` if compacted), guaranteeing zero silent Watch gaps!
+    pub fn on_snapshot_installed(&self, snap_rev: i64) {
+        let mut demoted_any = false;
+        {
+            let mut synced = self.synced.lock();
+            if snap_rev > synced.published_rev {
+                synced.published_rev = snap_rev;
+            }
+            let lagged = synced.collect_lagged(snap_rev);
+            if !lagged.is_empty() {
+                let mut unsynced = self.unsynced.lock();
+                for w in lagged {
+                    if w.state
+                        .compare_exchange(
+                            STATE_SYNCED,
+                            STATE_UNSYNCED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        if synced.remove_watcher(&w) {
+                            self.synced_count.fetch_sub(1, Ordering::Release);
+                        }
+                        unsynced.insert(w.uid, w);
+                        self.unsynced_count.fetch_add(1, Ordering::Release);
+                        demoted_any = true;
+                    }
+                }
+            }
+        }
+        if demoted_any || self.unsynced_count.load(Ordering::Acquire) > 0 {
+            self.mirror_metrics();
+            self.unsynced_notify.notify_one();
+        }
+    }
+
+    /// Enqueues a strictly monotonic progress notification onto `watcher`'s FIFO channel ONLY
+    /// when `watcher` is `synced` (never jumps ahead of undelivered events or `unsynced` replay!).
+    pub fn send_progress_notify(
+        &self,
+        watcher: &Watcher,
+        cluster_id: u64,
+        member_id: u64,
+        raft_term: u64,
+        cur_rev: i64,
+    ) -> bool {
+        let synced = self.synced.lock();
+        if watcher.state.load(Ordering::Acquire) != STATE_SYNCED {
+            return false;
+        }
+        let rev = synced.published_rev.max(cur_rev);
+        let resp = WatchResponse {
+            header: Some(ResponseHeader {
+                cluster_id,
+                member_id,
+                revision: rev,
+                raft_term,
+            }),
+            watch_id: watcher.watch_id,
+            created: false,
+            canceled: false,
+            compact_revision: 0,
+            cancel_reason: String::new(),
+            fragment: false,
+            events: Vec::new(),
+        };
+        watcher.tx.try_send(resp).is_ok()
     }
 
     /// Advances `published_rev` and wakes the unsynced recovery worker when new revisions

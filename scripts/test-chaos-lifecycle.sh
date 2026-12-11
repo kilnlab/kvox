@@ -469,6 +469,84 @@ verify_cluster_hash_convergence "$ACTIVE_IDS_B"
 echo "    [Phase C PASS] 0 client errors, 0 linearizability violations across full 3-node SIGTERM rolling hot upgrade!"
 
 echo ""
+echo ">>> [Phase D] Network Blackhole (SIGSTOP/SIGCONT) Recovery + Real Low-Quota NOSPACE Defragment Self-Healing"
+
+# D1. Simulate a silent network blackhole on the active Leader via SIGSTOP (zero TCP FIN/RST!)
+# while concurrent clients write; remaining 2 nodes elect a new leader, and after SIGCONT heals
+# the blackhole, the old leader steps down cleanly and converges to identical HashKV!
+BH_LEADER="$(wait_leader_id "$ACTIVE_IDS_B")"
+BH_PID="${NODE_PIDS[$BH_LEADER]}"
+BH_SURV_CSV=""
+BH_SURV_EPS=""
+for id in "${ROLL_ARR[@]}"; do
+  if [[ "$id" != "$BH_LEADER" ]]; then
+    BH_SURV_CSV="${BH_SURV_CSV:+${BH_SURV_CSV},}${id}"
+    BH_SURV_EPS="${BH_SURV_EPS:+${BH_SURV_EPS},}$(client_addr "$id")"
+  fi
+done
+echo "    D1. Freezing active leader node${BH_LEADER} (SIGSTOP blackhole) for 3s under concurrent writes..."
+kill -STOP "$BH_PID"
+NEW_BH_LEADER="$(wait_leader_id "$BH_SURV_CSV")"
+echo "        new leader elected during blackhole: node${NEW_BH_LEADER}"
+for i in $(seq 1 30); do
+  "$ETCDCTL" --endpoints="$BH_SURV_EPS" put "blackhole/k-${i}" "bh-val-${i}" >/dev/null
+done
+sleep 1.5
+echo "        healing blackhole on old leader node${BH_LEADER} (SIGCONT)..."
+kill -CONT "$BH_PID"
+wait_healthy "$ACTIVE_EPS_B"
+verify_cluster_hash_convergence "$ACTIVE_IDS_B"
+[[ "$("$ETCDCTL" --endpoints="$(client_addr "$BH_LEADER")" get blackhole/k-30 --print-value-only)" == "bh-val-30" ]]
+echo "    [D1 PASS] Silent blackhole failover + old-leader step-down + full HashKV convergence verified!"
+
+# D2. Dedicated 3-node low-quota cluster (2 MiB backend quota): verify real NOSPACE alarm ->
+# write rejection -> Compact + Defragment -> Disarm -> write recovery!
+echo "    D2. Testing real low-quota (2 MiB) NOSPACE -> Compact + Defragment self-healing..."
+for id in "${ROLL_ARR[@]}"; do
+  kill_node "$id"
+done
+Q_PEERS="1=127.0.0.1:28401|127.0.0.1:28501,2=127.0.0.1:28402|127.0.0.1:28502,3=127.0.0.1:28403|127.0.0.1:28503"
+Q_EPS="127.0.0.1:28501,127.0.0.1:28502,127.0.0.1:28503"
+for id in 1 2 3; do
+  "$KVOX" \
+    --id "$id" --name "qnode${id}" \
+    --listen-peer-addr "127.0.0.1:$((28400 + id))" \
+    --listen-client-addr "127.0.0.1:$((28500 + id))" \
+    --data-dir "$TMPDIR/qnode${id}" \
+    --peers "$Q_PEERS" \
+    --wal-sync-mode full \
+    --quota-backend-bytes 2097152 \
+    >"$TMPDIR/qnode${id}.log" 2>&1 &
+  NODE_PIDS[$((10 + id))]=$!
+done
+wait_healthy "$Q_EPS"
+
+Q_PAYLOAD="$(python3 -c 'import os, base64; print(base64.b64encode(os.urandom(200000)).decode()[:262144], end="")')"
+HIT_NOSPACE=0
+for i in $(seq 1 30); do
+  if ! OUT=$("$ETCDCTL" --endpoints="$Q_EPS" put "qfill/k-${i}" "$Q_PAYLOAD" 2>&1); then
+    if echo "$OUT" | grep -qi "space exceeded"; then
+      HIT_NOSPACE=1
+      break
+    fi
+  fi
+done
+if [[ "$HIT_NOSPACE" != "1" ]]; then
+  echo "ERROR: low-quota cluster did not trigger NOSPACE!" >&2
+  exit 1
+fi
+"$ETCDCTL" --endpoints="$Q_EPS" alarm list | grep -q "NOSPACE"
+echo "        NOSPACE alarm triggered cleanly; deleting keys + compacting + defragmenting..."
+"$ETCDCTL" --endpoints="$Q_EPS" del qfill/ --prefix >/dev/null
+Q_REV="$("$ETCDCTL" --endpoints="127.0.0.1:28501" endpoint status -w json | python3 -c 'import sys,json; print(json.load(sys.stdin)[0]["Status"]["header"]["revision"])')"
+"$ETCDCTL" --endpoints="127.0.0.1:28501" compact --physical "$Q_REV" >/dev/null
+"$ETCDCTL" --endpoints="$Q_EPS" defrag >/dev/null
+"$ETCDCTL" --endpoints="$Q_EPS" alarm disarm >/dev/null
+"$ETCDCTL" --endpoints="$Q_EPS" put qfill/after-heal "healed-ok" >/dev/null
+[[ "$("$ETCDCTL" --endpoints="$Q_EPS" get qfill/after-heal --print-value-only)" == "healed-ok" ]]
+echo "    [D2 PASS] Real low-quota NOSPACE -> Compact -> Defrag -> Disarm -> Write recovery verified!"
+
+echo ""
 echo "======================================================================"
-echo " ALL MULTI-PROCESS CHAOS & LIFECYCLE TESTS PASSED 100%!"
+echo " ALL MULTI-PROCESS CHAOS, BLACKHOLE & QUOTA LIFECYCLE TESTS PASSED 100%!"
 echo "======================================================================"

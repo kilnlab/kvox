@@ -25,54 +25,54 @@
   <text x="1008" y="88" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">Normalized per row · Higher QPS is better</text>
   <rect x="28" y="104" width="984" height="132" rx="11" fill="#f8fafc" stroke="#d8e0ea" stroke-width="1"/>
   <text x="44" y="127" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Linearizable Range</text>
-  <text x="996" y="126" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">3-Node macOS arm64 · Strict F_FULLFSYNC · c=128</text>
+  <text x="996" y="126" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">3-Node macOS arm64 · Strict F_FULLFSYNC · Safe ReadIndex · c=128</text>
   <line x1="44" y1="137" x2="996" y2="137" stroke="#d8e0ea" stroke-width="1" opacity="0.7"/>
   <text x="44" y="168" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#475569">Plaintext</text>
   <rect x="188" y="150" width="414" height="12" rx="6" fill="#e2e8f0"/>
   <rect x="188" y="150" width="414" height="12" rx="6" fill="url(#kvoxBar)"/>
   <rect x="188" y="166" width="414" height="9" rx="4.5" fill="#e2e8f0"/>
-  <rect x="188" y="166" width="26.1" height="9" rx="4.5" fill="#94a3b8"/>
-  <text x="616" y="160" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">949.9k QPS (p99 0.32 ms)</text>
-  <text x="616" y="175" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 59.9k QPS (p99 6.23 ms)</text>
+  <rect x="188" y="166" width="74.0" height="9" rx="4.5" fill="#94a3b8"/>
+  <text x="616" y="160" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">312.9k QPS (p99 1.27 ms)</text>
+  <text x="616" y="175" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 55.9k QPS (p99 6.86 ms)</text>
   <rect x="884" y="148" width="112" height="32" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1"/>
-  <text x="940.0" y="163" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">15.9×</text>
-  <text x="940.0" y="175" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">19.8× lower p99</text>
+  <text x="940.0" y="163" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">5.60×</text>
+  <text x="940.0" y="175" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">5.4× lower p99</text>
   <line x1="44" y1="188" x2="996" y2="188" stroke="#d8e0ea" stroke-width="1" stroke-dasharray="2 3" opacity="0.6"/>
   <text x="44" y="214" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#475569">Full mTLS</text>
   <rect x="188" y="196" width="414" height="12" rx="6" fill="#e2e8f0"/>
   <rect x="188" y="196" width="414" height="12" rx="6" fill="url(#kvoxBar)"/>
   <rect x="188" y="212" width="414" height="9" rx="4.5" fill="#e2e8f0"/>
-  <rect x="188" y="212" width="14.3" height="9" rx="4.5" fill="#94a3b8"/>
-  <text x="616" y="206" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">825.0k QPS (p99 0.33 ms)</text>
-  <text x="616" y="221" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 28.4k QPS (p99 11.59 ms)</text>
+  <rect x="188" y="212" width="37.6" height="9" rx="4.5" fill="#94a3b8"/>
+  <text x="616" y="206" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">275.6k QPS (p99 1.46 ms)</text>
+  <text x="616" y="221" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 25.0k QPS (p99 13.42 ms)</text>
   <rect x="884" y="194" width="112" height="32" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1"/>
-  <text x="940.0" y="209" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">29.0×</text>
-  <text x="940.0" y="221" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">35× lower p99</text>
+  <text x="940.0" y="209" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">11.0×</text>
+  <text x="940.0" y="221" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">9.2× lower p99</text>
   <rect x="28" y="246" width="984" height="132" rx="11" fill="#f8fafc" stroke="#d8e0ea" stroke-width="1"/>
   <text x="44" y="269" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Durable High-Concurrency Put</text>
-  <text x="996" y="268" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">3-Node Linux 6.6 XFS (4C EPYC) · fallocate + fdatasync</text>
+  <text x="996" y="268" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">3-Node macOS arm64 · Strict F_FULLFSYNC · Commit-Gated Waves</text>
   <line x1="44" y1="279" x2="996" y2="279" stroke="#d8e0ea" stroke-width="1" opacity="0.7"/>
   <text x="44" y="310" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#475569">Plaintext c=512</text>
   <rect x="188" y="292" width="414" height="12" rx="6" fill="#e2e8f0"/>
   <rect x="188" y="292" width="414" height="12" rx="6" fill="url(#kvoxBar)"/>
   <rect x="188" y="308" width="414" height="9" rx="4.5" fill="#e2e8f0"/>
-  <rect x="188" y="308" width="79.0" height="9" rx="4.5" fill="#94a3b8"/>
-  <text x="616" y="302" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">129.5k QPS (p99 9.28 ms)</text>
-  <text x="616" y="317" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 24.7k QPS (p99 35.7 ms)</text>
+  <rect x="188" y="308" width="108.3" height="9" rx="4.5" fill="#94a3b8"/>
+  <text x="616" y="302" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">50.2k QPS (p99 24.6 ms)</text>
+  <text x="616" y="317" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 13.1k QPS (p99 74.9 ms)</text>
   <rect x="884" y="290" width="112" height="32" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1"/>
-  <text x="940.0" y="305" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">5.2×</text>
-  <text x="940.0" y="317" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">3.8× lower p99</text>
+  <text x="940.0" y="305" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">3.82×</text>
+  <text x="940.0" y="317" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">3.0× lower p99</text>
   <line x1="44" y1="330" x2="996" y2="330" stroke="#d8e0ea" stroke-width="1" stroke-dasharray="2 3" opacity="0.6"/>
   <text x="44" y="356" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#475569">Full mTLS c=256</text>
   <rect x="188" y="338" width="414" height="12" rx="6" fill="#e2e8f0"/>
   <rect x="188" y="338" width="414" height="12" rx="6" fill="url(#kvoxBar)"/>
   <rect x="188" y="354" width="414" height="9" rx="4.5" fill="#e2e8f0"/>
-  <rect x="188" y="354" width="53.8" height="9" rx="4.5" fill="#94a3b8"/>
-  <text x="616" y="348" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">88.7k QPS (p99 5.27 ms)</text>
-  <text x="616" y="363" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 11.5k QPS (p99 39.7 ms)</text>
+  <rect x="188" y="354" width="116.8" height="9" rx="4.5" fill="#94a3b8"/>
+  <text x="616" y="348" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">25.5k QPS (p99 20.9 ms)</text>
+  <text x="616" y="363" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 7.2k QPS (p99 73.9 ms)</text>
   <rect x="884" y="336" width="112" height="32" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1"/>
-  <text x="940.0" y="351" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">7.7×</text>
-  <text x="940.0" y="363" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">7.5× lower p99</text>
+  <text x="940.0" y="351" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">3.55×</text>
+  <text x="940.0" y="363" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">3.5× lower p99</text>
   <rect x="28" y="388" width="984" height="86" rx="11" fill="#f8fafc" stroke="#d8e0ea" stroke-width="1"/>
   <text x="44" y="411" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">5,000 Active Prefix Watchers</text>
   <text x="996" y="410" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">3-Node · 256 writers, 50k Puts · High-IOPS fsync · 0 drop, 0 out-of-order</text>
@@ -89,42 +89,42 @@
   <text x="940.0" y="459" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">3.78× lower p99</text>
   <rect x="28" y="484" width="984" height="132" rx="11" fill="#f8fafc" stroke="#d8e0ea" stroke-width="1"/>
   <text x="44" y="507" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Real Kubernetes kube-apiserver v1.37.0</text>
-  <text x="996" y="506" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">3-Node F_FULLFSYNC · Watch-cache bypassed · Backend RSS -41% (116 vs 196 MB)</text>
+  <text x="996" y="506" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">3-Node F_FULLFSYNC · Watch-cache bypassed · Safe ReadIndex · Backend RSS 173 vs 198 MB</text>
   <line x1="44" y1="517" x2="996" y2="517" stroke="#d8e0ea" stroke-width="1" opacity="0.7"/>
   <text x="44" y="548" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#475569">CREATE ConfigMap</text>
   <rect x="188" y="530" width="414" height="12" rx="6" fill="#e2e8f0"/>
   <rect x="188" y="530" width="414" height="12" rx="6" fill="url(#kvoxBar)"/>
   <rect x="188" y="546" width="414" height="9" rx="4.5" fill="#e2e8f0"/>
-  <rect x="188" y="546" width="183.6" height="9" rx="4.5" fill="#94a3b8"/>
-  <text x="616" y="540" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">1,698 QPS (p99 36.5 ms)</text>
-  <text x="616" y="555" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 753 QPS (p99 95.7 ms)</text>
+  <rect x="188" y="546" width="175.5" height="9" rx="4.5" fill="#94a3b8"/>
+  <text x="616" y="540" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">1,742 QPS (p99 30.3 ms)</text>
+  <text x="616" y="555" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 738 QPS (p99 89.9 ms)</text>
   <rect x="884" y="528" width="112" height="32" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1"/>
-  <text x="940.0" y="543" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">2.25×</text>
-  <text x="940.0" y="555" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">2.62× lower p99</text>
+  <text x="940.0" y="543" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">2.36×</text>
+  <text x="940.0" y="555" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">2.97× lower p99</text>
   <line x1="44" y1="568" x2="996" y2="568" stroke="#d8e0ea" stroke-width="1" stroke-dasharray="2 3" opacity="0.6"/>
   <text x="44" y="594" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#475569">Quorum GET</text>
   <rect x="188" y="576" width="414" height="12" rx="6" fill="#e2e8f0"/>
   <rect x="188" y="576" width="414" height="12" rx="6" fill="url(#kvoxBar)"/>
   <rect x="188" y="592" width="414" height="9" rx="4.5" fill="#e2e8f0"/>
-  <rect x="188" y="592" width="226.5" height="9" rx="4.5" fill="#94a3b8"/>
-  <text x="616" y="586" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">8,365 QPS (p99 11.3 ms)</text>
-  <text x="616" y="601" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 4,577 QPS (p99 27.5 ms)</text>
+  <rect x="188" y="592" width="314.1" height="9" rx="4.5" fill="#94a3b8"/>
+  <text x="616" y="586" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">5,985 QPS (p99 15.4 ms)</text>
+  <text x="616" y="601" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">etcd 4,541 QPS (p99 29.0 ms)</text>
   <rect x="884" y="574" width="112" height="32" rx="8" fill="#fff7ed" stroke="#fdba74" stroke-width="1"/>
-  <text x="940.0" y="589" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">1.83×</text>
-  <text x="940.0" y="601" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">2.44× lower p99</text>
+  <text x="940.0" y="589" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#c2410c">1.32×</text>
+  <text x="940.0" y="601" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">1.89× lower p99</text>
   <rect x="28" y="626" width="984" height="86" rx="11" fill="#f8fafc" stroke="#d8e0ea" stroke-width="1"/>
-  <text x="44" y="649" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">40 ms WAN RTT · Unmodified Go benchmark Put</text>
-  <text x="996" y="648" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">3-Node F_FULLFSYNC · c=8 · Zero client code change via kvox proxy</text>
+  <text x="44" y="649" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">40 ms WAN RTT · Opt-in CURP 1-RTT Put</text>
+  <text x="996" y="648" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">3-Node F_FULLFSYNC · c=8 · --enable-curp · 100% fast path</text>
   <line x1="44" y1="659" x2="996" y2="659" stroke="#d8e0ea" stroke-width="1" opacity="0.7"/>
-  <text x="44" y="690" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#475569">CURP 1-RTT Proxy</text>
+  <text x="44" y="690" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#475569">CURP 1-RTT</text>
   <rect x="188" y="672" width="414" height="12" rx="6" fill="#e2e8f0"/>
   <rect x="188" y="672" width="414" height="12" rx="6" fill="url(#kvoxCyan)"/>
   <rect x="188" y="688" width="414" height="9" rx="4.5" fill="#e2e8f0"/>
-  <rect x="188" y="688" width="196.5" height="9" rx="4.5" fill="#94a3b8"/>
-  <text x="616" y="682" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">151.3 QPS (avg 52.5 ms · 99.75%)</text>
-  <text x="616" y="697" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">2-RTT Raft 71.8 QPS (avg 110.7 ms)</text>
+  <rect x="188" y="688" width="197.3" height="9" rx="4.5" fill="#94a3b8"/>
+  <text x="616" y="682" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="700" fill="#0f172a">157.4 QPS (avg 50.6 ms · 100%)</text>
+  <text x="616" y="697" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" fill="#64748b">2-RTT Raft 75.0 QPS (avg 104.4 ms)</text>
   <rect x="884" y="670" width="112" height="32" rx="8" fill="#f0f9ff" stroke="#7dd3fc" stroke-width="1"/>
-  <text x="940.0" y="685" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#0369a1">2.11×</text>
-  <text x="940.0" y="697" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">-52.6% avg lat</text>
-  <text x="32" y="733" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Source: BENCHMARK_REPORT.md · Reproducible via make bench, make k8s, and make proxy-wan · Full mTLS Range shows conservative lower bound (825k of 825k–831k QPS).</text>
+  <text x="940.0" y="685" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="13.5" font-weight="800" fill="#0369a1">2.10×</text>
+  <text x="940.0" y="697" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="9.2" font-weight="600" fill="#475569">-51.5% avg lat</text>
+  <text x="32" y="733" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="#64748b">Source: BENCHMARK_REPORT.md · Default rows run RFC h2+hyper, --wal-sync-mode=full, and safe --lease-read=false (opt-in LeaseRead: 483k–525k plain / 458k mTLS).</text>
 </svg>

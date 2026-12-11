@@ -3,12 +3,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use futures::Stream;
 use kvox_consensus::{ConsensusError, MemberInfo, ProposeId};
 use kvox_mvcc::{
-    hash_password_with_salt, AlarmAction, AlarmType, AuthCommand, AuthPermType, AuthPermission,
-    CommandResult, DeleteRangeCmd, DeleteRangeOutput, KeyRange, MvccError, PutCmd, PutOutput,
-    RangeCmd, RangeOutput, StateMachineCommand, TxnCmd, TxnOpResult, TxnOutput,
+    complete_login, hash_password_with_salt, is_valid_hashed_password, prefix_end, AlarmAction,
+    AlarmType, AuthCommand, AuthPermType, AuthPermission, CommandResult, DeleteRangeCmd,
+    DeleteRangeOutput, KeyRange, MvccError, PutCmd, PutOutput, RangeCmd, RangeOutput,
+    StateMachineCommand, TxnCmd, TxnOpResult, TxnOutput,
 };
 use kvox_proto::authpb;
 use kvox_proto::curppb;
@@ -25,6 +27,14 @@ use kvox_proto::etcdserverpb::lease_server::Lease;
 use kvox_proto::etcdserverpb::maintenance_client::MaintenanceClient;
 use kvox_proto::etcdserverpb::maintenance_server::Maintenance;
 use kvox_proto::etcdserverpb::watch_server::Watch;
+use kvox_proto::healthpb;
+use kvox_proto::healthpb::health_server::Health;
+use kvox_proto::v3electionpb;
+use kvox_proto::v3electionpb::election_client::ElectionClient;
+use kvox_proto::v3electionpb::election_server::Election;
+use kvox_proto::v3lockpb;
+use kvox_proto::v3lockpb::lock_client::LockClient;
+use kvox_proto::v3lockpb::lock_server::Lock;
 use rand::RngCore;
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
@@ -175,6 +185,9 @@ pub fn map_node_err(err: NodeError) -> Status {
         NodeError::Consensus(ConsensusError::TransferInProgress) => {
             Status::unavailable("etcdserver: leader transfer in progress")
         }
+        NodeError::Consensus(ConsensusError::UnhealthyCluster) => {
+            Status::failed_precondition("etcdserver: unhealthy cluster")
+        }
         NodeError::Consensus(_) | NodeError::Canceled => {
             Status::unavailable("etcdserver: leader changed")
         }
@@ -204,6 +217,17 @@ impl GrpcService {
 
     fn map_err(err: NodeError) -> Status {
         map_node_err(err)
+    }
+
+    #[allow(clippy::result_large_err)]
+    #[inline]
+    fn reject_if_learner(&self) -> Result<(), Status> {
+        if self.node.is_learner() {
+            return Err(Status::failed_precondition(
+                "etcdserver: rpc not supported for learner",
+            ));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -284,10 +308,18 @@ impl GrpcService {
     }
 
     #[inline]
-    fn extract_creds<T>(&self, req: &Request<T>) -> AuthCreds {
+    fn extract_unary_creds<T>(&self, req: &Request<T>) -> AuthCreds {
+        // Zero-allocation fast path for unary RPCs when Auth is disabled (default).
         if !self.node.is_auth_enabled() {
             return AuthCreds::None;
         }
+        self.extract_creds(req)
+    }
+
+    #[inline]
+    fn extract_creds<T>(&self, req: &Request<T>) -> AuthCreds {
+        // Always extract caller credentials (even if Auth is currently off) so long-lived
+        // streams (`Watch`, `LeaseKeepAlive`) can re-verify them if Auth is enabled mid-stream!
         if let Some(tok) = req
             .metadata()
             .get("token")
@@ -436,8 +468,11 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::RangeRequest>,
     ) -> Result<Response<etcdserverpb::RangeResponse>, Status> {
-        let token = self.extract_creds(&request);
+        let token = self.extract_unary_creds(&request);
         let req = request.into_inner();
+        if !req.serializable {
+            self.reject_if_learner()?;
+        }
         if self.node.is_auth_enabled() {
             self.node
                 .check_kv_permission(&token, &req.key, &req.range_end, false)
@@ -446,6 +481,33 @@ impl Kv for GrpcService {
         let serializable = req.serializable;
         let keys_only = req.keys_only;
 
+        // Zero-clone fast path for local single-key latest reads (LeaseRead or serializable).
+        if req.range_end.is_empty()
+            && req.revision == 0
+            && !req.count_only
+            && req.min_mod_revision <= 0
+            && req.max_mod_revision <= 0
+            && req.min_create_revision <= 0
+            && req.max_create_revision <= 0
+            && (serializable || (self.node.is_leader() && !self.node.is_draining()))
+        {
+            if let Some(res) = self.node.try_inline_fast_get(&req.key, serializable) {
+                let (rev, kv) = res.map_err(Self::map_err)?;
+                let mut kvs = Vec::with_capacity(usize::from(kv.is_some()));
+                let count = i64::from(kv.is_some());
+                if let Some(stored) = kv {
+                    kvs.push(stored.to_proto(keys_only));
+                }
+                return Ok(Response::new(etcdserverpb::RangeResponse {
+                    header: Some(self.header(rev)),
+                    kvs,
+                    more: false,
+                    count,
+                }));
+            }
+        }
+
+        let cmd = RangeCmd::from_proto(req.clone());
         const MAX_HANDOFF_ATTEMPTS: usize = 30;
         for attempt in 0..MAX_HANDOFF_ATTEMPTS {
             if !serializable && (!self.node.is_leader() || self.node.is_draining()) {
@@ -469,7 +531,6 @@ impl Kv for GrpcService {
             }
 
             let t0 = Instant::now();
-            let cmd = RangeCmd::from_proto(req.clone());
             match self.node.range(&cmd, serializable).await {
                 Ok(out) => {
                     self.node
@@ -497,6 +558,9 @@ impl Kv for GrpcService {
     ) -> Result<Response<Self::RangeStreamStream>, Status> {
         let token = self.extract_creds(&request);
         let req = request.into_inner();
+        if !req.serializable {
+            self.reject_if_learner()?;
+        }
         if self.node.is_auth_enabled() {
             self.node
                 .check_kv_permission(&token, &req.key, &req.range_end, false)
@@ -552,6 +616,7 @@ impl Kv for GrpcService {
             let range_end = req.range_end.clone();
             let mut pin_rev = req.revision;
             let mut first_page = true;
+            let mut total_count = 0i64;
 
             loop {
                 let page_limit = remaining.min(PAGE_SIZE);
@@ -573,19 +638,41 @@ impl Kv for GrpcService {
                         return;
                     }
                 };
-                if first_page && pin_rev <= 0 {
-                    pin_rev = out.revision;
+                if first_page {
+                    if pin_rev <= 0 {
+                        pin_rev = out.revision;
+                    }
+                    total_count = out.count;
                 }
                 first_page = false;
 
                 let last_key = out.kvs.last().map(|kv| kv.key.clone());
                 let fetched = out.kvs.len() as i64;
-                let has_more = out.more && fetched > 0;
+                let page_has_more = out.more && fetched > 0;
                 remaining = remaining.saturating_sub(fetched);
-                let done = !has_more || remaining == 0;
+                let done = !page_has_more || remaining == 0;
 
-                let mut resp = svc.convert_range(out, keys_only);
-                resp.more = !done;
+                // Strictly follow `rpc.proto` RangeStream contract:
+                // - Intermediate chunks carry ONLY `kvs` (header=None, count=0, more=false).
+                // - Final chunk carries `header` (at pinned rev), full range `count`, and
+                //   `more = page_has_more` (true when user `limit` stopped with more keys left!).
+                let kvs: Vec<kvox_proto::mvccpb::KeyValue> =
+                    out.kvs.iter().map(|kv| kv.to_proto(keys_only)).collect();
+                let resp = if done {
+                    etcdserverpb::RangeResponse {
+                        header: Some(svc.header(pin_rev)),
+                        kvs,
+                        more: page_has_more,
+                        count: total_count,
+                    }
+                } else {
+                    etcdserverpb::RangeResponse {
+                        header: None,
+                        kvs,
+                        more: false,
+                        count: 0,
+                    }
+                };
                 if tx
                     .send(Ok(etcdserverpb::RangeStreamResponse {
                         range_response: Some(resp),
@@ -615,11 +702,12 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::PutRequest>,
     ) -> Result<Response<etcdserverpb::PutResponse>, Status> {
-        let token = self.extract_creds(&request);
+        self.reject_if_learner()?;
+        let token = self.extract_unary_creds(&request);
         let req = request.into_inner();
         if self.node.is_auth_enabled() {
             self.node
-                .check_kv_permission(&token, &req.key, &[], true)
+                .check_put_permission(&token, &req.key, req.prev_kv, req.lease)
                 .map_err(Self::map_err)?;
         }
 
@@ -681,11 +769,12 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::DeleteRangeRequest>,
     ) -> Result<Response<etcdserverpb::DeleteRangeResponse>, Status> {
-        let token = self.extract_creds(&request);
+        self.reject_if_learner()?;
+        let token = self.extract_unary_creds(&request);
         let req = request.into_inner();
         if self.node.is_auth_enabled() {
             self.node
-                .check_kv_permission(&token, &req.key, &req.range_end, true)
+                .check_delete_permission(&token, &req.key, &req.range_end, req.prev_kv)
                 .map_err(Self::map_err)?;
         }
 
@@ -743,10 +832,11 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::TxnRequest>,
     ) -> Result<Response<etcdserverpb::TxnResponse>, Status> {
-        let token = self.extract_creds(&request);
+        self.reject_if_learner()?;
+        let token = self.extract_unary_creds(&request);
         let req = request.into_inner();
         let auth_enabled = self.node.is_auth_enabled();
-        let txn_cmd = TxnCmd::from_proto(req.clone());
+        let txn_cmd = TxnCmd::try_from_proto(req.clone()).map_err(Status::invalid_argument)?;
         if auth_enabled {
             self.node
                 .check_txn_permission(&token, &txn_cmd)
@@ -781,8 +871,15 @@ impl Kv for GrpcService {
                 .kv_txn_total
                 .fetch_add(1, Ordering::Relaxed);
             if is_readonly {
+                let t0 = Instant::now();
                 match self.node.eval_readonly_txn(&txn_cmd).await {
-                    Ok(out) => return Ok(Response::new(self.convert_txn(out))),
+                    Ok(out) => {
+                        self.node
+                            .metrics
+                            .txn_latency
+                            .observe_ns(t0.elapsed().as_nanos() as u64);
+                        return Ok(Response::new(self.convert_txn(out)));
+                    }
                     Err(e)
                         if Self::is_read_retryable_err(&e)
                             && attempt + 1 < MAX_HANDOFF_ATTEMPTS =>
@@ -826,7 +923,8 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::CompactionRequest>,
     ) -> Result<Response<etcdserverpb::CompactionResponse>, Status> {
-        let token = self.extract_creds(&request);
+        self.reject_if_learner()?;
+        let token = self.extract_unary_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
                 .check_root_permission(&token)
@@ -865,6 +963,12 @@ impl Kv for GrpcService {
             match self.node.propose(cmd).await {
                 Ok(CommandResult::Compact { revision }) => {
                     if physical {
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while !self.node.mvcc.is_physically_compacted(req.revision)
+                            && Instant::now() < deadline
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
                         let _ = self.node.mvcc.gc_cold_segments();
                     }
                     return Ok(Response::new(etcdserverpb::CompactionResponse {
@@ -894,19 +998,156 @@ impl Watch for GrpcService {
         &self,
         request: Request<Streaming<etcdserverpb::WatchRequest>>,
     ) -> Result<Response<Self::WatchStream>, Status> {
+        self.reject_if_learner()?;
+        let require_leader = request
+            .metadata()
+            .get("hasleader")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "true");
+        if require_leader && self.node.leader_id().is_none() {
+            return Err(Status::unavailable("etcdserver: no leader"));
+        }
+        let token = self.extract_creds(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_authenticated(&token)
+                .map_err(Self::map_err)?;
+        }
         let mut inbound = request.into_inner();
-        let (out_tx, out_rx) = mpsc::channel::<Result<etcdserverpb::WatchResponse, Status>>(1024);
+        // Bounded to 32 frames so HTTP/2 flow-control backpressure propagates promptly to
+        // `WatchHub`'s per-watcher channel, demoting slow consumers to unsynced cold replay
+        // without unbounded heap buffering or dropped events.
+        let (out_tx, out_rx) = mpsc::channel::<Result<etcdserverpb::WatchResponse, Status>>(32);
         let svc = self.clone();
 
         tokio::spawn(async move {
+            const WATCH_FRAGMENT_BYTES: usize = 1_500_000;
             // Single multiplexed event pump for all Watchers on this stream (zero per-Watcher tasks!).
-            let mut active: FxHashMap<i64, (Arc<Watcher>, i64)> = FxHashMap::default();
+            // Each active entry tracks `(Watcher, last_rev, raw_key, raw_range_end, fragment)` so
+            // active watchers are immediately canceled on token expiry / RBAC revocation.
+            let mut active: FxHashMap<i64, (Arc<Watcher>, i64, bytes::Bytes, bytes::Bytes, bool)> =
+                FxHashMap::default();
             let mut rx_map: StreamMap<i64, ReceiverStream<etcdserverpb::WatchResponse>> =
                 StreamMap::new();
             let max_per_stream = svc.node.cfg.max_watchers_per_stream.max(1);
+            let mut auth_check_iv = tokio::time::interval(Duration::from_secs(1));
+            auth_check_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_checked_auth_rev = svc.node.mvcc.auth_revision();
+            let leader_check_period =
+                Duration::from_millis(svc.node.cfg.election_timeout_min_ms.clamp(50, 300));
+            let mut leader_check_iv = tokio::time::interval(leader_check_period);
+            leader_check_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let prog_secs = svc.node.cfg.watch_progress_notify_interval_secs;
+            let mut progress_iv = if prog_secs > 0 {
+                let mut iv = tokio::time::interval(Duration::from_secs(prog_secs));
+                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                iv.tick().await;
+                Some(iv)
+            } else {
+                None
+            };
 
             loop {
+                let progress_fut = async {
+                    match progress_iv.as_mut() {
+                        Some(iv) => {
+                            iv.tick().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 tokio::select! {
+                    _ = leader_check_iv.tick(), if require_leader => {
+                        if svc.node.leader_id().is_none() {
+                            let _ = out_tx
+                                .send(Err(Status::unavailable("etcdserver: no leader")))
+                                .await;
+                            break;
+                        }
+                    }
+
+                    _ = progress_fut => {
+                        if !active.is_empty() {
+                            let cur_rev = svc.node.mvcc.current_revision();
+                            let term = svc.node.current_term();
+                            for (w, _, _, _, _) in active.values() {
+                                if w.progress_notify {
+                                    svc.node.watch_hub.send_progress_notify(
+                                        w,
+                                        svc.node.cfg.cluster_id,
+                                        svc.node.cfg.node_id,
+                                        term,
+                                        cur_rev,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    _ = auth_check_iv.tick() => {
+                        if svc.node.is_auth_enabled() && !active.is_empty() {
+                            let cur_auth_rev = svc.node.mvcc.auth_revision();
+                            match svc.node.verify_auth(&token) {
+                                Err(_) => {
+                                    // Token expired, user deleted, or password changed -> cancel all!
+                                    let cur_rev = svc.node.mvcc.current_revision();
+                                    let wids: Vec<i64> = active.keys().copied().collect();
+                                    for wid in wids {
+                                        if let Some((w, _, _, _, _)) = active.remove(&wid) {
+                                            svc.node.watch_hub.unregister(&w);
+                                        }
+                                        rx_map.remove(&wid);
+                                        let _ = out_tx
+                                            .send(Ok(etcdserverpb::WatchResponse {
+                                                header: Some(svc.header(cur_rev)),
+                                                watch_id: wid,
+                                                canceled: true,
+                                                cancel_reason: "etcdserver: invalid auth token".into(),
+                                                ..Default::default()
+                                            }))
+                                            .await;
+                                    }
+                                    let _ = out_tx
+                                        .send(Err(Status::unauthenticated(
+                                            "etcdserver: invalid auth token",
+                                        )))
+                                        .await;
+                                    break;
+                                }
+                                Ok(id) if !id.is_root && cur_auth_rev != last_checked_auth_rev => {
+                                    // Permissions changed -> cancel any watcher whose range is no longer permitted!
+                                    let revoked: Vec<i64> = active
+                                        .iter()
+                                        .filter(|(_, (_, _, k, re, _))| {
+                                            !svc.node
+                                                .mvcc
+                                                .auth_is_range_permitted(&id.username, k, re, false)
+                                        })
+                                        .map(|(&wid, _)| wid)
+                                        .collect();
+                                    let cur_rev = svc.node.mvcc.current_revision();
+                                    for wid in revoked {
+                                        if let Some((w, _, _, _, _)) = active.remove(&wid) {
+                                            svc.node.watch_hub.unregister(&w);
+                                        }
+                                        rx_map.remove(&wid);
+                                        let _ = out_tx
+                                            .send(Ok(etcdserverpb::WatchResponse {
+                                                header: Some(svc.header(cur_rev)),
+                                                watch_id: wid,
+                                                canceled: true,
+                                                cancel_reason: "etcdserver: permission denied".into(),
+                                                ..Default::default()
+                                            }))
+                                            .await;
+                                    }
+                                }
+                                Ok(_) => {}
+                            }
+                            last_checked_auth_rev = cur_auth_rev;
+                        }
+                    }
+
                     maybe_in = inbound.next() => {
                         let Some(item) = maybe_in else { break };
                         let req = match item {
@@ -915,6 +1156,80 @@ impl Watch for GrpcService {
                         };
                         match req.request_union {
                             Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(create)) => {
+                                if create.start_revision < 0 {
+                                    let cur_rev = svc.node.mvcc.current_revision();
+                                    let _ = out_tx
+                                        .send(Ok(etcdserverpb::WatchResponse {
+                                            header: Some(svc.header(cur_rev)),
+                                            watch_id: -1,
+                                            created: true,
+                                            canceled: true,
+                                            cancel_reason:
+                                                "etcdserver: mvcc: required revision has been compacted"
+                                                    .into(),
+                                            ..Default::default()
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                if !create.range_end.is_empty()
+                                    && create.range_end.as_ref() != [0u8]
+                                    && create.key >= create.range_end
+                                {
+                                    let cur_rev = svc.node.mvcc.current_revision();
+                                    let _ = out_tx
+                                        .send(Ok(etcdserverpb::WatchResponse {
+                                            header: Some(svc.header(cur_rev)),
+                                            watch_id: -1,
+                                            created: true,
+                                            canceled: true,
+                                            cancel_reason: "etcdserver: invalid watch range".into(),
+                                            ..Default::default()
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                if create.watch_id == -1
+                                    || (create.watch_id != 0
+                                        && active.contains_key(&create.watch_id))
+                                {
+                                    // Prevent overwriting & leaking an already-registered watcher!
+                                    let cur_rev = svc.node.mvcc.current_revision();
+                                    let _ = out_tx
+                                        .send(Ok(etcdserverpb::WatchResponse {
+                                            header: Some(svc.header(cur_rev)),
+                                            watch_id: -1,
+                                            created: true,
+                                            canceled: true,
+                                            cancel_reason: "mvcc: watch id already exists".into(),
+                                            ..Default::default()
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                if svc.node.is_auth_enabled() {
+                                    if let Err(err) = svc.node.check_kv_permission(
+                                        &token,
+                                        &create.key,
+                                        &create.range_end,
+                                        false,
+                                    ) {
+                                        // Cancel ONLY this watcher without disconnecting multiplexed stream!
+                                        let cur_rev = svc.node.mvcc.current_revision();
+                                        let reason = Self::map_err(err).message().to_string();
+                                        let _ = out_tx
+                                            .send(Ok(etcdserverpb::WatchResponse {
+                                                header: Some(svc.header(cur_rev)),
+                                                watch_id: -1,
+                                                created: true,
+                                                canceled: true,
+                                                cancel_reason: reason,
+                                                ..Default::default()
+                                            }))
+                                            .await;
+                                        continue;
+                                    }
+                                }
                                 if active.len() >= max_per_stream {
                                     let cur_rev = svc.node.mvcc.current_revision();
                                     let _ = out_tx
@@ -928,6 +1243,8 @@ impl Watch for GrpcService {
                                         .await;
                                     continue;
                                 }
+                                let raw_key = create.key.clone();
+                                let raw_range_end = create.range_end.clone();
                                 let range = KeyRange::from_etcd(create.key, create.range_end);
                                 let mut filters = 0u8;
                                 for f in &create.filters {
@@ -1008,13 +1325,22 @@ impl Watch for GrpcService {
                                         } else {
                                             created_rev
                                         };
-                                        active.insert(watch_id, (watcher, start_floor));
+                                        active.insert(
+                                            watch_id,
+                                            (
+                                                watcher,
+                                                start_floor,
+                                                raw_key,
+                                                raw_range_end,
+                                                create.fragment,
+                                            ),
+                                        );
                                         rx_map.insert(watch_id, ReceiverStream::new(w_rx));
                                     }
                                 }
                             }
                             Some(etcdserverpb::watch_request::RequestUnion::CancelRequest(cancel)) => {
-                                if let Some((w, _)) = active.remove(&cancel.watch_id) {
+                                if let Some((w, _, _, _, _)) = active.remove(&cancel.watch_id) {
                                     svc.node.watch_hub.unregister(&w);
                                 }
                                 rx_map.remove(&cancel.watch_id);
@@ -1033,45 +1359,144 @@ impl Watch for GrpcService {
                                     .await;
                             }
                             Some(etcdserverpb::watch_request::RequestUnion::ProgressRequest(_)) => {
+                                if svc.node.is_auth_enabled() {
+                                    if let Err(err) = svc.node.check_authenticated(&token) {
+                                        let _ = out_tx.send(Err(Self::map_err(err))).await;
+                                        break;
+                                    }
+                                }
                                 let cur_rev = svc.node.mvcc.current_revision();
-                                let _ = out_tx
-                                    .send(Ok(etcdserverpb::WatchResponse {
-                                        header: Some(svc.header(cur_rev)),
-                                        watch_id: -1,
-                                        created: false,
-                                        canceled: false,
-                                        compact_revision: 0,
-                                        cancel_reason: String::new(),
-                                        fragment: false,
-                                        events: Vec::new(),
-                                    }))
-                                    .await;
+                                if active.is_empty() {
+                                    let _ = out_tx
+                                        .send(Ok(etcdserverpb::WatchResponse {
+                                            header: Some(svc.header(cur_rev)),
+                                            watch_id: -1,
+                                            created: false,
+                                            canceled: false,
+                                            compact_revision: 0,
+                                            cancel_reason: String::new(),
+                                            fragment: false,
+                                            events: Vec::new(),
+                                        }))
+                                        .await;
+                                } else {
+                                    // Route through WatchHub::send_progress_notify so progress
+                                    // responses are FIFO-ordered behind all earlier events and
+                                    // emitted ONLY for `synced` watchers (strictly monotonic!).
+                                    let term = svc.node.current_term();
+                                    for (w, _, _, _, _) in active.values() {
+                                        svc.node.watch_hub.send_progress_notify(
+                                            w,
+                                            svc.node.cfg.cluster_id,
+                                            svc.node.cfg.node_id,
+                                            term,
+                                            cur_rev,
+                                        );
+                                    }
+                                }
                             }
                             None => {}
                         }
                     }
 
                     Some((wid, resp)) = rx_map.next(), if !rx_map.is_empty() => {
-                        let Some((watcher, last_rev)) = active.get_mut(&wid) else {
+                        let Some((watcher, last_rev, raw_key, raw_range_end, frag_enabled)) =
+                            active.get_mut(&wid)
+                        else {
                             continue;
                         };
+                        let frag_enabled = *frag_enabled;
+                        if svc.node.is_auth_enabled() {
+                            if let Err(err) = svc.node.check_kv_permission(
+                                &token,
+                                raw_key,
+                                raw_range_end,
+                                false,
+                            ) {
+                                let cur_rev = svc.node.mvcc.current_revision();
+                                let reason = Self::map_err(err).message().to_string();
+                                if let Some((w, _, _, _, _)) = active.remove(&wid) {
+                                    svc.node.watch_hub.unregister(&w);
+                                }
+                                rx_map.remove(&wid);
+                                let _ = out_tx
+                                    .send(Ok(etcdserverpb::WatchResponse {
+                                        header: Some(svc.header(cur_rev)),
+                                        watch_id: wid,
+                                        canceled: true,
+                                        cancel_reason: reason,
+                                        ..Default::default()
+                                    }))
+                                    .await;
+                                continue;
+                            }
+                        }
                         if watcher.is_unsynced() {
                             svc.node.watch_hub.notify_unsynced();
                         }
                         if resp.canceled {
                             let _ = out_tx.send(Ok(resp)).await;
-                            if let Some((w, _)) = active.remove(&wid) {
+                            if let Some((w, _, _, _, _)) = active.remove(&wid) {
                                 svc.node.watch_hub.unregister(&w);
                             }
                             rx_map.remove(&wid);
                             continue;
                         }
                         let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
+                        let is_progress = resp.events.is_empty() && !resp.created && !resp.canceled;
+                        if is_progress {
+                            if ev_rev < *last_rev {
+                                continue;
+                            }
+                            *last_rev = (*last_rev).max(ev_rev);
+                            if out_tx.send(Ok(resp)).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         if ev_rev <= *last_rev {
                             continue;
                         }
                         *last_rev = ev_rev;
-                        if out_tx.send(Ok(resp)).await.is_err() {
+                        if frag_enabled && resp.events.len() > 1 {
+                            let mut chunks: Vec<Vec<kvox_proto::mvccpb::Event>> = Vec::new();
+                            let mut cur_chunk = Vec::new();
+                            let mut cur_bytes = 0usize;
+                            for ev in resp.events {
+                                let sz = ev.kv.as_ref().map_or(0, |k| k.key.len() + k.value.len() + 64)
+                                    + ev.prev_kv.as_ref().map_or(0, |k| k.key.len() + k.value.len() + 64);
+                                if !cur_chunk.is_empty() && cur_bytes + sz > WATCH_FRAGMENT_BYTES {
+                                    chunks.push(std::mem::take(&mut cur_chunk));
+                                    cur_bytes = 0;
+                                }
+                                cur_bytes += sz;
+                                cur_chunk.push(ev);
+                            }
+                            if !cur_chunk.is_empty() {
+                                chunks.push(cur_chunk);
+                            }
+                            let n_chunks = chunks.len();
+                            let mut send_closed = false;
+                            for (idx, evs) in chunks.into_iter().enumerate() {
+                                let chunk_resp = etcdserverpb::WatchResponse {
+                                    header: resp.header,
+                                    watch_id: resp.watch_id,
+                                    created: false,
+                                    canceled: false,
+                                    compact_revision: 0,
+                                    cancel_reason: String::new(),
+                                    fragment: idx + 1 < n_chunks,
+                                    events: evs,
+                                };
+                                if out_tx.send(Ok(chunk_resp)).await.is_err() {
+                                    send_closed = true;
+                                    break;
+                                }
+                            }
+                            if send_closed {
+                                break;
+                            }
+                        } else if out_tx.send(Ok(resp)).await.is_err() {
                             break;
                         }
                     }
@@ -1079,7 +1504,7 @@ impl Watch for GrpcService {
             }
 
             // Cleanup all watchers registered on this stream upon client disconnect.
-            for (_id, (w, _)) in active {
+            for (_id, (w, _, _, _, _)) in active {
                 svc.node.watch_hub.unregister(&w);
             }
         });
@@ -1097,6 +1522,7 @@ impl Lease for GrpcService {
         &self,
         request: Request<etcdserverpb::LeaseGrantRequest>,
     ) -> Result<Response<etcdserverpb::LeaseGrantResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1104,6 +1530,11 @@ impl Lease for GrpcService {
                 .map_err(Self::map_err)?;
         }
         let mut req = request.into_inner();
+        if req.id < 0 {
+            return Err(Status::invalid_argument(
+                "etcdserver: lease id cannot be negative",
+            ));
+        }
         const MAX_HANDOFF_ATTEMPTS: usize = 30;
         for attempt in 0..MAX_HANDOFF_ATTEMPTS {
             if !self.node.is_leader() || self.node.is_draining() {
@@ -1160,13 +1591,14 @@ impl Lease for GrpcService {
         &self,
         request: Request<etcdserverpb::LeaseRevokeRequest>,
     ) -> Result<Response<etcdserverpb::LeaseRevokeResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
+        let req = request.into_inner();
         if self.node.is_auth_enabled() {
             self.node
-                .check_authenticated(&token)
+                .check_lease_write_permission(&token, req.id)
                 .map_err(Self::map_err)?;
         }
-        let req = request.into_inner();
         const MAX_HANDOFF_ATTEMPTS: usize = 30;
         for attempt in 0..MAX_HANDOFF_ATTEMPTS {
             if !self.node.is_leader() || self.node.is_draining() {
@@ -1212,34 +1644,140 @@ impl Lease for GrpcService {
         &self,
         request: Request<Streaming<etcdserverpb::LeaseKeepAliveRequest>>,
     ) -> Result<Response<Self::LeaseKeepAliveStream>, Status> {
+        self.reject_if_learner()?;
+        let require_leader = request
+            .metadata()
+            .get("hasleader")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "true");
+        if require_leader && self.node.leader_id().is_none() {
+            return Err(Status::unavailable("etcdserver: no leader"));
+        }
+        let token = self.extract_creds(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_authenticated(&token)
+                .map_err(Self::map_err)?;
+        }
         let mut inbound = request.into_inner();
         let (tx, rx) = mpsc::channel(256);
         let svc = self.clone();
 
         tokio::spawn(async move {
-            while let Some(Ok(req)) = inbound.next().await {
-                if !svc.node.is_leader() {
-                    if let Ok(ch) = svc.node.leader_channel().await {
-                        let mut client = LeaseClient::new(ch);
-                        let single = tokio_stream::once(req);
-                        if let Ok(resp_stream) = client.lease_keep_alive(single).await {
-                            let mut inner = resp_stream.into_inner();
-                            if let Some(Ok(resp)) = inner.next().await {
-                                if tx.send(Ok(resp)).await.is_err() {
-                                    break;
+            let mut leader_tick = tokio::time::interval(Duration::from_millis(100));
+            leader_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Persistent multiplexed forwarding stream when acting as follower (reused across pings!).
+            let mut fwd_stream: Option<(
+                u64,
+                mpsc::Sender<etcdserverpb::LeaseKeepAliveRequest>,
+                Streaming<etcdserverpb::LeaseKeepAliveResponse>,
+            )> = None;
+
+            loop {
+                let maybe_req = tokio::select! {
+                    biased;
+                    _ = leader_tick.tick(), if require_leader => {
+                        if svc.node.leader_id().is_none() {
+                            let _ = tx
+                                .send(Err(Status::unavailable("etcdserver: no leader")))
+                                .await;
+                            break;
+                        }
+                        continue;
+                    }
+                    item = inbound.next() => item,
+                };
+                let Some(Ok(req)) = maybe_req else { break };
+                if svc.node.is_auth_enabled() {
+                    if let Err(err) = svc.node.check_lease_write_permission(&token, req.id) {
+                        let _ = tx.send(Err(Self::map_err(err))).await;
+                        break;
+                    }
+                }
+                if !svc.node.is_leader() || svc.node.is_draining() {
+                    let mut forwarded_resp = None;
+                    for attempt in 0..3usize {
+                        let Some(cur_lid) = svc.node.leader_id() else {
+                            break;
+                        };
+                        let need_new = fwd_stream
+                            .as_ref()
+                            .is_none_or(|(lid, _, _)| *lid != cur_lid);
+                        if need_new {
+                            fwd_stream = None;
+                            if let Ok(ch) = svc.node.leader_channel().await {
+                                let mut client = Self::forward_lease_client(ch);
+                                let (f_tx, f_rx) = mpsc::channel(64);
+                                if let Ok(resp) = client
+                                    .lease_keep_alive(
+                                        svc.forward_req(ReceiverStream::new(f_rx), &token),
+                                    )
+                                    .await
+                                {
+                                    fwd_stream = Some((cur_lid, f_tx, resp.into_inner()));
+                                } else {
+                                    svc.node.evict_peer_channel(cur_lid);
                                 }
-                                continue;
                             }
                         }
+                        if let Some((lid, ref f_tx, ref mut f_rx)) = fwd_stream {
+                            if f_tx.send(req).await.is_ok() {
+                                if let Some(Ok(resp)) = f_rx.next().await {
+                                    forwarded_resp = Some(resp);
+                                    break;
+                                }
+                            }
+                            svc.node.evict_peer_channel(lid);
+                            fwd_stream = None;
+                        }
+                        if attempt + 1 < 3 {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                        }
                     }
-                    let _ = tx
-                        .send(Err(Status::unavailable("leader unavailable")))
-                        .await;
-                    break;
+                    match forwarded_resp {
+                        Some(resp) => {
+                            if tx.send(Ok(resp)).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        None => {
+                            let _ = tx
+                                .send(Err(Status::unavailable("etcdserver: no leader")))
+                                .await;
+                            break;
+                        }
+                    }
                 }
 
-                let ttl = svc.node.lease_tracker.keep_alive(req.id).unwrap_or(0);
+                // Drop any old follower forwarding stream if we became leader.
+                fwd_stream = None;
+                // Linearizable leader barrier: prevents a partitioned ex-leader from renewing a
+                // lease that the real leader already expired!
+                if let Err(err) = svc.node.linearizable_barrier().await {
+                    let _ = tx.send(Err(Self::map_err(err))).await;
+                    break;
+                }
+                let had_checkpoint = svc
+                    .node
+                    .mvcc
+                    .lease_info(req.id)
+                    .is_some_and(|l| l.remaining_ttl.is_some());
                 let cur_rev = svc.node.mvcc.current_revision();
+                let ttl = svc.node.lease_tracker.keep_alive(req.id).unwrap_or(0);
+                // If an earlier checkpoint persisted a shorter `remaining_ttl`, refresh it
+                // asynchronously so rapid leader failover sees the renewed TTL.
+                if ttl > 0 && had_checkpoint {
+                    let node_bg = Arc::clone(&svc.node);
+                    let lid = req.id;
+                    tokio::spawn(async move {
+                        let _ = node_bg
+                            .propose(StateMachineCommand::LeaseCheckpoint {
+                                checkpoints: vec![(lid, ttl)],
+                            })
+                            .await;
+                    });
+                }
                 let resp = etcdserverpb::LeaseKeepAliveResponse {
                     header: Some(svc.header(cur_rev)),
                     id: req.id,
@@ -1258,57 +1796,86 @@ impl Lease for GrpcService {
         &self,
         request: Request<etcdserverpb::LeaseTimeToLiveRequest>,
     ) -> Result<Response<etcdserverpb::LeaseTimeToLiveResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
-        if self.node.is_auth_enabled() {
-            self.node
-                .check_authenticated(&token)
-                .map_err(Self::map_err)?;
-        }
         let req = request.into_inner();
-        if !self.node.is_leader() {
+        let checked_auth_rev = if self.node.is_auth_enabled() {
+            if req.keys {
+                self.node
+                    .check_lease_read_permission(&token, req.id)
+                    .map_err(Self::map_err)?
+            } else {
+                self.node
+                    .check_authenticated(&token)
+                    .map_err(Self::map_err)?;
+                self.node.mvcc.auth_revision()
+            }
+        } else {
+            0
+        };
+        if !self.node.is_leader() || self.node.is_draining() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_lease_client(ch);
             return client
                 .lease_time_to_live(self.forward_req(req, &token))
                 .await;
         }
+        // Linearizable leader barrier: ensures TTL reflects committed cluster state.
+        self.node
+            .linearizable_barrier()
+            .await
+            .map_err(Self::map_err)?;
         let cur_rev = self.node.mvcc.current_revision();
-        match self.node.mvcc.lease_info(req.id) {
+        let resp = match self.node.mvcc.lease_info(req.id) {
             Some(info) => {
                 let remaining = self
                     .node
                     .lease_tracker
                     .remaining_ttl(req.id)
                     .unwrap_or(info.granted_ttl);
-                Ok(Response::new(etcdserverpb::LeaseTimeToLiveResponse {
+                etcdserverpb::LeaseTimeToLiveResponse {
                     header: Some(self.header(cur_rev)),
                     id: info.id,
                     ttl: remaining,
                     granted_ttl: info.granted_ttl,
                     keys: if req.keys { info.keys } else { Vec::new() },
-                }))
+                }
             }
-            None => Ok(Response::new(etcdserverpb::LeaseTimeToLiveResponse {
+            None => etcdserverpb::LeaseTimeToLiveResponse {
                 header: Some(self.header(cur_rev)),
                 id: req.id,
                 ttl: -1,
                 granted_ttl: 0,
                 keys: Vec::new(),
-            })),
+            },
+        };
+        if req.keys
+            && self.node.is_auth_enabled()
+            && self.node.mvcc.auth_revision() != checked_auth_rev
+        {
+            return Err(Status::unauthenticated(
+                "etcdserver: revision of auth store is old",
+            ));
         }
+        Ok(Response::new(resp))
     }
 
     async fn lease_leases(
         &self,
-        _request: Request<etcdserverpb::LeaseLeasesRequest>,
+        request: Request<etcdserverpb::LeaseLeasesRequest>,
     ) -> Result<Response<etcdserverpb::LeaseLeasesResponse>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        let leases_full = self.node.mvcc.list_leases_with_keys();
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_lease_leases_permission(&token, &leases_full)
+                .map_err(Self::map_err)?;
+        }
         let cur_rev = self.node.mvcc.current_revision();
-        let leases = self
-            .node
-            .mvcc
-            .list_leases()
+        let leases = leases_full
             .into_iter()
-            .map(|(id, _)| etcdserverpb::LeaseStatus { id })
+            .map(|l| etcdserverpb::LeaseStatus { id: l.id })
             .collect();
         Ok(Response::new(etcdserverpb::LeaseLeasesResponse {
             header: Some(self.header(cur_rev)),
@@ -1326,15 +1893,22 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::AlarmRequest>,
     ) -> Result<Response<etcdserverpb::AlarmResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
-        if self.node.is_auth_enabled() {
-            self.node
-                .check_root_permission(&token)
-                .map_err(Self::map_err)?;
-        }
         let req = request.into_inner();
         let action = AlarmAction::from_i32(req.action);
         let alarm = AlarmType::from_i32(req.alarm);
+        if self.node.is_auth_enabled() {
+            if action == AlarmAction::Get {
+                self.node
+                    .check_authenticated(&token)
+                    .map_err(Self::map_err)?;
+            } else {
+                self.node
+                    .check_root_permission(&token)
+                    .map_err(Self::map_err)?;
+            }
+        }
 
         if action == AlarmAction::Get {
             let cur_rev = self.node.mvcc.current_revision();
@@ -1395,8 +1969,14 @@ impl Maintenance for GrpcService {
 
     async fn status(
         &self,
-        _request: Request<etcdserverpb::StatusRequest>,
+        request: Request<etcdserverpb::StatusRequest>,
     ) -> Result<Response<etcdserverpb::StatusResponse>, Status> {
+        let token = self.extract_creds(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_authenticated(&token)
+                .map_err(Self::map_err)?;
+        }
         let cur_rev = self.node.mvcc.current_revision();
         let db_size = self.node.mvcc.approx_db_size().max(4096);
         let db_size_in_use = self.node.mvcc.db_size_in_use().max(4096);
@@ -1434,6 +2014,7 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::DefragmentRequest>,
     ) -> Result<Response<etcdserverpb::DefragmentResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1451,17 +2032,14 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::HashRequest>,
     ) -> Result<Response<etcdserverpb::HashResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
                 .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
-        let (h, rev, _) = self
-            .node
-            .mvcc
-            .hash_kv(0)
-            .map_err(|e| Self::map_err(e.into()))?;
+        let (h, rev) = self.node.mvcc.hash().map_err(|e| Self::map_err(e.into()))?;
         Ok(Response::new(etcdserverpb::HashResponse {
             header: Some(self.header(rev)),
             hash: h,
@@ -1472,6 +2050,7 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::HashKvRequest>,
     ) -> Result<Response<etcdserverpb::HashKvResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1514,6 +2093,7 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::MoveLeaderRequest>,
     ) -> Result<Response<etcdserverpb::MoveLeaderResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1548,6 +2128,7 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberAddRequest>,
     ) -> Result<Response<etcdserverpb::MemberAddResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1584,6 +2165,7 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberRemoveRequest>,
     ) -> Result<Response<etcdserverpb::MemberRemoveResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1591,6 +2173,37 @@ impl Cluster for GrpcService {
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
+        // Safe single-step `RemoveNode(leader)` handoff: transfer leadership to the healthiest
+        // voting follower BEFORE proposing `RemoveNode(self)` so 2→1 and 4→3 clusters never stall!
+        if self.node.is_leader()
+            && req.id == self.node.cfg.node_id
+            && self.node.shared.voter_count.load(Ordering::Acquire) >= 2
+        {
+            self.node
+                .transfer_leader_for_remove(req.id)
+                .await
+                .map_err(Self::map_err)?;
+            for attempt in 0..30usize {
+                if let Some((lid, ch)) = self.resolve_remote_leader_channel(attempt).await? {
+                    if lid != self.node.cfg.node_id {
+                        let mut client = Self::forward_cluster_client(ch);
+                        match client.member_remove(self.forward_req(req, &token)).await {
+                            Ok(resp) => return Ok(resp),
+                            Err(st) => {
+                                self.node.evict_peer_channel(lid);
+                                if Self::is_transient_forward_status(&st) && attempt + 1 < 30 {
+                                    tokio::time::sleep(Duration::from_millis(30)).await;
+                                    continue;
+                                }
+                                return Err(st);
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            return Err(Status::unavailable("etcdserver: no leader"));
+        }
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
@@ -1619,6 +2232,7 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberUpdateRequest>,
     ) -> Result<Response<etcdserverpb::MemberUpdateResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1654,6 +2268,7 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberListRequest>,
     ) -> Result<Response<etcdserverpb::MemberListResponse>, Status> {
+        self.reject_if_learner()?;
         let req = request.into_inner();
         if req.linearizable {
             if !self.node.is_leader() {
@@ -1690,6 +2305,7 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberPromoteRequest>,
     ) -> Result<Response<etcdserverpb::MemberPromoteResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1728,6 +2344,7 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthEnableRequest>,
     ) -> Result<Response<etcdserverpb::AuthEnableResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1764,6 +2381,7 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthDisableRequest>,
     ) -> Result<Response<etcdserverpb::AuthDisableResponse>, Status> {
+        self.reject_if_learner()?;
         let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
@@ -1796,8 +2414,24 @@ impl Auth for GrpcService {
 
     async fn auth_status(
         &self,
-        _request: Request<etcdserverpb::AuthStatusRequest>,
+        request: Request<etcdserverpb::AuthStatusRequest>,
     ) -> Result<Response<etcdserverpb::AuthStatusResponse>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            if let Ok(ch) = self.node.leader_channel().await {
+                let mut client = Self::forward_auth_client(ch);
+                if let Ok(resp) = client.auth_status(self.forward_req(req, &token)).await {
+                    return Ok(resp);
+                }
+            }
+        } else {
+            self.node
+                .linearizable_barrier()
+                .await
+                .map_err(Self::map_err)?;
+        }
         let (enabled, auth_revision) = self.node.mvcc.auth_status();
         let rev = self.node.mvcc.current_revision();
         Ok(Response::new(etcdserverpb::AuthStatusResponse {
@@ -1811,12 +2445,44 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthenticateRequest>,
     ) -> Result<Response<etcdserverpb::AuthenticateResponse>, Status> {
+        self.reject_if_learner()?;
         let req = request.into_inner();
-        let token = self
+        // Linearizable login: forward to leader (or execute quorum ReadIndex barrier on leader)
+        // so Authenticate never accepts revoked/deleted credentials on a stale follower!
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client.authenticate(req).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        self.node
+            .linearizable_barrier()
+            .await
+            .map_err(Self::map_err)?;
+        let auth_rev_before = self.node.mvcc.auth_revision();
+        let prepared = self
             .node
             .mvcc
-            .auth_authenticate(&req.name, &req.password, KvoxNode::unix_now_secs())
+            .auth_prepare_login(&req.name)
             .map_err(|e| Self::map_err(e.into()))?;
+        let pw = req.password;
+        let now_secs = KvoxNode::unix_now_secs();
+        // Run 100k-round PBKDF2-HMAC-SHA256 OFF the global MVCC lock & OFF async workers!
+        let token = tokio::task::spawn_blocking(move || complete_login(prepared, &pw, now_secs))
+            .await
+            .map_err(|_| Status::internal("auth worker task canceled"))?
+            .map_err(|e| Self::map_err(e.into()))?;
+        if self.node.mvcc.auth_revision() != auth_rev_before {
+            return Err(Status::unauthenticated(
+                "etcdserver: revision of auth store is old",
+            ));
+        }
         let rev = self.node.mvcc.current_revision();
         Ok(Response::new(etcdserverpb::AuthenticateResponse {
             header: Some(self.header(rev)),
@@ -1850,10 +2516,18 @@ impl Auth for GrpcService {
         let no_password = req.options.as_ref().is_some_and(|o| o.no_password);
         let hashed_password = if no_password {
             String::new()
-        } else if !req.hashed_password.is_empty() && req.hashed_password.starts_with("v1:") {
+        } else if !req.hashed_password.is_empty() {
+            if !is_valid_hashed_password(&req.hashed_password) {
+                return Err(Status::invalid_argument(
+                    "etcdserver: invalid hashed_password format (expected pbkdf2-sha256)",
+                ));
+            }
             req.hashed_password
         } else {
-            Self::hash_plaintext_password(&req.password)
+            let pw = req.password;
+            tokio::task::spawn_blocking(move || Self::hash_plaintext_password(&pw))
+                .await
+                .map_err(|_| Status::internal("password hashing task canceled"))?
         };
         let cmd = StateMachineCommand::Auth(AuthCommand::UserAdd {
             name: req.name,
@@ -1876,6 +2550,22 @@ impl Auth for GrpcService {
     ) -> Result<Response<etcdserverpb::AuthUserGetResponse>, Status> {
         let token = self.extract_creds(&request);
         let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client.user_get(self.forward_req(req, &token)).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        self.node
+            .linearizable_barrier()
+            .await
+            .map_err(Self::map_err)?;
         if self.node.is_auth_enabled() {
             let id = self.node.verify_auth(&token).map_err(Self::map_err)?;
             if !id.is_root && id.username != req.name {
@@ -1899,6 +2589,23 @@ impl Auth for GrpcService {
         request: Request<etcdserverpb::AuthUserListRequest>,
     ) -> Result<Response<etcdserverpb::AuthUserListResponse>, Status> {
         let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client.user_list(self.forward_req(req, &token)).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        self.node
+            .linearizable_barrier()
+            .await
+            .map_err(Self::map_err)?;
         if self.node.is_auth_enabled() {
             self.node
                 .check_root_permission(&token)
@@ -1951,13 +2658,13 @@ impl Auth for GrpcService {
         request: Request<etcdserverpb::AuthUserChangePasswordRequest>,
     ) -> Result<Response<etcdserverpb::AuthUserChangePasswordResponse>, Status> {
         let token = self.extract_creds(&request);
-        let req = request.into_inner();
+        // Match etcd v3.7: AuthUserChangePassword requires root (admin) role!
         if self.node.is_auth_enabled() {
-            let id = self.node.verify_auth(&token).map_err(Self::map_err)?;
-            if !id.is_root && id.username != req.name {
-                return Err(Status::permission_denied("etcdserver: permission denied"));
-            }
+            self.node
+                .check_root_permission(&token)
+                .map_err(Self::map_err)?;
         }
+        let req = request.into_inner();
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
@@ -1972,12 +2679,21 @@ impl Auth for GrpcService {
             }
             return res;
         }
-        let hashed_password =
-            if !req.hashed_password.is_empty() && req.hashed_password.starts_with("v1:") {
-                req.hashed_password
-            } else {
-                Self::hash_plaintext_password(&req.password)
-            };
+        let hashed_password = if !req.hashed_password.is_empty() {
+            if !is_valid_hashed_password(&req.hashed_password) {
+                return Err(Status::invalid_argument(
+                    "etcdserver: invalid hashed_password format (expected pbkdf2-sha256)",
+                ));
+            }
+            req.hashed_password
+        } else if req.password.is_empty() {
+            String::new()
+        } else {
+            let pw = req.password;
+            tokio::task::spawn_blocking(move || Self::hash_plaintext_password(&pw))
+                .await
+                .map_err(|_| Status::internal("password hashing task canceled"))?
+        };
         let cmd = StateMachineCommand::Auth(AuthCommand::UserChangePassword {
             name: req.name,
             hashed_password,
@@ -2108,6 +2824,22 @@ impl Auth for GrpcService {
     ) -> Result<Response<etcdserverpb::AuthRoleGetResponse>, Status> {
         let token = self.extract_creds(&request);
         let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client.role_get(self.forward_req(req, &token)).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        self.node
+            .linearizable_barrier()
+            .await
+            .map_err(Self::map_err)?;
         if self.node.is_auth_enabled() {
             let id = self.node.verify_auth(&token).map_err(Self::map_err)?;
             if !id.is_root {
@@ -2146,6 +2878,23 @@ impl Auth for GrpcService {
         request: Request<etcdserverpb::AuthRoleListRequest>,
     ) -> Result<Response<etcdserverpb::AuthRoleListResponse>, Status> {
         let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        if !self.node.is_leader() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_auth_client(ch);
+            let res = client.role_list(self.forward_req(req, &token)).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        self.node
+            .linearizable_barrier()
+            .await
+            .map_err(Self::map_err)?;
         if self.node.is_auth_enabled() {
             self.node
                 .check_root_permission(&token)
@@ -2292,6 +3041,12 @@ impl Curp for GrpcService {
         &self,
         request: Request<curppb::CurpProposeRequest>,
     ) -> Result<Response<curppb::CurpProposeResponse>, Status> {
+        self.reject_if_learner()?;
+        if !self.node.cfg.enable_curp {
+            return Err(Status::unimplemented(
+                "CURP 1-RTT fast path is disabled (start server with --enable-curp)",
+            ));
+        }
         let token = self.extract_creds(&request);
         let req = request.into_inner();
         let pid = ProposeId {
@@ -2306,16 +3061,15 @@ impl Curp for GrpcService {
                 }
                 if auth_enabled {
                     self.node
-                        .check_kv_permission(&token, &p.key, &[], true)
+                        .check_put_permission(&token, &p.key, p.prev_kv, p.lease)
                         .map_err(Self::map_err)?;
                 }
-                if self.node.is_leader() {
-                    let est = 256 + p.key.len() + p.value.len();
-                    self.node
-                        .enforce_write_quota(est)
-                        .await
-                        .map_err(Self::map_err)?;
-                }
+                // Enforce NOSPACE / disk / memory write quota on BOTH Leader AND Witnesses!
+                let est = 256 + p.key.len() + p.value.len();
+                self.node
+                    .enforce_write_quota(est)
+                    .await
+                    .map_err(Self::map_err)?;
                 StateMachineCommand::Put(PutCmd::from_proto(p))
             }
             Some(curppb::curp_propose_request::Cmd::DeleteRange(d)) => {
@@ -2324,26 +3078,25 @@ impl Curp for GrpcService {
                 }
                 if auth_enabled {
                     self.node
-                        .check_kv_permission(&token, &d.key, &d.range_end, true)
+                        .check_delete_permission(&token, &d.key, &d.range_end, d.prev_kv)
                         .map_err(Self::map_err)?;
                 }
                 StateMachineCommand::DeleteRange(DeleteRangeCmd::from_proto(d))
             }
             Some(curppb::curp_propose_request::Cmd::Txn(t)) => {
-                let txn_cmd = TxnCmd::from_proto(t);
+                let txn_cmd = TxnCmd::try_from_proto(t).map_err(Status::invalid_argument)?;
                 if auth_enabled {
                     self.node
                         .check_txn_permission(&token, &txn_cmd)
                         .map_err(Self::map_err)?;
                 }
-                if self.node.is_leader() {
-                    let est = txn_cmd.estimated_write_bytes();
-                    if est > 0 {
-                        self.node
-                            .enforce_write_quota(est)
-                            .await
-                            .map_err(Self::map_err)?;
-                    }
+                // Enforce NOSPACE / disk / memory write quota on BOTH Leader AND Witnesses!
+                let est = txn_cmd.estimated_write_bytes();
+                if est > 0 {
+                    self.node
+                        .enforce_write_quota(est)
+                        .await
+                        .map_err(Self::map_err)?;
                 }
                 StateMachineCommand::Txn(txn_cmd)
             }
@@ -2389,6 +3142,18 @@ impl Curp for GrpcService {
         &self,
         request: Request<curppb::CurpWaitSyncedRequest>,
     ) -> Result<Response<curppb::CurpWaitSyncedResponse>, Status> {
+        self.reject_if_learner()?;
+        if !self.node.cfg.enable_curp {
+            return Err(Status::unimplemented(
+                "CURP 1-RTT fast path is disabled (start server with --enable-curp)",
+            ));
+        }
+        let token = self.extract_creds(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_authenticated(&token)
+                .map_err(Self::map_err)?;
+        }
         let req = request.into_inner();
         let pid = ProposeId {
             client_id: req.client_id,
@@ -2423,8 +3188,15 @@ impl Curp for GrpcService {
 
     async fn fetch_cluster(
         &self,
-        _request: Request<curppb::FetchClusterRequest>,
+        request: Request<curppb::FetchClusterRequest>,
     ) -> Result<Response<curppb::FetchClusterResponse>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_authenticated(&token)
+                .map_err(Self::map_err)?;
+        }
         let members = self
             .node
             .cluster_members()
@@ -2442,5 +3214,1374 @@ impl Curp for GrpcService {
             term: self.node.current_term(),
             members,
         }))
+    }
+}
+
+struct WatcherDropGuard {
+    node: Arc<KvoxNode>,
+    watcher: Option<Arc<Watcher>>,
+}
+
+impl Drop for WatcherDropGuard {
+    fn drop(&mut self) {
+        if let Some(w) = self.watcher.take() {
+            self.node.watch_hub.unregister(&w);
+        }
+    }
+}
+
+struct LockKeyCleanupGuard {
+    svc: GrpcService,
+    token: AuthCreds,
+    key: Option<Bytes>,
+}
+
+impl Drop for LockKeyCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let svc = self.svc.clone();
+            let token = self.token.clone();
+            tokio::spawn(async move {
+                let req = etcdserverpb::DeleteRangeRequest {
+                    key,
+                    ..Default::default()
+                };
+                let _ = svc.delete_range(svc.forward_req(req, &token)).await;
+            });
+        }
+    }
+}
+
+impl GrpcService {
+    fn forward_lock_client(ch: tonic::transport::Channel) -> LockClient<tonic::transport::Channel> {
+        LockClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MSG_BYTES)
+    }
+
+    fn forward_election_client(
+        ch: tonic::transport::Channel,
+    ) -> ElectionClient<tonic::transport::Channel> {
+        ElectionClient::new(ch)
+            .max_decoding_message_size(MAX_GRPC_MSG_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MSG_BYTES)
+    }
+
+    fn make_concurrency_prefix(name: &[u8]) -> Bytes {
+        let mut p = Vec::with_capacity(name.len() + 1);
+        p.extend_from_slice(name);
+        p.push(b'/');
+        Bytes::from(p)
+    }
+
+    fn make_concurrency_key(pfx: &[u8], lease_id: i64) -> Bytes {
+        let hex = format!("{lease_id:x}");
+        let mut k = Vec::with_capacity(pfx.len() + hex.len());
+        k.extend_from_slice(pfx);
+        k.extend_from_slice(hex.as_bytes());
+        Bytes::from(k)
+    }
+
+    async fn ensure_session_lease(&self, lease_id: i64, token: &AuthCreds) -> Result<i64, Status> {
+        if lease_id > 0 {
+            return Ok(lease_id);
+        }
+        let resp = self
+            .lease_grant(
+                self.forward_req(etcdserverpb::LeaseGrantRequest { ttl: 60, id: 0 }, token),
+            )
+            .await?
+            .into_inner();
+        Ok(resp.id)
+    }
+
+    async fn wait_key_deleted_on_leader(
+        &self,
+        target_key: Bytes,
+        start_rev: i64,
+        my_key: Option<&Bytes>,
+    ) -> Result<(), Status> {
+        let (w_tx, mut w_rx) =
+            mpsc::channel::<etcdserverpb::WatchResponse>(self.node.watch_hub.channel_capacity());
+        let target_guard = match self.node.watch_hub.register_with_mvcc(
+            &self.node.mvcc,
+            0,
+            KeyRange::single(target_key),
+            start_rev,
+            FILTER_NO_PUT,
+            false,
+            false,
+            w_tx,
+        ) {
+            RegisterOutcome::Registered { watcher, .. } => WatcherDropGuard {
+                node: Arc::clone(&self.node),
+                watcher: Some(watcher),
+            },
+            RegisterOutcome::Compacted { .. } => {
+                return Err(Status::out_of_range(
+                    "etcdserver: mvcc: required revision has been compacted",
+                ));
+            }
+            RegisterOutcome::QuotaExceeded => {
+                return Err(Status::resource_exhausted(
+                    "etcdserver: global watcher quota exceeded",
+                ));
+            }
+        };
+
+        let mut my_rx_opt = None;
+        let _my_guard = if let Some(mk) = my_key {
+            let (m_tx, m_rx) = mpsc::channel::<etcdserverpb::WatchResponse>(
+                self.node.watch_hub.channel_capacity(),
+            );
+            match self.node.watch_hub.register_with_mvcc(
+                &self.node.mvcc,
+                0,
+                KeyRange::single(mk.clone()),
+                start_rev,
+                FILTER_NO_PUT,
+                false,
+                false,
+                m_tx,
+            ) {
+                RegisterOutcome::Registered { watcher, .. } => {
+                    my_rx_opt = Some(m_rx);
+                    Some(WatcherDropGuard {
+                        node: Arc::clone(&self.node),
+                        watcher: Some(watcher),
+                    })
+                }
+                RegisterOutcome::Compacted { .. } => {
+                    return Err(Status::out_of_range(
+                        "etcdserver: mvcc: required revision has been compacted",
+                    ));
+                }
+                RegisterOutcome::QuotaExceeded => {
+                    return Err(Status::resource_exhausted(
+                        "etcdserver: global watcher quota exceeded",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut leader_tick = tokio::time::interval(Duration::from_millis(100));
+        leader_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                _ = leader_tick.tick() => {
+                    if !self.node.is_leader() {
+                        return Err(Status::unavailable("etcdserver: leader changed"));
+                    }
+                }
+                ev = w_rx.recv() => {
+                    let Some(resp) = ev else {
+                        return Err(Status::unavailable("watch closed"));
+                    };
+                    if resp.canceled {
+                        return Err(Status::out_of_range(resp.cancel_reason));
+                    }
+                    if resp.events.iter().any(|e| e.r#type == kvox_proto::mvccpb::event::EventType::Delete as i32) {
+                        drop(target_guard);
+                        return Ok(());
+                    }
+                }
+                mev = async {
+                    match my_rx_opt.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(resp) = mev {
+                        if resp.events.iter().any(|e| e.r#type == kvox_proto::mvccpb::event::EventType::Delete as i32) {
+                            return Err(Status::failed_precondition("mutex: session is expired"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn wait_prior_deletes(
+        &self,
+        token: &AuthCreds,
+        pfx: &Bytes,
+        max_create_rev: i64,
+        my_key: Option<&Bytes>,
+    ) -> Result<(), Status> {
+        let range_end = prefix_end(pfx);
+        loop {
+            let range_req = etcdserverpb::RangeRequest {
+                key: pfx.clone(),
+                range_end: range_end.clone(),
+                limit: 1,
+                sort_order: 2,  // DESCEND
+                sort_target: 1, // CREATE
+                max_create_revision: max_create_rev,
+                ..Default::default()
+            };
+            let resp = self
+                .range(self.forward_req(range_req, token))
+                .await?
+                .into_inner();
+            let Some(prev_kv) = resp.kvs.into_iter().next() else {
+                return Ok(());
+            };
+            if let Some(mk) = my_key {
+                let check_me = self
+                    .range(self.forward_req(
+                        etcdserverpb::RangeRequest {
+                            key: mk.clone(),
+                            ..Default::default()
+                        },
+                        token,
+                    ))
+                    .await?
+                    .into_inner();
+                if check_me.kvs.is_empty() {
+                    return Err(Status::failed_precondition("mutex: session is expired"));
+                }
+            }
+            let rev = resp.header.map_or(0, |h| h.revision);
+            self.wait_key_deleted_on_leader(prev_kv.key, rev + 1, my_key)
+                .await?;
+        }
+    }
+
+    #[inline]
+    fn health_serving_status(&self) -> i32 {
+        if self.node.is_ready() {
+            healthpb::health_check_response::ServingStatus::Serving as i32
+        } else {
+            healthpb::health_check_response::ServingStatus::NotServing as i32
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl Health for GrpcService {
+    type WatchStream =
+        Pin<Box<dyn Stream<Item = Result<healthpb::HealthCheckResponse, Status>> + Send>>;
+
+    async fn check(
+        &self,
+        _request: Request<healthpb::HealthCheckRequest>,
+    ) -> Result<Response<healthpb::HealthCheckResponse>, Status> {
+        Ok(Response::new(healthpb::HealthCheckResponse {
+            status: self.health_serving_status(),
+        }))
+    }
+
+    async fn watch(
+        &self,
+        _request: Request<healthpb::HealthCheckRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let (tx, rx) = mpsc::channel(16);
+        let svc = self.clone();
+        tokio::spawn(async move {
+            let mut last = svc.health_serving_status();
+            if tx
+                .send(Ok(healthpb::HealthCheckResponse { status: last }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let cur = svc.health_serving_status();
+                if cur != last {
+                    last = cur;
+                    if tx
+                        .send(Ok(healthpb::HealthCheckResponse { status: cur }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else if tx.is_closed() {
+                    break;
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+#[tonic::async_trait]
+impl Lock for GrpcService {
+    async fn lock(
+        &self,
+        request: Request<v3lockpb::LockRequest>,
+    ) -> Result<Response<v3lockpb::LockResponse>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        if !self.node.is_leader() || self.node.is_draining() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_lock_client(ch);
+            let res = client.lock(self.forward_req(req, &token)).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let lease_id = self.ensure_session_lease(req.lease, &token).await?;
+        let pfx = Self::make_concurrency_prefix(&req.name);
+        let my_key = Self::make_concurrency_key(&pfx, lease_id);
+        let range_end = prefix_end(&pfx);
+
+        let get_owner = etcdserverpb::RequestOp {
+            request: Some(etcdserverpb::request_op::Request::RequestRange(
+                etcdserverpb::RangeRequest {
+                    key: pfx.clone(),
+                    range_end,
+                    limit: 1,
+                    sort_order: 1,  // ASCEND
+                    sort_target: 1, // CREATE
+                    ..Default::default()
+                },
+            )),
+        };
+        let txn_req = etcdserverpb::TxnRequest {
+            compare: vec![etcdserverpb::Compare {
+                result: 0, // EQUAL
+                target: 1, // CREATE
+                key: my_key.clone(),
+                target_union: Some(etcdserverpb::compare::TargetUnion::CreateRevision(0)),
+                ..Default::default()
+            }],
+            success: vec![
+                etcdserverpb::RequestOp {
+                    request: Some(etcdserverpb::request_op::Request::RequestPut(
+                        etcdserverpb::PutRequest {
+                            key: my_key.clone(),
+                            value: Bytes::new(),
+                            lease: lease_id,
+                            ..Default::default()
+                        },
+                    )),
+                },
+                get_owner.clone(),
+            ],
+            failure: vec![
+                etcdserverpb::RequestOp {
+                    request: Some(etcdserverpb::request_op::Request::RequestRange(
+                        etcdserverpb::RangeRequest {
+                            key: my_key.clone(),
+                            ..Default::default()
+                        },
+                    )),
+                },
+                get_owner,
+            ],
+        };
+        let resp = self
+            .txn(self.forward_req(txn_req, &token))
+            .await?
+            .into_inner();
+        let my_rev = if resp.succeeded {
+            resp.header.map_or(0, |h| h.revision)
+        } else {
+            resp.responses
+                .first()
+                .and_then(|r| match &r.response {
+                    Some(etcdserverpb::response_op::Response::ResponseRange(rr)) => {
+                        rr.kvs.first().map(|kv| kv.create_revision)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+        let owner_create_rev = resp.responses.get(1).and_then(|r| match &r.response {
+            Some(etcdserverpb::response_op::Response::ResponseRange(rr)) => {
+                rr.kvs.first().map(|kv| kv.create_revision)
+            }
+            _ => None,
+        });
+        if owner_create_rev.is_none() || owner_create_rev == Some(my_rev) {
+            return Ok(Response::new(v3lockpb::LockResponse {
+                header: resp.header,
+                key: my_key,
+            }));
+        }
+
+        let mut cleanup = LockKeyCleanupGuard {
+            svc: self.clone(),
+            token: token.clone(),
+            key: Some(my_key.clone()),
+        };
+        self.wait_prior_deletes(&token, &pfx, my_rev - 1, Some(&my_key))
+            .await?;
+        let check = self
+            .range(self.forward_req(
+                etcdserverpb::RangeRequest {
+                    key: my_key.clone(),
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await?
+            .into_inner();
+        if check.kvs.is_empty() {
+            cleanup.key = None;
+            return Err(Status::failed_precondition("mutex: session is expired"));
+        }
+        cleanup.key = None;
+        Ok(Response::new(v3lockpb::LockResponse {
+            header: check.header,
+            key: my_key,
+        }))
+    }
+
+    async fn unlock(
+        &self,
+        request: Request<v3lockpb::UnlockRequest>,
+    ) -> Result<Response<v3lockpb::UnlockResponse>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        let resp = self
+            .delete_range(self.forward_req(
+                etcdserverpb::DeleteRangeRequest {
+                    key: req.key,
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await?
+            .into_inner();
+        Ok(Response::new(v3lockpb::UnlockResponse {
+            header: resp.header,
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl Election for GrpcService {
+    type ObserveStream =
+        Pin<Box<dyn Stream<Item = Result<v3electionpb::LeaderResponse, Status>> + Send>>;
+
+    async fn campaign(
+        &self,
+        request: Request<v3electionpb::CampaignRequest>,
+    ) -> Result<Response<v3electionpb::CampaignResponse>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        if !self.node.is_leader() || self.node.is_draining() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_election_client(ch);
+            let res = client.campaign(self.forward_req(req, &token)).await;
+            if res.is_err() {
+                if let Some(id) = lid {
+                    self.node.evict_peer_channel(id);
+                }
+            }
+            return res;
+        }
+        let lease_id = self.ensure_session_lease(req.lease, &token).await?;
+        let pfx = Self::make_concurrency_prefix(&req.name);
+        let my_key = Self::make_concurrency_key(&pfx, lease_id);
+
+        let txn_req = etcdserverpb::TxnRequest {
+            compare: vec![etcdserverpb::Compare {
+                result: 0, // EQUAL
+                target: 1, // CREATE
+                key: my_key.clone(),
+                target_union: Some(etcdserverpb::compare::TargetUnion::CreateRevision(0)),
+                ..Default::default()
+            }],
+            success: vec![etcdserverpb::RequestOp {
+                request: Some(etcdserverpb::request_op::Request::RequestPut(
+                    etcdserverpb::PutRequest {
+                        key: my_key.clone(),
+                        value: req.value.clone(),
+                        lease: lease_id,
+                        ..Default::default()
+                    },
+                )),
+            }],
+            failure: vec![etcdserverpb::RequestOp {
+                request: Some(etcdserverpb::request_op::Request::RequestRange(
+                    etcdserverpb::RangeRequest {
+                        key: my_key.clone(),
+                        ..Default::default()
+                    },
+                )),
+            }],
+        };
+        let resp = self
+            .txn(self.forward_req(txn_req, &token))
+            .await?
+            .into_inner();
+        let mut hdr = resp.header;
+        let my_rev = if resp.succeeded {
+            hdr.map_or(0, |h| h.revision)
+        } else {
+            let existing = resp.responses.first().and_then(|r| match &r.response {
+                Some(etcdserverpb::response_op::Response::ResponseRange(rr)) => rr.kvs.first(),
+                _ => None,
+            });
+            let Some(kv) = existing else {
+                return Err(Status::internal("missing election key after txn"));
+            };
+            let rev = kv.create_revision;
+            if kv.value != req.value {
+                let p_resp = self
+                    .proclaim(self.forward_req(
+                        v3electionpb::ProclaimRequest {
+                            leader: Some(v3electionpb::LeaderKey {
+                                name: req.name.clone(),
+                                key: my_key.clone(),
+                                rev,
+                                lease: lease_id,
+                            }),
+                            value: req.value.clone(),
+                        },
+                        &token,
+                    ))
+                    .await?
+                    .into_inner();
+                hdr = p_resp.header;
+            }
+            rev
+        };
+
+        let mut cleanup = LockKeyCleanupGuard {
+            svc: self.clone(),
+            token: token.clone(),
+            key: Some(my_key.clone()),
+        };
+        self.wait_prior_deletes(&token, &pfx, my_rev - 1, Some(&my_key))
+            .await?;
+        let check = self
+            .range(self.forward_req(
+                etcdserverpb::RangeRequest {
+                    key: my_key.clone(),
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await?
+            .into_inner();
+        if check.kvs.is_empty() {
+            cleanup.key = None;
+            return Err(Status::failed_precondition("election: not leader"));
+        }
+        cleanup.key = None;
+        Ok(Response::new(v3electionpb::CampaignResponse {
+            header: hdr.or(check.header),
+            leader: Some(v3electionpb::LeaderKey {
+                name: req.name,
+                key: my_key,
+                rev: my_rev,
+                lease: lease_id,
+            }),
+        }))
+    }
+
+    async fn proclaim(
+        &self,
+        request: Request<v3electionpb::ProclaimRequest>,
+    ) -> Result<Response<v3electionpb::ProclaimResponse>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        let Some(leader) = req.leader else {
+            return Err(Status::invalid_argument(
+                "\"leader\" field must be provided",
+            ));
+        };
+        let txn_req = etcdserverpb::TxnRequest {
+            compare: vec![etcdserverpb::Compare {
+                result: 0, // EQUAL
+                target: 1, // CREATE
+                key: leader.key.clone(),
+                target_union: Some(etcdserverpb::compare::TargetUnion::CreateRevision(
+                    leader.rev,
+                )),
+                ..Default::default()
+            }],
+            success: vec![etcdserverpb::RequestOp {
+                request: Some(etcdserverpb::request_op::Request::RequestPut(
+                    etcdserverpb::PutRequest {
+                        key: leader.key,
+                        value: req.value,
+                        lease: leader.lease,
+                        ..Default::default()
+                    },
+                )),
+            }],
+            failure: Vec::new(),
+        };
+        let resp = self
+            .txn(self.forward_req(txn_req, &token))
+            .await?
+            .into_inner();
+        if !resp.succeeded {
+            return Err(Status::failed_precondition("election: not leader"));
+        }
+        Ok(Response::new(v3electionpb::ProclaimResponse {
+            header: resp.header,
+        }))
+    }
+
+    async fn leader(
+        &self,
+        request: Request<v3electionpb::LeaderRequest>,
+    ) -> Result<Response<v3electionpb::LeaderResponse>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        let pfx = Self::make_concurrency_prefix(&req.name);
+        let range_end = prefix_end(&pfx);
+        let resp = self
+            .range(self.forward_req(
+                etcdserverpb::RangeRequest {
+                    key: pfx,
+                    range_end,
+                    limit: 1,
+                    sort_order: 1,  // ASCEND
+                    sort_target: 1, // CREATE
+                    ..Default::default()
+                },
+                &token,
+            ))
+            .await?
+            .into_inner();
+        let Some(kv) = resp.kvs.into_iter().next() else {
+            return Err(Status::unknown("election: no leader"));
+        };
+        Ok(Response::new(v3electionpb::LeaderResponse {
+            header: resp.header,
+            kv: Some(kv),
+        }))
+    }
+
+    async fn observe(
+        &self,
+        request: Request<v3electionpb::LeaderRequest>,
+    ) -> Result<Response<Self::ObserveStream>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        if !self.node.is_leader() || self.node.is_draining() {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_election_client(ch);
+            return match client.observe(self.forward_req(req, &token)).await {
+                Ok(resp) => Ok(Response::new(Box::pin(resp.into_inner()))),
+                Err(st) => {
+                    if let Some(id) = lid {
+                        self.node.evict_peer_channel(id);
+                    }
+                    Err(st)
+                }
+            };
+        }
+
+        let svc = self.clone();
+        let pfx = Self::make_concurrency_prefix(&req.name);
+        let range_end = prefix_end(&pfx);
+        let (out_tx, out_rx) = mpsc::channel::<Result<v3electionpb::LeaderResponse, Status>>(32);
+
+        tokio::spawn(async move {
+            loop {
+                let resp = match svc
+                    .range(svc.forward_req(
+                        etcdserverpb::RangeRequest {
+                            key: pfx.clone(),
+                            range_end: range_end.clone(),
+                            limit: 1,
+                            sort_order: 1,  // ASCEND
+                            sort_target: 1, // CREATE
+                            ..Default::default()
+                        },
+                        &token,
+                    ))
+                    .await
+                {
+                    Ok(r) => r.into_inner(),
+                    Err(st) => {
+                        let _ = out_tx.send(Err(st)).await;
+                        break;
+                    }
+                };
+
+                let (mut hdr, kv) = if let Some(first) = resp.kvs.into_iter().next() {
+                    (resp.header, first)
+                } else {
+                    // Wait for first PUT under prefix.
+                    let start_rev = resp.header.map_or(1, |h| h.revision + 1);
+                    let (w_tx, mut w_rx) = mpsc::channel(svc.node.watch_hub.channel_capacity());
+                    let _guard = match svc.node.watch_hub.register_with_mvcc(
+                        &svc.node.mvcc,
+                        0,
+                        KeyRange::from_etcd(pfx.clone(), range_end.clone()),
+                        start_rev,
+                        FILTER_NO_DELETE,
+                        false,
+                        false,
+                        w_tx,
+                    ) {
+                        RegisterOutcome::Registered { watcher, .. } => WatcherDropGuard {
+                            node: Arc::clone(&svc.node),
+                            watcher: Some(watcher),
+                        },
+                        RegisterOutcome::Compacted { .. } => {
+                            let _ = out_tx
+                                .send(Err(Status::out_of_range(
+                                    "etcdserver: mvcc: required revision has been compacted",
+                                )))
+                                .await;
+                            break;
+                        }
+                        RegisterOutcome::QuotaExceeded => {
+                            let _ = out_tx
+                                .send(Err(Status::resource_exhausted(
+                                    "etcdserver: global watcher quota exceeded",
+                                )))
+                                .await;
+                            break;
+                        }
+                    };
+                    let mut found = None;
+                    while let Some(wresp) = w_rx.recv().await {
+                        if wresp.canceled {
+                            break;
+                        }
+                        for ev in wresp.events {
+                            if ev.r#type == kvox_proto::mvccpb::event::EventType::Put as i32 {
+                                if let Some(ekv) = ev.kv {
+                                    let mut h = wresp.header;
+                                    if let Some(ref mut hdr_ref) = h {
+                                        hdr_ref.revision = ekv.mod_revision;
+                                    }
+                                    found = Some((h, ekv));
+                                    break;
+                                }
+                            }
+                        }
+                        if found.is_some() {
+                            break;
+                        }
+                    }
+                    let Some(pair) = found else {
+                        break;
+                    };
+                    pair
+                };
+
+                if out_tx
+                    .send(Ok(v3electionpb::LeaderResponse {
+                        header: hdr,
+                        kv: Some(kv.clone()),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+
+                // Watch current leader key for value updates until it is deleted.
+                let next_rev = hdr.take().map_or(kv.mod_revision, |h| h.revision) + 1;
+                let (w_tx, mut w_rx) = mpsc::channel(svc.node.watch_hub.channel_capacity());
+                let _guard = match svc.node.watch_hub.register_with_mvcc(
+                    &svc.node.mvcc,
+                    0,
+                    KeyRange::single(kv.key.clone()),
+                    next_rev,
+                    0,
+                    false,
+                    false,
+                    w_tx,
+                ) {
+                    RegisterOutcome::Registered { watcher, .. } => WatcherDropGuard {
+                        node: Arc::clone(&svc.node),
+                        watcher: Some(watcher),
+                    },
+                    _ => break,
+                };
+                let mut key_deleted = false;
+                while let Some(wresp) = w_rx.recv().await {
+                    if wresp.canceled {
+                        return;
+                    }
+                    for ev in wresp.events {
+                        if ev.r#type == kvox_proto::mvccpb::event::EventType::Delete as i32 {
+                            key_deleted = true;
+                            break;
+                        }
+                        if let Some(ekv) = ev.kv {
+                            if out_tx
+                                .send(Ok(v3electionpb::LeaderResponse {
+                                    header: wresp.header,
+                                    kv: Some(ekv),
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    if key_deleted {
+                        break;
+                    }
+                }
+                if !key_deleted {
+                    break;
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+    }
+
+    async fn resign(
+        &self,
+        request: Request<v3electionpb::ResignRequest>,
+    ) -> Result<Response<v3electionpb::ResignResponse>, Status> {
+        self.reject_if_learner()?;
+        let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        let Some(leader) = req.leader else {
+            return Err(Status::invalid_argument(
+                "\"leader\" field must be provided",
+            ));
+        };
+        let txn_req = etcdserverpb::TxnRequest {
+            compare: vec![etcdserverpb::Compare {
+                result: 0, // EQUAL
+                target: 1, // CREATE
+                key: leader.key.clone(),
+                target_union: Some(etcdserverpb::compare::TargetUnion::CreateRevision(
+                    leader.rev,
+                )),
+                ..Default::default()
+            }],
+            success: vec![etcdserverpb::RequestOp {
+                request: Some(etcdserverpb::request_op::Request::RequestDeleteRange(
+                    etcdserverpb::DeleteRangeRequest {
+                        key: leader.key,
+                        ..Default::default()
+                    },
+                )),
+            }],
+            failure: Vec::new(),
+        };
+        let resp = self
+            .txn(self.forward_req(txn_req, &token))
+            .await?
+            .into_inner();
+        Ok(Response::new(v3electionpb::ResignResponse {
+            header: resp.header,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{PeerSpec, ServerConfig};
+    use bytes::Bytes;
+    use futures::StreamExt;
+    use kvox_proto::etcdserverpb::watch_client::WatchClient;
+    use kvox_proto::etcdserverpb::watch_server::WatchServer;
+    use std::net::{SocketAddr, TcpListener};
+    use tokio::sync::watch as tokio_watch;
+
+    fn free_addr() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        l.local_addr().expect("local addr")
+    }
+
+    fn req_with_token<T>(msg: T, token: &str) -> Request<T> {
+        let mut r = Request::new(msg);
+        r.metadata_mut().insert(
+            "token",
+            MetadataValue::try_from(token).expect("valid token"),
+        );
+        r
+    }
+
+    #[tokio::test]
+    async fn test_p0_rbac_exhaustive_enforcement_and_auth_hardening() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let peer_addr = free_addr();
+        let client_addr = free_addr();
+        let (sd_tx, sd_rx) = tokio_watch::channel(false);
+
+        let cfg = ServerConfig {
+            node_id: 1,
+            name: "n1".into(),
+            cluster_id: 1,
+            data_dir: dir.path().to_path_buf(),
+            listen_client_addr: client_addr,
+            listen_peer_addr: peer_addr,
+            advertise_client_urls: vec![format!("http://{client_addr}")],
+            advertise_peer_urls: vec![format!("http://{peer_addr}")],
+            peers: vec![PeerSpec {
+                id: 1,
+                name: "n1".into(),
+                peer_addr: peer_addr.into(),
+                client_addr: client_addr.into(),
+            }],
+            wal_sync_mode: kvox_storage::SyncMode::None,
+            wal_segment_size: 4 * 1024 * 1024,
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 30,
+            enable_curp: true,
+            ..ServerConfig::default()
+        };
+
+        let node = KvoxNode::start(cfg, sd_rx).expect("start node");
+        for _ in 0..100 {
+            if node.is_leader() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(node.is_leader());
+
+        let svc = GrpcService::new(Arc::clone(&node));
+
+        // 1. Seed root + pre-hashed user (`pbkdf2-sha256:`), write-only user (`writer`), and app user (`alice`).
+        svc.user_add(Request::new(etcdserverpb::AuthUserAddRequest {
+            name: "root".into(),
+            password: "rootpass".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("add root");
+        svc.role_add(Request::new(etcdserverpb::AuthRoleAddRequest {
+            name: "root".into(),
+        }))
+        .await
+        .expect("add root role");
+        svc.user_grant_role(Request::new(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "root".into(),
+            role: "root".into(),
+        }))
+        .await
+        .expect("grant root");
+
+        // Pre-hashed password with valid `pbkdf2-sha256:` prefix must be accepted; bogus `"v1:"` rejected!
+        let valid_hash = GrpcService::hash_plaintext_password("prehashed-secret");
+        assert!(valid_hash.starts_with("pbkdf2-sha256:"));
+        svc.user_add(Request::new(etcdserverpb::AuthUserAddRequest {
+            name: "alice".into(),
+            hashed_password: valid_hash,
+            ..Default::default()
+        }))
+        .await
+        .expect("pre-hashed pbkdf2-sha256 password must be accepted");
+
+        let bad_hash = svc
+            .user_add(Request::new(etcdserverpb::AuthUserAddRequest {
+                name: "badhash".into(),
+                hashed_password: "v1:legacy-bogus".into(),
+                ..Default::default()
+            }))
+            .await;
+        assert!(
+            bad_hash.is_err(),
+            "invalid hashed_password prefix must be rejected"
+        );
+
+        svc.role_add(Request::new(etcdserverpb::AuthRoleAddRequest {
+            name: "app-rw".into(),
+        }))
+        .await
+        .expect("add app-rw");
+        svc.role_grant_permission(Request::new(etcdserverpb::AuthRoleGrantPermissionRequest {
+            name: "app-rw".into(),
+            perm: Some(kvox_proto::authpb::Permission {
+                perm_type: kvox_proto::authpb::permission::Type::Readwrite as i32,
+                key: b"/app/".to_vec().into(),
+                range_end: b"/app0".to_vec().into(),
+            }),
+        }))
+        .await
+        .expect("grant /app/ rw");
+        svc.user_grant_role(Request::new(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "alice".into(),
+            role: "app-rw".into(),
+        }))
+        .await
+        .expect("grant alice app-rw");
+
+        // Write-only user on `/app/` (to verify `prev_kv=true` requires READ!)
+        svc.user_add(Request::new(etcdserverpb::AuthUserAddRequest {
+            name: "writer".into(),
+            password: "wpass".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("add writer");
+        svc.role_add(Request::new(etcdserverpb::AuthRoleAddRequest {
+            name: "app-wo".into(),
+        }))
+        .await
+        .expect("add app-wo");
+        svc.role_grant_permission(Request::new(etcdserverpb::AuthRoleGrantPermissionRequest {
+            name: "app-wo".into(),
+            perm: Some(kvox_proto::authpb::Permission {
+                perm_type: kvox_proto::authpb::permission::Type::Write as i32,
+                key: b"/app/".to_vec().into(),
+                range_end: b"/app0".to_vec().into(),
+            }),
+        }))
+        .await
+        .expect("grant /app/ write-only");
+        svc.user_grant_role(Request::new(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "writer".into(),
+            role: "app-wo".into(),
+        }))
+        .await
+        .expect("grant writer app-wo");
+
+        // Seed a lease attached to `/secret/k` BEFORE enabling auth
+        let secret_lease = svc
+            .lease_grant(Request::new(etcdserverpb::LeaseGrantRequest {
+                ttl: 60,
+                id: 0,
+            }))
+            .await
+            .expect("grant secret lease")
+            .into_inner()
+            .id;
+        svc.put(Request::new(etcdserverpb::PutRequest {
+            key: Bytes::from_static(b"/secret/k"),
+            value: Bytes::from_static(b"sval"),
+            lease: secret_lease,
+            ..Default::default()
+        }))
+        .await
+        .expect("seed /secret/k");
+
+        svc.auth_enable(Request::new(etcdserverpb::AuthEnableRequest {}))
+            .await
+            .expect("auth enable");
+
+        // 2. Authenticate all 3 users (proving pre-hashed alice works!)
+        let root_tok = svc
+            .authenticate(Request::new(etcdserverpb::AuthenticateRequest {
+                name: "root".into(),
+                password: "rootpass".into(),
+            }))
+            .await
+            .expect("root login")
+            .into_inner()
+            .token;
+        let alice_tok = svc
+            .authenticate(Request::new(etcdserverpb::AuthenticateRequest {
+                name: "alice".into(),
+                password: "prehashed-secret".into(),
+            }))
+            .await
+            .expect("alice prehashed login")
+            .into_inner()
+            .token;
+        let writer_tok = svc
+            .authenticate(Request::new(etcdserverpb::AuthenticateRequest {
+                name: "writer".into(),
+                password: "wpass".into(),
+            }))
+            .await
+            .expect("writer login")
+            .into_inner()
+            .token;
+
+        // 3. `Put(prev_kv=true)` & `DeleteRange(prev_kv=true)` require READ!
+        assert!(svc
+            .put(req_with_token(
+                etcdserverpb::PutRequest {
+                    key: Bytes::from_static(b"/app/a"),
+                    value: Bytes::from_static(b"1"),
+                    prev_kv: false,
+                    ..Default::default()
+                },
+                &writer_tok
+            ))
+            .await
+            .is_ok());
+        assert_eq!(
+            svc.put(req_with_token(
+                etcdserverpb::PutRequest {
+                    key: Bytes::from_static(b"/app/a"),
+                    value: Bytes::from_static(b"2"),
+                    prev_kv: true,
+                    ..Default::default()
+                },
+                &writer_tok
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            svc.delete_range(req_with_token(
+                etcdserverpb::DeleteRangeRequest {
+                    key: Bytes::from_static(b"/app/a"),
+                    prev_kv: true,
+                    ..Default::default()
+                },
+                &writer_tok
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // 4. `Put(lease != 0)` attaching a lease bound to `/secret/k` MUST be denied for alice!
+        assert_eq!(
+            svc.put(req_with_token(
+                etcdserverpb::PutRequest {
+                    key: Bytes::from_static(b"/app/lease-hijack"),
+                    value: Bytes::from_static(b"x"),
+                    lease: secret_lease,
+                    ..Default::default()
+                },
+                &alice_tok
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // 5. LeaseRevoke, LeaseTimeToLive(keys=true), LeaseLeases RBAC enforcement
+        assert_eq!(
+            svc.lease_revoke(req_with_token(
+                etcdserverpb::LeaseRevokeRequest { id: secret_lease },
+                &alice_tok
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            svc.lease_time_to_live(req_with_token(
+                etcdserverpb::LeaseTimeToLiveRequest {
+                    id: secret_lease,
+                    keys: true,
+                },
+                &alice_tok
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            svc.lease_leases(Request::new(etcdserverpb::LeaseLeasesRequest {}))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        // 6. Maintenance.Status, Alarm(GET vs ACTIVATE), Curp.FetchCluster / WaitSynced
+        assert_eq!(
+            svc.status(Request::new(etcdserverpb::StatusRequest {}))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert!(svc
+            .status(req_with_token(etcdserverpb::StatusRequest {}, &alice_tok))
+            .await
+            .is_ok());
+        assert_eq!(
+            svc.alarm(Request::new(etcdserverpb::AlarmRequest {
+                action: etcdserverpb::alarm_request::AlarmAction::Get as i32,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert!(svc
+            .alarm(req_with_token(
+                etcdserverpb::AlarmRequest {
+                    action: etcdserverpb::alarm_request::AlarmAction::Get as i32,
+                    ..Default::default()
+                },
+                &alice_tok
+            ))
+            .await
+            .is_ok());
+        assert_eq!(
+            svc.alarm(req_with_token(
+                etcdserverpb::AlarmRequest {
+                    action: etcdserverpb::alarm_request::AlarmAction::Activate as i32,
+                    member_id: 1,
+                    alarm: etcdserverpb::AlarmType::Nospace as i32,
+                },
+                &alice_tok
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            svc.fetch_cluster(Request::new(curppb::FetchClusterRequest {}))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            svc.wait_synced(Request::new(curppb::CurpWaitSyncedRequest {
+                client_id: 1,
+                seq_num: 1,
+            }))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        // 7. UserChangePassword requires root permission (stock etcd semantics)
+        assert_eq!(
+            svc.user_change_password(req_with_token(
+                etcdserverpb::AuthUserChangePasswordRequest {
+                    name: "alice".into(),
+                    password: "newpass".into(),
+                    ..Default::default()
+                },
+                &alice_tok
+            ))
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        // 8. Watch: `key: "", range_end: "\0"` RBAC bypass blocked without killing multiplexed stream,
+        //    AND active authorized watch is cancelled immediately when permission is revoked!
+        let watch_svc = svc.clone();
+        let watch_srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(WatchServer::new(watch_svc))
+                .serve(client_addr)
+                .await;
+        });
+        let ch = loop {
+            match tonic::transport::Endpoint::from_shared(format!("http://{client_addr}"))
+                .expect("uri")
+                .connect()
+                .await
+            {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let mut wc = WatchClient::new(ch);
+        let (w_tx, w_rx) = tokio::sync::mpsc::channel(16);
+        let w_req = req_with_token(
+            tokio_stream::wrappers::ReceiverStream::new(w_rx),
+            &alice_tok,
+        );
+        let mut w_stream = wc
+            .watch(w_req)
+            .await
+            .expect("open watch stream")
+            .into_inner();
+
+        // 8a. Unauthorized full-cluster Watch("", "\0") must be rejected with canceled=true!
+        w_tx.send(etcdserverpb::WatchRequest {
+            request_union: Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                etcdserverpb::WatchCreateRequest {
+                    key: Bytes::new(),
+                    range_end: Bytes::from_static(b"\0"),
+                    watch_id: 10,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("send bad watch");
+        let bad_resp = tokio::time::timeout(Duration::from_secs(2), w_stream.next())
+            .await
+            .expect("bad watch resp timeout")
+            .expect("stream open")
+            .expect("watch resp ok");
+        assert!(
+            bad_resp.canceled,
+            "Watch(\"\", \"\\0\") must be canceled for non-root"
+        );
+
+        // 8b. Stream is STILL alive: create valid watch on `/app/`!
+        w_tx.send(etcdserverpb::WatchRequest {
+            request_union: Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                etcdserverpb::WatchCreateRequest {
+                    key: Bytes::from_static(b"/app/"),
+                    range_end: Bytes::from_static(b"/app0"),
+                    watch_id: 20,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("send good watch");
+        let good_resp = tokio::time::timeout(Duration::from_secs(2), w_stream.next())
+            .await
+            .expect("good watch resp timeout")
+            .expect("stream open")
+            .expect("watch resp ok");
+        assert!(good_resp.created && !good_resp.canceled && good_resp.watch_id == 20);
+
+        // 8c. Revoke alice's `/app/` permission as root -> active watch MUST be canceled!
+        svc.role_revoke_permission(req_with_token(
+            etcdserverpb::AuthRoleRevokePermissionRequest {
+                role: "app-rw".into(),
+                key: b"/app/".to_vec().into(),
+                range_end: b"/app0".to_vec().into(),
+            },
+            &root_tok,
+        ))
+        .await
+        .expect("revoke /app/");
+        // Trigger a write on `/app/` or wait for periodic auth re-check -> active watch must cancel!
+        svc.put(req_with_token(
+            etcdserverpb::PutRequest {
+                key: Bytes::from_static(b"/app/after-revoke"),
+                value: Bytes::from_static(b"secret-now"),
+                ..Default::default()
+            },
+            &root_tok,
+        ))
+        .await
+        .expect("root put /app/after-revoke");
+        let cancel_resp = tokio::time::timeout(Duration::from_secs(3), w_stream.next())
+            .await
+            .expect("revoked watch cancel timeout")
+            .expect("stream msg")
+            .expect("cancel frame");
+        assert!(
+            cancel_resp.canceled && cancel_resp.events.is_empty(),
+            "revoked watch MUST be canceled without leaking post-revoke events!"
+        );
+
+        watch_srv.abort();
+        let _ = sd_tx.send(true);
     }
 }

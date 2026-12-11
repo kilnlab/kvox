@@ -1,7 +1,16 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Take, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_tmp_path(dir: &Path, final_name: &str) -> PathBuf {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    dir.join(format!("{final_name}.{pid}-{seq}.tmp"))
+}
 
 use bytes::Bytes;
 
@@ -235,7 +244,7 @@ impl SnapshotStore {
         F: FnOnce(&mut StreamingSnapshotWriter<'_>) -> Result<T>,
     {
         let final_name = snapshot_filename(kind, base_index, last_index, last_term);
-        let tmp_path = self.dir.join(format!("{final_name}.tmp"));
+        let tmp_path = unique_tmp_path(&self.dir, &final_name);
         let final_path = self.dir.join(&final_name);
 
         let mut header = [0u8; V3_HEADER_LEN];
@@ -286,7 +295,7 @@ impl SnapshotStore {
     ) -> Result<PathBuf> {
         let final_name =
             snapshot_filename(snap.kind, snap.base_index, snap.last_index, snap.last_term);
-        let tmp_path = self.dir.join(format!("{final_name}.tmp"));
+        let tmp_path = unique_tmp_path(&self.dir, &final_name);
         let final_path = self.dir.join(&final_name);
 
         // v2 header (41 bytes):

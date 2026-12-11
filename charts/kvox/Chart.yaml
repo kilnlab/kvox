@@ -4,9 +4,9 @@ description: High-performance etcd v3 wire-compatible distributed MVCC KV store 
 type: application
 version: 0.6.0
 appVersion: "0.6.0"
-home: https://github.com/spoonnotfound/kvox
+home: https://github.com/kilnlab/kvox
 sources:
-  - https://github.com/spoonnotfound/kvox
+  - https://github.com/kilnlab/kvox
 keywords:
   - etcd
   - kvox
@@ -16,4 +16,4 @@ keywords:
   - kubernetes
 maintainers:
   - name: kvox maintainers
-    url: https://github.com/spoonnotfound/kvox
+    url: https://github.com/kilnlab/kvox

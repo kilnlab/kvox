@@ -46,65 +46,64 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
           command:
-            - /bin/sh
-            - -ec
-            - |
-              ORDINAL="${POD_NAME##*-}"
-              NODE_ID="$((ORDINAL + 1))"
-              set -- \
-                --id="${NODE_ID}" \
-                --name="${POD_NAME}" \
-                --cluster-id={{ .Values.cluster.id }} \
-                --listen-client-addr="0.0.0.0:{{ .Values.service.clientPort }}" \
-                --listen-peer-addr="0.0.0.0:{{ .Values.service.peerPort }}" \
-                --metrics-addr="0.0.0.0:{{ .Values.service.metricsPort }}" \
-                --data-dir=/var/lib/kvox \
-                --peers="{{ include "kvox.peersSpec" . }}" \
-                --wal-sync-mode={{ .Values.cluster.walSyncMode }} \
-                --wal-segment-mib={{ .Values.cluster.walSegmentMib }} \
-                --lease-read={{ .Values.cluster.leaseRead }} \
-                --election-timeout-min-ms={{ .Values.cluster.electionTimeoutMinMs }} \
-                --election-timeout-max-ms={{ .Values.cluster.electionTimeoutMaxMs }} \
-                --heartbeat-interval-ms={{ .Values.cluster.heartbeatIntervalMs }} \
-                --snapshot-entries={{ .Values.cluster.snapshotEntries | int64 }} \
-                --snapshot-bytes={{ .Values.cluster.snapshotBytes | default 67108864 | int64 }} \
-                --quota-backend-bytes={{ .Values.cluster.quotaBackendBytes | int64 }} \
-                --memory-budget-bytes={{ .Values.cluster.memoryBudgetBytes | default 0 | int64 }} \
-                --disk-min-free-bytes={{ .Values.cluster.diskMinFreeBytes | default 0 | int64 }} \
-                --max-request-bytes={{ .Values.cluster.maxRequestBytes | default 10485760 | int64 }} \
-                --graceful-transfer-timeout-ms={{ .Values.cluster.gracefulTransferTimeoutMs | default 2000 | int64 }} \
-                --cold-cache-mib={{ .Values.cluster.coldCacheMib }} \
-                --cold-segment-mib={{ .Values.cluster.coldSegmentMib }} \
-                --snapshot-rate-mib={{ .Values.cluster.snapshotRateMib }} \
-                --watch-progress-notify-interval-secs={{ .Values.cluster.watchProgressNotifyIntervalSecs }} \
-                --tls-reload-interval-secs={{ .Values.cluster.tlsReloadIntervalSecs }}
-              {{- if .Values.cluster.autoCompactionRetention }}
-              set -- "$@" \
-                --auto-compaction-mode={{ .Values.cluster.autoCompactionMode | default "periodic" | quote }} \
-                --auto-compaction-retention={{ .Values.cluster.autoCompactionRetention | quote }}
-              {{- end }}
-              {{- if .Values.tls.client.enabled }}
-              set -- "$@" \
-                --cert-file="/etc/kvox/tls/client/{{ .Values.tls.client.certFilename }}" \
-                --key-file="/etc/kvox/tls/client/{{ .Values.tls.client.keyFilename }}" \
-                --trusted-ca-file="/etc/kvox/tls/client/{{ .Values.tls.client.caFilename }}"
-              {{- if .Values.tls.client.clientCertAuth }}
-              set -- "$@" --client-cert-auth
-              {{- end }}
-              {{- end }}
-              {{- if .Values.tls.peer.enabled }}
-              set -- "$@" \
-                --peer-cert-file="/etc/kvox/tls/peer/{{ .Values.tls.peer.certFilename }}" \
-                --peer-key-file="/etc/kvox/tls/peer/{{ .Values.tls.peer.keyFilename }}" \
-                --peer-trusted-ca-file="/etc/kvox/tls/peer/{{ .Values.tls.peer.caFilename }}"
-              {{- if .Values.tls.peer.clientCertAuth }}
-              set -- "$@" --peer-client-cert-auth
-              {{- end }}
-              {{- end }}
-              {{- range .Values.cluster.extraArgs }}
-              set -- "$@" {{ . | quote }}
-              {{- end }}
-              exec /usr/local/bin/kvox "$@"
+            - /usr/local/bin/kvox
+          args:
+            - --id=auto
+            - --name=$(POD_NAME)
+            - --cluster-id={{ .Values.cluster.id }}
+            - --listen-client-addr=0.0.0.0:{{ .Values.service.clientPort }}
+            - --listen-peer-addr=0.0.0.0:{{ .Values.service.peerPort }}
+            - --metrics-addr=0.0.0.0:{{ .Values.service.metricsPort }}
+            - --data-dir=/var/lib/kvox
+            - --peers={{ include "kvox.peersSpec" . }}
+            - --wal-sync-mode={{ .Values.cluster.walSyncMode }}
+            - --wal-segment-mib={{ .Values.cluster.walSegmentMib }}
+            - --lease-read={{ .Values.cluster.leaseRead }}
+            - --election-timeout-min-ms={{ .Values.cluster.electionTimeoutMinMs }}
+            - --election-timeout-max-ms={{ .Values.cluster.electionTimeoutMaxMs }}
+            - --heartbeat-interval-ms={{ .Values.cluster.heartbeatIntervalMs }}
+            - --snapshot-entries={{ .Values.cluster.snapshotEntries | int64 }}
+            - --snapshot-bytes={{ .Values.cluster.snapshotBytes | default 67108864 | int64 }}
+            - --quota-backend-bytes={{ .Values.cluster.quotaBackendBytes | int64 }}
+            - --memory-budget-bytes={{ .Values.cluster.memoryBudgetBytes | default 0 | int64 }}
+            - --disk-min-free-bytes={{ .Values.cluster.diskMinFreeBytes | default 0 | int64 }}
+            - --max-request-bytes={{ .Values.cluster.maxRequestBytes | default 10485760 | int64 }}
+            - --graceful-transfer-timeout-ms={{ .Values.cluster.gracefulTransferTimeoutMs | default 2000 | int64 }}
+            - --cold-cache-mib={{ .Values.cluster.coldCacheMib }}
+            - --cold-segment-mib={{ .Values.cluster.coldSegmentMib }}
+            - --snapshot-rate-mib={{ .Values.cluster.snapshotRateMib }}
+            - --watch-progress-notify-interval-secs={{ .Values.cluster.watchProgressNotifyIntervalSecs }}
+            - --tls-reload-interval-secs={{ .Values.cluster.tlsReloadIntervalSecs }}
+            {{- if .Values.cluster.autoCompactionRetention }}
+            - --auto-compaction-mode={{ .Values.cluster.autoCompactionMode | default "periodic" }}
+            - --auto-compaction-retention={{ .Values.cluster.autoCompactionRetention }}
+            {{- end }}
+            {{- if .Values.tls.client.enabled }}
+            - --cert-file=/etc/kvox/tls/client/{{ .Values.tls.client.certFilename }}
+            - --key-file=/etc/kvox/tls/client/{{ .Values.tls.client.keyFilename }}
+            - --trusted-ca-file=/etc/kvox/tls/client/{{ .Values.tls.client.caFilename }}
+            {{- if .Values.tls.client.clientCertAuth }}
+            - --client-cert-auth
+            {{- end }}
+            {{- end }}
+            {{- if .Values.tls.peer.enabled }}
+            - --peer-cert-file=/etc/kvox/tls/peer/{{ .Values.tls.peer.certFilename }}
+            - --peer-key-file=/etc/kvox/tls/peer/{{ .Values.tls.peer.keyFilename }}
+            - --peer-trusted-ca-file=/etc/kvox/tls/peer/{{ .Values.tls.peer.caFilename }}
+            {{- if .Values.tls.peer.clientCertAuth }}
+            - --peer-client-cert-auth
+            {{- end }}
+            {{- end }}
+            {{- range .Values.cluster.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /usr/local/bin/kvox
+                  - sleep
+                  - {{ .Values.preStopSleepSeconds | default 5 | quote }}
           ports:
             - name: client
               containerPort: {{ .Values.service.clientPort }}
@@ -115,6 +114,14 @@ spec:
             - name: metrics
               containerPort: {{ .Values.service.metricsPort }}
               protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /livez
@@ -168,7 +175,15 @@ spec:
       {{- if .Values.affinity }}
       affinity:
         {{- toYaml .Values.affinity | nindent 8 }}
-      {{- else if .Values.podAntiAffinityPreset }}
+      {{- else if eq .Values.podAntiAffinityPreset "hard" }}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "kvox.selectorLabels" . | nindent 18 }}
+              topologyKey: kubernetes.io/hostname
+      {{- else if eq .Values.podAntiAffinityPreset "soft" }}
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:

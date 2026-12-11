@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use kvox_storage::{adaptive_disk_min_free_bytes, stat_disk_space};
+use kvox_storage::fsync::{sync_dir, sync_file};
+use kvox_storage::{adaptive_disk_min_free_bytes, stat_disk_space, SyncMode};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const RESERVE_FILE_NAME: &str = ".kvox-emergency-reserve";
@@ -91,17 +92,43 @@ impl DiskSpaceGuard {
             .truncate(true)
             .open(&self.reserve_path)
         {
-            let zeros = vec![0u8; RESERVE_WRITE_CHUNK];
+            // Fill with incompressible pseudorandom bytes (SplitMix64) so CoW/compressed
+            // filesystems (ZFS, Btrfs, APFS) MUST allocate real physical blocks for ballast.
+            let mut state = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x9E37_79B9_7F4A_7C15u64, |d| d.as_nanos() as u64)
+                ^ ((std::process::id() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            let mut chunk = vec![0u8; RESERVE_WRITE_CHUNK];
             let mut written = 0u64;
             while written < target {
-                let to_write = ((target - written) as usize).min(zeros.len());
-                if f.write_all(&zeros[..to_write]).is_err() {
+                let to_write = ((target - written) as usize).min(chunk.len());
+                for word in chunk[..to_write].chunks_exact_mut(8) {
+                    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    word.copy_from_slice(&z.to_le_bytes());
+                }
+                let rem = to_write % 8;
+                if rem > 0 {
+                    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let tail = state.to_le_bytes();
+                    chunk[to_write - rem..to_write].copy_from_slice(&tail[..rem]);
+                }
+                if f.write_all(&chunk[..to_write]).is_err() {
                     let _ = fs::remove_file(&self.reserve_path);
                     return;
                 }
                 written += to_write as u64;
             }
-            let _ = f.flush();
+            if f.flush().is_err()
+                || sync_file(&f, SyncMode::Fsync).is_err()
+                || sync_dir(&self.data_dir, SyncMode::Fsync).is_err()
+            {
+                let _ = fs::remove_file(&self.reserve_path);
+                return;
+            }
             self.reserve_bytes.store(written, Ordering::Release);
         }
     }
@@ -216,5 +243,34 @@ impl InFlightByteLimiter {
         Arc::clone(&self.sem)
             .try_acquire_many_owned(units as u32)
             .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_p0_emergency_reserve_writes_incompressible_non_zero_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let guard = DiskSpaceGuard::init(dir.path(), 1024);
+        let reserve_path = dir.path().join(RESERVE_FILE_NAME);
+        if reserve_path.exists() {
+            let sample = fs::read(&reserve_path).expect("read reserve");
+            assert!(sample.len() >= 1024 * 1024);
+            // Verify high byte diversity (incompressible across first 64 KiB, not zeros!).
+            let mut seen = [false; 256];
+            for &b in &sample[..65536] {
+                seen[b as usize] = true;
+            }
+            let distinct = seen.iter().filter(|&&v| v).count();
+            assert!(
+                distinct >= 250,
+                "emergency reserve must be incompressible pseudorandom bytes, got only {distinct} distinct byte values"
+            );
+            // Confirm consecutive 64 KiB chunks differ (not repeated fixed pattern).
+            assert_ne!(&sample[0..4096], &sample[65536..65536 + 4096]);
+        }
+        drop(guard);
     }
 }

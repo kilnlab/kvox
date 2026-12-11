@@ -3,7 +3,7 @@
 replicaCount: 3
 
 image:
-  repository: ghcr.io/spoonnotfound/kvox
+  repository: ghcr.io/kilnlab/kvox
   pullPolicy: IfNotPresent
   tag: "0.6.0"
 
@@ -15,7 +15,9 @@ cluster:
   id: 1
   walSyncMode: full
   walSegmentMib: 64
-  leaseRead: true
+  # Default false (ReadIndex linearizable reads). Enable LeaseRead only if host clocks
+  # have bounded drift and VM live-migration pauses cannot exceed election timeout.
+  leaseRead: false
   electionTimeoutMinMs: 300
   electionTimeoutMaxMs: 600
   heartbeatIntervalMs: 50
@@ -38,6 +40,7 @@ cluster:
   extraArgs: []
 
 terminationGracePeriodSeconds: 30
+preStopSleepSeconds: 5
 minReadySeconds: 5
 
 service:
@@ -64,6 +67,8 @@ podSecurityContext:
   runAsNonRoot: true
   runAsUser: 10001
   runAsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
   allowPrivilegeEscalation: false
@@ -90,10 +95,19 @@ persistence:
 
 tls:
   # Optional cert-manager integration: creates Issuer-backed client & peer mTLS Certificates automatically.
+  # Production best practice: configure DISTINCT CAs via `clientIssuerRef` and `peerIssuerRef`
+  # so a compromised client certificate can never authenticate to the internal Raft peer port.
   certManager:
     enabled: false
+    # Legacy fallback issuer when clientIssuerRef / peerIssuerRef are left empty.
     issuerRef:
       name: kvox-ca-issuer
+      kind: ClusterIssuer
+    clientIssuerRef:
+      name: ""
+      kind: ClusterIssuer
+    peerIssuerRef:
+      name: ""
       kind: ClusterIssuer
     duration: 2160h
     renewBefore: 360h

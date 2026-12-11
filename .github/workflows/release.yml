@@ -151,7 +151,7 @@ jobs:
         id: meta-runtime
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/spoonnotfound/kvox
+          images: ghcr.io/kilnlab/kvox
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -174,7 +174,7 @@ jobs:
         id: meta-distroless
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/spoonnotfound/kvox
+          images: ghcr.io/kilnlab/kvox
           tags: |
             type=semver,pattern={{version}}-distroless
             type=semver,pattern={{major}}.{{minor}}-distroless

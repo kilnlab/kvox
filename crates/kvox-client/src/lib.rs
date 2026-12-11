@@ -1,7 +1,8 @@
 //! High-performance Rust client for `kvox` (and wire-compatible `etcd v3`),
 //! supporting both standard etcd v3 gRPC and CURP 1-RTT Fast Path.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -38,12 +39,26 @@ impl From<tonic::Status> for ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+/// Exact CURP 1-RTT fast-path superquorum size over `total_voters` total voting members
+/// (`Q_R = floor(N/2) + 1`, `T_rec = floor(Q_R/2) + 1`, `Q_F = N - Q_R + T_rec`).
+#[inline]
+pub const fn curp_fast_quorum(total_voters: usize) -> usize {
+    if total_voters <= 1 {
+        return 1;
+    }
+    let raft_quorum = total_voters / 2 + 1;
+    let rec = raft_quorum / 2 + 1;
+    total_voters - raft_quorum + rec
+}
+
 /// Client supporting both standard etcd v3 gRPC and native CURP 1-RTT Fast Path.
 pub struct KvoxClient {
     client_id: u64,
     seq: AtomicU64,
     endpoints: Vec<String>,
     channels: Vec<Channel>,
+    /// Total voting members discovered from `FetchCluster` (NEVER shrunk to reachable subset!).
+    total_voters: AtomicUsize,
     /// Optional per-endpoint simulated one-way WAN network latency (ms) for reproducible
     /// geo-distributed benchmarks (e.g. client colocated with node 0: `[0, 20, 20]` ms
     /// one-way = 40ms RTT to remote nodes!).
@@ -79,11 +94,28 @@ impl KvoxClient {
                 .await?;
             channels.push(ch);
         }
+        let mut total_voters = channels.len();
+        for ch in &channels {
+            let mut cc = CurpClient::new(ch.clone());
+            if let Ok(Ok(resp)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                cc.fetch_cluster(curppb::FetchClusterRequest {}),
+            )
+            .await
+            {
+                let v = resp.into_inner().members.len();
+                if v > 0 {
+                    total_voters = total_voters.max(v);
+                    break;
+                }
+            }
+        }
         Ok(Self {
             client_id,
             seq: AtomicU64::new(1),
             endpoints,
             channels,
+            total_voters: AtomicUsize::new(total_voters),
             endpoint_one_way_ms,
         })
     }
@@ -201,10 +233,13 @@ impl KvoxClient {
             )),
         };
 
-        let n = self.channels.len();
-        // Fast quorum: for N=3 (f=1), fast_quorum = 2 (Leader + 1 Witness); general: f + f/2 + 1
-        let f = (n.saturating_sub(1)) / 2;
-        let fast_quorum = f + (f / 2) + 1;
+        // Safety Invariant: compute CURP fast_quorum strictly over total cluster voting
+        // members (discovered via FetchCluster), NEVER the currently reachable subset!
+        let total_voters = self
+            .total_voters
+            .load(Ordering::Acquire)
+            .max(self.channels.len());
+        let fast_quorum = curp_fast_quorum(total_voters);
 
         let mut futs = FuturesUnordered::new();
         for (idx, ch) in self.channels.iter().enumerate() {
@@ -224,10 +259,11 @@ impl KvoxClient {
         }
 
         let mut leader_idx: Option<usize> = None;
+        let mut leader_node_id: Option<u64> = None;
         let mut leader_term: Option<u64> = None;
         let mut leader_fast_ok = false;
         let mut leader_put_resp: Option<etcdserverpb::PutResponse> = None;
-        let mut witness_ok_by_term: Vec<(u64, usize)> = Vec::new();
+        let mut witness_ok_by_node: HashMap<u64, u64> = HashMap::new();
         let mut saw_conflict = false;
 
         while let Some((idx, res)) = futs.next().await {
@@ -240,20 +276,23 @@ impl KvoxClient {
             }
             if body.is_leader {
                 leader_idx = Some(idx);
+                leader_node_id = Some(body.node_id);
                 leader_term = Some(body.term);
                 leader_fast_ok = body.fast_ok && !body.conflict;
                 if let Some(curppb::curp_propose_response::Result::Put(pr)) = body.result {
                     leader_put_resp = Some(pr);
                 }
-            } else if body.fast_ok && !body.conflict {
-                witness_ok_by_term.push((body.term, idx));
+            } else if body.fast_ok && !body.conflict && body.node_id != 0 {
+                witness_ok_by_node.insert(body.node_id, body.term);
             }
 
             // Check if 1-RTT fast-path commit condition is already satisfied!
             if leader_fast_ok && !saw_conflict {
                 if let Some(lt) = leader_term {
-                    let matching_witnesses =
-                        witness_ok_by_term.iter().filter(|(t, _)| *t == lt).count();
+                    let matching_witnesses = witness_ok_by_node
+                        .iter()
+                        .filter(|(&nid, &t)| t == lt && Some(nid) != leader_node_id)
+                        .count();
                     if 1 + matching_witnesses >= fast_quorum {
                         return Ok((true, leader_put_resp));
                     }

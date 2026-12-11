@@ -15,6 +15,7 @@ pub enum RecordKind {
     CurpSpecRemove = 5,
     CompactPrefix = 6,
     ClusterConfig = 7,
+    ClusterId = 8,
 }
 
 impl RecordKind {
@@ -27,6 +28,7 @@ impl RecordKind {
             5 => Some(Self::CurpSpecRemove),
             6 => Some(Self::CompactPrefix),
             7 => Some(Self::ClusterConfig),
+            8 => Some(Self::ClusterId),
             _ => None,
         }
     }
@@ -62,6 +64,7 @@ pub enum WalRecord {
     CurpSpecRemove { client_id: u64, seq_num: u64 },
     CompactPrefix { first_index: u64 },
     ClusterConfig { commit_index: u64, data: Bytes },
+    ClusterId(u64),
 }
 
 /// Encodes a single `WalRecord` frame into `dst`, computing hardware-accelerated CRC32C
@@ -127,6 +130,10 @@ pub fn encode_record(record: &WalRecord, dst: &mut Vec<u8>) {
             dst.extend_from_slice(data);
             RecordKind::ClusterConfig
         }
+        WalRecord::ClusterId(cluster_id) => {
+            dst.extend_from_slice(&cluster_id.to_le_bytes());
+            RecordKind::ClusterId
+        }
     };
 
     let payload_len = (dst.len() - start - FRAME_HEADER_LEN) as u32;
@@ -152,6 +159,12 @@ pub enum DecodeOutcome {
     EofZero,
     /// Incomplete frame header/body at EOF (crash mid-write).
     TornTail,
+    /// Invalid/partial magic or unknown record kind at current offset (may be a 1–2 byte
+    /// torn write at the tail of an active segment, or mid-segment bit-rot if followed by
+    /// valid frames or located in a closed segment).
+    BadHeader {
+        reason: String,
+    },
     /// Full frame present in buffer, but CRC32C mismatch (bit-rot if followed by more data
     /// or in a non-tail segment; torn tail only if at the exact end of the active segment).
     CrcMismatch {
@@ -161,24 +174,22 @@ pub enum DecodeOutcome {
 
 /// Decodes one WAL frame from `buf` starting at byte 0.
 pub fn decode_record(buf: &[u8], file_offset: u64) -> Result<DecodeOutcome> {
-    if buf.is_empty() {
-        return Ok(DecodeOutcome::EofZero);
-    }
-    if buf.len() >= 2 && buf[0] == 0 && buf[1] == 0 {
+    if buf.is_empty()
+        || (buf.len() == 1 && buf[0] == 0)
+        || (buf.len() >= 2 && buf[0] == 0 && buf[1] == 0)
+    {
         return Ok(DecodeOutcome::EofZero);
     }
     if buf.len() < FRAME_HEADER_LEN {
         return Ok(DecodeOutcome::TornTail);
     }
     if buf[0..2] != FRAME_MAGIC {
-        return Err(StorageError::Corruption {
-            offset: file_offset,
+        return Ok(DecodeOutcome::BadHeader {
             reason: format!("bad frame magic: {:02x?}", &buf[0..2]),
         });
     }
     let Some(kind) = RecordKind::from_u8(buf[2]) else {
-        return Err(StorageError::Corruption {
-            offset: file_offset,
+        return Ok(DecodeOutcome::BadHeader {
             reason: format!("unknown record kind: {}", buf[2]),
         });
     };
@@ -253,6 +264,13 @@ fn decode_payload(kind: RecordKind, payload: &[u8], offset: u64) -> Result<WalRe
         }
         RecordKind::EntryBatch => {
             let count = read_u32(payload, &mut pos, offset)? as usize;
+            let max_possible = payload.len().saturating_sub(pos) / 20;
+            if count > max_possible {
+                return Err(StorageError::Corruption {
+                    offset,
+                    reason: format!("entry batch count {count} exceeds payload capacity"),
+                });
+            }
             let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
                 let index = read_u64(payload, &mut pos, offset)?;
@@ -305,7 +323,7 @@ fn decode_payload(kind: RecordKind, payload: &[u8], offset: u64) -> Result<WalRe
         RecordKind::ClusterConfig => {
             let commit_index = read_u64(payload, &mut pos, offset)?;
             let dlen = read_u32(payload, &mut pos, offset)? as usize;
-            if pos + dlen > payload.len() {
+            if pos.checked_add(dlen).is_none_or(|end| end > payload.len()) {
                 return Err(StorageError::Corruption {
                     offset,
                     reason: "truncated cluster config payload".into(),
@@ -313,6 +331,10 @@ fn decode_payload(kind: RecordKind, payload: &[u8], offset: u64) -> Result<WalRe
             }
             let data = Bytes::copy_from_slice(&payload[pos..pos + dlen]);
             Ok(WalRecord::ClusterConfig { commit_index, data })
+        }
+        RecordKind::ClusterId => {
+            let cluster_id = read_u64(payload, &mut pos, offset)?;
+            Ok(WalRecord::ClusterId(cluster_id))
         }
     }
 }

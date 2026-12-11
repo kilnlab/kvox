@@ -13,6 +13,7 @@ spec:
   selector:
     matchLabels:
       {{- include "kvox.selectorLabels" . | nindent 6 }}
+      kvox.io/service: client
   namespaceSelector:
     matchNames:
       - {{ .Release.Namespace }}

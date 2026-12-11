@@ -8,6 +8,39 @@ use crate::types::{KeySpan, ProposeId, SpecEntry};
 
 const MAX_COMMITTED_DEDUP: usize = 65_536;
 
+/// Minimum number of distinct voters in a Raft election quorum (`Q_R = floor(N/2) + 1`)
+/// that must hold an uncommitted CURP `SpecEntry` to recover it safely without ever
+/// recovering two conflicting commands (`T_rec = floor(Q_R / 2) + 1 > Q_R / 2`).
+#[inline]
+pub const fn curp_recovery_threshold(total_voters: usize) -> usize {
+    if total_voters <= 1 {
+        return 1;
+    }
+    let raft_quorum = total_voters / 2 + 1;
+    raft_quorum / 2 + 1
+}
+
+/// CURP 1-RTT fast-path superquorum size (including the leader) computed strictly from
+/// `total_voters` (total voting members in the cluster, NEVER the reachable subset).
+///
+/// Satisfies `fast_quorum + raft_quorum - total_voters == curp_recovery_threshold(total_voters)`
+/// for all `total_voters >= 1`:
+/// - N=1: fast_quorum = 1, recovery = 1
+/// - N=2: fast_quorum = 2, recovery = 2
+/// - N=3: fast_quorum = 3, recovery = 2 (Leader + 2 witnesses; zero single-witness recovery!)
+/// - N=4: fast_quorum = 3, recovery = 2
+/// - N=5: fast_quorum = 4, recovery = 2 (tolerates 1 down replica even on fast path!)
+/// - N=7: fast_quorum = 6, recovery = 3
+#[inline]
+pub const fn curp_fast_quorum(total_voters: usize) -> usize {
+    if total_voters <= 1 {
+        return 1;
+    }
+    let raft_quorum = total_voters / 2 + 1;
+    let rec = curp_recovery_threshold(total_voters);
+    total_voters - raft_quorum + rec
+}
+
 /// CURP Speculative Pool with O(1) single-key conflict detection and bounded dedup cache.
 #[derive(Debug, Default)]
 pub struct SpecPool {

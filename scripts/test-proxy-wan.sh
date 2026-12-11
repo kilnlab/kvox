@@ -55,6 +55,7 @@ for id in 1 2 3; do
     --peers "$PEERS" \
     --wal-sync-mode "$SYNC_MODE" \
     --peer-latency-ms "$ONE_WAY_MS" \
+    --enable-curp \
     >"$TMPDIR/n${id}.log" 2>&1 &
   PIDS[$id]=$!
 done
@@ -77,13 +78,14 @@ PROXY_2RTT="127.0.0.1:27401"
   >"$TMPDIR/proxy-2rtt.log" 2>&1 &
 PIDS[10]=$!
 
-# 3. Start Accelerated 1-RTT CURP Proxy (default CURP enabled, same 40ms WAN RTT to all 3 nodes)
+# 3. Start Accelerated 1-RTT CURP Proxy (`--enable-curp`, same 40ms WAN RTT to all 3 nodes)
 PROXY_1RTT="127.0.0.1:27402"
 "$KVOX" proxy \
   --listen-addr "$PROXY_1RTT" \
   --endpoints "$CLUSTER_EPS" \
   --metrics-addr "127.0.0.1:27412" \
   --wan-one-way-ms "${ONE_WAY_MS},${ONE_WAY_MS},${ONE_WAY_MS}" \
+  --enable-curp \
   >"$TMPDIR/proxy-1rtt.log" 2>&1 &
 PIDS[11]=$!
 

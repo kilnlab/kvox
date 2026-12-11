@@ -10,7 +10,7 @@
 //!   rotated certificates & CAs while existing connections stay open and uninterrupted.
 
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -39,74 +39,95 @@ pub fn install_crypto_provider() {
     let _ = crypto_provider().install_default();
 }
 
-/// Loads all PEM-encoded X.509 certificates from `path`.
-pub fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let iter = CertificateDer::pem_file_iter(path)
-        .map_err(|e| format!("failed to open cert file '{}': {e}", path.display()))?;
+/// Loads all PEM-encoded X.509 certificates from an in-memory PEM buffer (zero disk re-read).
+pub fn parse_certs_from_pem(
+    raw: &[u8],
+    label: &str,
+) -> Result<Vec<CertificateDer<'static>>, String> {
     let mut certs = Vec::new();
-    for item in iter {
-        let cert =
-            item.map_err(|e| format!("failed to parse PEM cert in '{}': {e}", path.display()))?;
+    for item in CertificateDer::pem_slice_iter(raw) {
+        let cert = item.map_err(|e| format!("failed to parse PEM cert in '{label}': {e}"))?;
         certs.push(cert);
     }
     if certs.is_empty() {
-        return Err(format!("no certificates found in '{}'", path.display()));
+        return Err(format!("no certificates found in '{label}'"));
     }
     Ok(certs)
 }
 
-/// Loads a PEM-encoded private key (PKCS#8, PKCS#1 RSA, or SEC1 EC) from `path`.
-pub fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
-    PrivateKeyDer::from_pem_file(path)
-        .map_err(|e| format!("failed to load private key '{}': {e}", path.display()))
+/// Loads all PEM-encoded X.509 certificates from `path`.
+pub fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let raw = fs::read(path)
+        .map_err(|e| format!("failed to open cert file '{}': {e}", path.display()))?;
+    parse_certs_from_pem(&raw, &path.display().to_string())
 }
 
-/// Builds a `RootCertStore` from a PEM CA bundle file.
-pub fn load_root_store(ca_path: &Path) -> Result<RootCertStore, String> {
-    let certs = load_certs(ca_path)?;
+/// Loads a PEM-encoded private key (PKCS#8, PKCS#1 RSA, or SEC1 EC) from an in-memory PEM buffer.
+pub fn parse_private_key_from_pem(
+    raw: &[u8],
+    label: &str,
+) -> Result<PrivateKeyDer<'static>, String> {
+    PrivateKeyDer::from_pem_slice(raw)
+        .map_err(|e| format!("failed to load private key '{label}': {e}"))
+}
+
+/// Loads a PEM-encoded private key (PKCS#8, PKCS#1 RSA, or SEC1 EC) from `path`.
+pub fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
+    let raw = fs::read(path)
+        .map_err(|e| format!("failed to open private key '{}': {e}", path.display()))?;
+    parse_private_key_from_pem(&raw, &path.display().to_string())
+}
+
+/// Builds a `RootCertStore` from an in-memory PEM CA bundle buffer.
+pub fn parse_root_store_from_pem(raw: &[u8], label: &str) -> Result<RootCertStore, String> {
+    let certs = parse_certs_from_pem(raw, label)?;
     let mut store = RootCertStore::empty();
     let (added, _) = store.add_parsable_certificates(certs);
     if added == 0 {
-        return Err(format!(
-            "no valid CA certificates found in '{}'",
-            ca_path.display()
-        ));
+        return Err(format!("no valid CA certificates found in '{label}'"));
     }
     Ok(store)
 }
 
-/// Builds a `tokio_rustls::TlsAcceptor` for inbound server TLS / mTLS if configured.
-pub fn build_server_acceptor(
+/// Builds a `RootCertStore` from a PEM CA bundle file.
+pub fn load_root_store(ca_path: &Path) -> Result<RootCertStore, String> {
+    let raw = fs::read(ca_path)
+        .map_err(|e| format!("failed to open CA file '{}': {e}", ca_path.display()))?;
+    parse_root_store_from_pem(&raw, &ca_path.display().to_string())
+}
+
+fn build_server_acceptor_from_pem(
     cfg: &TlsConfig,
+    pem: &LoadedTlsPem,
     alpn_protocols: &[&[u8]],
 ) -> Result<Option<TlsAcceptor>, String> {
     if !cfg.is_configured() {
         return Ok(None);
     }
-    let cert_path = cfg
-        .cert_file
+    let cert_bytes = pem
+        .cert
         .as_deref()
         .ok_or_else(|| "TLS key-file specified without cert-file".to_string())?;
-    let key_path = cfg
-        .key_file
+    let key_bytes = pem
+        .key
         .as_deref()
         .ok_or_else(|| "TLS cert-file specified without key-file".to_string())?;
 
     install_crypto_provider();
     let provider = Arc::new(crypto_provider());
-    let certs = load_certs(cert_path)?;
-    let key = load_private_key(key_path)?;
+    let certs = parse_certs_from_pem(cert_bytes, "cert-file")?;
+    let key = parse_private_key_from_pem(key_bytes, "key-file")?;
 
     let builder = RustlsServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("rustls protocol versions error: {e}"))?;
 
     let mut server_cfg = if cfg.client_cert_auth {
-        let ca_path = cfg
-            .trusted_ca_file
+        let ca_bytes = pem
+            .ca
             .as_deref()
             .ok_or_else(|| "client-cert-auth enabled without trusted-ca-file".to_string())?;
-        let roots = Arc::new(load_root_store(ca_path)?);
+        let roots = Arc::new(parse_root_store_from_pem(ca_bytes, "trusted-ca-file")?);
         let verifier = WebPkiClientVerifier::builder_with_provider(roots, provider)
             .build()
             .map_err(|e| format!("failed to build mTLS client verifier: {e}"))?;
@@ -125,30 +146,44 @@ pub fn build_server_acceptor(
     Ok(Some(TlsAcceptor::from(Arc::new(server_cfg))))
 }
 
-/// Builds a `tokio_rustls::TlsConnector` for outbound Raft peer TLS / mTLS links.
-pub fn build_peer_client_connector(cfg: &TlsConfig) -> Result<Option<TlsConnector>, String> {
+/// Builds a `tokio_rustls::TlsAcceptor` for inbound server TLS / mTLS if configured.
+pub fn build_server_acceptor(
+    cfg: &TlsConfig,
+    alpn_protocols: &[&[u8]],
+) -> Result<Option<TlsAcceptor>, String> {
+    if !cfg.is_configured() {
+        return Ok(None);
+    }
+    let pem = load_tls_pem_once(cfg)?;
+    build_server_acceptor_from_pem(cfg, &pem, alpn_protocols)
+}
+
+fn build_peer_client_connector_from_pem(
+    cfg: &TlsConfig,
+    pem: &LoadedTlsPem,
+) -> Result<Option<TlsConnector>, String> {
     if !cfg.is_configured() {
         return Ok(None);
     }
     install_crypto_provider();
     let provider = Arc::new(crypto_provider());
 
-    let ca_path = cfg
-        .trusted_ca_file
+    let ca_bytes = pem
+        .ca
         .as_deref()
-        .or(cfg.cert_file.as_deref())
+        .or(pem.cert.as_deref())
         .ok_or_else(|| "peer TLS requires trusted-ca-file or cert-file".to_string())?;
-    let roots = load_root_store(ca_path)?;
+    let roots = parse_root_store_from_pem(ca_bytes, "peer-ca")?;
 
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("rustls client protocol versions error: {e}"))?
         .with_root_certificates(roots);
 
-    let mut client_cfg = match (cfg.cert_file.as_deref(), cfg.key_file.as_deref()) {
-        (Some(cp), Some(kp)) => {
-            let certs = load_certs(cp)?;
-            let key = load_private_key(kp)?;
+    let mut client_cfg = match (pem.cert.as_deref(), pem.key.as_deref()) {
+        (Some(cb), Some(kb)) => {
+            let certs = parse_certs_from_pem(cb, "peer-cert-file")?;
+            let key = parse_private_key_from_pem(kb, "peer-key-file")?;
             builder
                 .with_client_auth_cert(certs, key)
                 .map_err(|e| format!("invalid peer client mTLS cert/key: {e}"))?
@@ -158,6 +193,15 @@ pub fn build_peer_client_connector(cfg: &TlsConfig) -> Result<Option<TlsConnecto
 
     client_cfg.alpn_protocols = vec![b"kvox-peer/1".to_vec()];
     Ok(Some(TlsConnector::from(Arc::new(client_cfg))))
+}
+
+/// Builds a `tokio_rustls::TlsConnector` for outbound Raft peer TLS / mTLS links.
+pub fn build_peer_client_connector(cfg: &TlsConfig) -> Result<Option<TlsConnector>, String> {
+    if !cfg.is_configured() {
+        return Ok(None);
+    }
+    let pem = load_tls_pem_once(cfg)?;
+    build_peer_client_connector_from_pem(cfg, &pem)
 }
 
 /// Builds a `tonic::transport::ClientTlsConfig` for follower-to-leader internal gRPC forwarding
@@ -196,15 +240,57 @@ pub fn server_name_for_addr(addr: SocketAddr) -> ServerName<'static> {
     ServerName::IpAddress(addr.ip().into())
 }
 
-/// Pure-Rust, zero-unsafe ASN.1 DER extractor for the Subject `CommonName (CN)` (OID `2.5.4.3`)
-/// of an X.509 certificate (`CertificateDer`).
-///
-/// Follows Go `crypto/x509.Certificate.Subject.CommonName` semantics (used by etcd
-/// `--client-cert-auth` RBAC mapping): parses `Certificate -> TBSCertificate -> subject`
-/// and returns the non-empty UTF-8 `CN` attribute string if present.
-pub fn extract_cert_common_name(der: &[u8]) -> Option<String> {
-    // OID 2.5.4.3 (id-at-commonName) DER value bytes
+/// Converts a raw host string (IPv4, IPv6 with or without brackets, or DNS hostname) into a
+/// `rustls` `ServerName`: IP literals use `ServerName::IpAddress` (IP SAN verification), while
+/// DNS hostnames use `ServerName::DnsName` (enabling cert-manager DNS SAN mTLS in Kubernetes!).
+pub fn server_name_for_host(host: &str) -> Result<ServerName<'static>, String> {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(trimmed.to_string())
+        .map_err(|e| format!("invalid TLS server name '{host}': {e}"))
+}
+
+/// Extracted X.509 peer certificate identities (`Subject CN`, `SAN dNSName`, `SAN iPAddress`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CertIdentities {
+    pub common_name: Option<String>,
+    pub dns_names: Vec<String>,
+    pub ip_addrs: Vec<IpAddr>,
+}
+
+/// Checks whether a certificate DNS SAN pattern (exact or RFC 6125 single-label wildcard
+/// `*.example.com`) matches `host` (case-insensitive).
+pub fn dns_name_matches(pattern: &str, host: &str) -> bool {
+    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if pat.is_empty() || h.is_empty() {
+        return false;
+    }
+    if pat == h {
+        return true;
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        // RFC 6125: wildcard `*` matches exactly one non-empty left-most DNS label.
+        if let Some(prefix) = h.strip_suffix(suffix) {
+            if let Some(label) = prefix.strip_suffix('.') {
+                return !label.is_empty() && !label.contains('.');
+            }
+        }
+    }
+    false
+}
+
+/// Pure-Rust, zero-unsafe ASN.1 DER extractor for an X.509 certificate's `Subject CommonName`
+/// (OID `2.5.4.3`) and `SubjectAltName` extension (OID `2.5.29.17`: `dNSName` + `iPAddress`).
+pub fn extract_cert_identities(der: &[u8]) -> CertIdentities {
     const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+    const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
 
     fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
         let &tag = input.first()?;
@@ -229,67 +315,77 @@ pub fn extract_cert_common_name(der: &[u8]) -> Option<String> {
         Some((tag, &input[val_start..end], &input[end..]))
     }
 
+    let mut out = CertIdentities::default();
+
     // 1. Outer Certificate SEQUENCE
-    let (cert_tag, cert_body, _) = read_tlv(der)?;
+    let Some((cert_tag, cert_body, _)) = read_tlv(der) else {
+        return out;
+    };
     if cert_tag != 0x30 {
-        return None;
+        return out;
     }
     // 2. First element: TBSCertificate SEQUENCE
-    let (tbs_tag, mut tbs, _) = read_tlv(cert_body)?;
+    let Some((tbs_tag, mut tbs, _)) = read_tlv(cert_body) else {
+        return out;
+    };
     if tbs_tag != 0x30 {
-        return None;
+        return out;
     }
 
     // 3. Optional version [0] EXPLICIT (tag 0xA0)
     if tbs.first() == Some(&0xA0) {
-        let (_, _, rest) = read_tlv(tbs)?;
+        let Some((_, _, rest)) = read_tlv(tbs) else {
+            return out;
+        };
         tbs = rest;
     }
     // serialNumber (INTEGER 0x02)
-    let (tag, _, rest) = read_tlv(tbs)?;
-    if tag != 0x02 {
-        return None;
-    }
+    let Some((0x02, _, rest)) = read_tlv(tbs) else {
+        return out;
+    };
     // signature (AlgorithmIdentifier SEQUENCE 0x30)
-    let (tag, _, rest) = read_tlv(rest)?;
-    if tag != 0x30 {
-        return None;
-    }
+    let Some((0x30, _, rest)) = read_tlv(rest) else {
+        return out;
+    };
     // issuer (Name SEQUENCE 0x30)
-    let (tag, _, rest) = read_tlv(rest)?;
-    if tag != 0x30 {
-        return None;
-    }
+    let Some((0x30, _, rest)) = read_tlv(rest) else {
+        return out;
+    };
     // validity (Validity SEQUENCE 0x30)
-    let (tag, _, rest) = read_tlv(rest)?;
-    if tag != 0x30 {
-        return None;
-    }
+    let Some((0x30, _, rest)) = read_tlv(rest) else {
+        return out;
+    };
     // subject (Name SEQUENCE 0x30)
-    let (tag, mut subject, _) = read_tlv(rest)?;
-    if tag != 0x30 {
-        return None;
-    }
+    let Some((0x30, mut subject, mut after_subject)) = read_tlv(rest) else {
+        return out;
+    };
 
     // 4. Walk RelativeDistinguishedName (SET 0x31) -> AttributeTypeAndValue (SEQUENCE 0x30)
-    let mut found_cn: Option<String> = None;
     while !subject.is_empty() {
-        let (rdn_tag, mut rdn_body, next_subj) = read_tlv(subject)?;
+        let Some((rdn_tag, mut rdn_body, next_subj)) = read_tlv(subject) else {
+            break;
+        };
         subject = next_subj;
         if rdn_tag != 0x31 {
             continue;
         }
         while !rdn_body.is_empty() {
-            let (atv_tag, atv_body, next_rdn) = read_tlv(rdn_body)?;
+            let Some((atv_tag, atv_body, next_rdn)) = read_tlv(rdn_body) else {
+                break;
+            };
             rdn_body = next_rdn;
             if atv_tag != 0x30 {
                 continue;
             }
-            let (oid_tag, oid_val, after_oid) = read_tlv(atv_body)?;
+            let Some((oid_tag, oid_val, after_oid)) = read_tlv(atv_body) else {
+                continue;
+            };
             if oid_tag != 0x06 || oid_val != OID_COMMON_NAME {
                 continue;
             }
-            let (val_tag, val_bytes, _) = read_tlv(after_oid)?;
+            let Some((val_tag, val_bytes, _)) = read_tlv(after_oid) else {
+                continue;
+            };
             let parsed = match val_tag {
                 // UTF8String (0x0C), PrintableString (0x13), TeletexString (0x14), IA5String (0x16)
                 0x0C | 0x13 | 0x14 | 0x16 => {
@@ -307,12 +403,99 @@ pub fn extract_cert_common_name(der: &[u8]) -> Option<String> {
             };
             if let Some(s) = parsed {
                 if !s.is_empty() {
-                    found_cn = Some(s);
+                    out.common_name = Some(s);
                 }
             }
         }
     }
-    found_cn
+
+    // 5. Skip subjectPublicKeyInfo (SEQUENCE 0x30) and scan optional [3] EXPLICIT extensions (0xA3).
+    if let Some((0x30, _, rest)) = read_tlv(after_subject) {
+        after_subject = rest;
+    } else {
+        return out;
+    }
+    while !after_subject.is_empty() {
+        let Some((tag, body, rest)) = read_tlv(after_subject) else {
+            break;
+        };
+        after_subject = rest;
+        if tag != 0xA3 {
+            continue;
+        }
+        let Some((0x30, mut exts, _)) = read_tlv(body) else {
+            continue;
+        };
+        while !exts.is_empty() {
+            let Some((ext_tag, ext_body, next_exts)) = read_tlv(exts) else {
+                break;
+            };
+            exts = next_exts;
+            if ext_tag != 0x30 {
+                continue;
+            }
+            let Some((0x06, oid_val, mut ext_rest)) = read_tlv(ext_body) else {
+                continue;
+            };
+            if oid_val != OID_SUBJECT_ALT_NAME {
+                continue;
+            }
+            // Optional `critical BOOLEAN` (0x01)
+            if ext_rest.first() == Some(&0x01) {
+                let Some((_, _, after_crit)) = read_tlv(ext_rest) else {
+                    continue;
+                };
+                ext_rest = after_crit;
+            }
+            // `extnValue OCTET STRING` (0x04) containing `GeneralNames SEQUENCE` (0x30)
+            let Some((0x04, san_octet, _)) = read_tlv(ext_rest) else {
+                continue;
+            };
+            let Some((0x30, mut gnames, _)) = read_tlv(san_octet) else {
+                continue;
+            };
+            while !gnames.is_empty() {
+                let Some((gn_tag, gn_val, next_gn)) = read_tlv(gnames) else {
+                    break;
+                };
+                gnames = next_gn;
+                match gn_tag {
+                    // [2] dNSName (IA5String)
+                    0x82 => {
+                        if let Ok(s) = std::str::from_utf8(gn_val) {
+                            if !s.is_empty() {
+                                out.dns_names.push(s.to_string());
+                            }
+                        }
+                    }
+                    // [7] iPAddress (OCTET STRING: 4 bytes IPv4 or 16 bytes IPv6)
+                    0x87 => {
+                        if gn_val.len() == 4 {
+                            let octets: [u8; 4] = [gn_val[0], gn_val[1], gn_val[2], gn_val[3]];
+                            out.ip_addrs.push(IpAddr::V4(Ipv4Addr::from(octets)));
+                        } else if gn_val.len() == 16 {
+                            let mut octets = [0u8; 16];
+                            octets.copy_from_slice(gn_val);
+                            out.ip_addrs.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Pure-Rust, zero-unsafe ASN.1 DER extractor for the Subject `CommonName (CN)` (OID `2.5.4.3`)
+/// of an X.509 certificate (`CertificateDer`).
+///
+/// Follows Go `crypto/x509.Certificate.Subject.CommonName` semantics (used by etcd
+/// `--client-cert-auth` RBAC mapping): parses `Certificate -> TBSCertificate -> subject`
+/// and returns the non-empty UTF-8 `CN` attribute string if present.
+pub fn extract_cert_common_name(der: &[u8]) -> Option<String> {
+    extract_cert_identities(der).common_name
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,9 +512,18 @@ struct TlsFilesFingerprint {
     ca: Option<FileStamp>,
 }
 
-fn stamp_optional_file(path: Option<&Path>) -> Result<Option<FileStamp>, String> {
+struct LoadedTlsPem {
+    cert: Option<Vec<u8>>,
+    key: Option<Vec<u8>>,
+    ca: Option<Vec<u8>>,
+    fp: TlsFilesFingerprint,
+}
+
+fn read_and_stamp_optional_file(
+    path: Option<&Path>,
+) -> Result<(Option<Vec<u8>>, Option<FileStamp>), String> {
     let Some(p) = path else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let meta =
         fs::metadata(p).map_err(|e| format!("failed to stat TLS file '{}': {e}", p.display()))?;
@@ -339,18 +531,29 @@ fn stamp_optional_file(path: Option<&Path>) -> Result<Option<FileStamp>, String>
     let digest = Sha256::digest(&raw);
     let mut sha256 = [0u8; 32];
     sha256.copy_from_slice(&digest);
-    Ok(Some(FileStamp {
+    let stamp = FileStamp {
         mtime: meta.modified().ok(),
-        len: meta.len(),
+        len: raw.len() as u64,
         sha256,
-    }))
+    };
+    Ok((Some(raw), Some(stamp)))
 }
 
-fn fingerprint_tls_config(cfg: &TlsConfig) -> Result<TlsFilesFingerprint, String> {
-    Ok(TlsFilesFingerprint {
-        cert: stamp_optional_file(cfg.cert_file.as_deref())?,
-        key: stamp_optional_file(cfg.key_file.as_deref())?,
-        ca: stamp_optional_file(cfg.trusted_ca_file.as_deref())?,
+/// Reads all configured TLS PEM files ONCE into memory and computes their content digests from
+/// those exact bytes, completely eliminating TOCTOU double-read races during cert-manager rotations.
+fn load_tls_pem_once(cfg: &TlsConfig) -> Result<LoadedTlsPem, String> {
+    let (cert, cert_s) = read_and_stamp_optional_file(cfg.cert_file.as_deref())?;
+    let (key, key_s) = read_and_stamp_optional_file(cfg.key_file.as_deref())?;
+    let (ca, ca_s) = read_and_stamp_optional_file(cfg.trusted_ca_file.as_deref())?;
+    Ok(LoadedTlsPem {
+        cert,
+        key,
+        ca,
+        fp: TlsFilesFingerprint {
+            cert: cert_s,
+            key: key_s,
+            ca: ca_s,
+        },
     })
 }
 
@@ -374,16 +577,19 @@ impl ReloadableTlsAcceptor {
         cfg: TlsConfig,
         alpn_protocols: &[&[u8]],
     ) -> Result<Option<Arc<Self>>, String> {
-        let Some(acceptor) = build_server_acceptor(&cfg, alpn_protocols)? else {
+        if !cfg.is_configured() {
+            return Ok(None);
+        }
+        let pem = load_tls_pem_once(&cfg)?;
+        let Some(acceptor) = build_server_acceptor_from_pem(&cfg, &pem, alpn_protocols)? else {
             return Ok(None);
         };
-        let fp = fingerprint_tls_config(&cfg)?;
         Ok(Some(Arc::new(Self {
             label,
             cfg,
             alpn_protocols: alpn_protocols.iter().map(|p| p.to_vec()).collect(),
             current: RwLock::new(acceptor),
-            fingerprint: Mutex::new(fp),
+            fingerprint: Mutex::new(pem.fp),
             generation: AtomicU64::new(1),
         })))
     }
@@ -400,33 +606,34 @@ impl ReloadableTlsAcceptor {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Checks on-disk TLS cert, private key, and CA bundle files; if any file changed (or
-    /// `force` is `true` and content differs), validates and atomically swaps the live
-    /// `TlsAcceptor`. Partial/corrupt/mismatched files leave the previous valid `TlsAcceptor`
+    /// Reads on-disk TLS cert, private key, and CA bundle files ONCE (zero TOCTOU double-read);
+    /// if any file changed, validates and atomically swaps the live `TlsAcceptor` using those exact
+    /// in-memory PEM bytes. Partial/corrupt/mismatched files leave the previous valid `TlsAcceptor`
     /// intact and return `Err`.
     pub fn try_reload(&self, force: bool) -> Result<bool, String> {
-        let new_fp = fingerprint_tls_config(&self.cfg)?;
+        let pem = load_tls_pem_once(&self.cfg)?;
         {
             let prev = self.fingerprint.lock();
-            if !force && *prev == new_fp {
+            if !force && *prev == pem.fp {
                 return Ok(false);
             }
             if force
-                && prev.cert.as_ref().map(|s| s.sha256) == new_fp.cert.as_ref().map(|s| s.sha256)
-                && prev.key.as_ref().map(|s| s.sha256) == new_fp.key.as_ref().map(|s| s.sha256)
-                && prev.ca.as_ref().map(|s| s.sha256) == new_fp.ca.as_ref().map(|s| s.sha256)
+                && prev.cert.as_ref().map(|s| s.sha256) == pem.fp.cert.as_ref().map(|s| s.sha256)
+                && prev.key.as_ref().map(|s| s.sha256) == pem.fp.key.as_ref().map(|s| s.sha256)
+                && prev.ca.as_ref().map(|s| s.sha256) == pem.fp.ca.as_ref().map(|s| s.sha256)
             {
                 return Ok(false);
             }
         }
 
         let alpn_refs: Vec<&[u8]> = self.alpn_protocols.iter().map(|v| v.as_slice()).collect();
-        let Some(new_acceptor) = build_server_acceptor(&self.cfg, &alpn_refs)? else {
+        let Some(new_acceptor) = build_server_acceptor_from_pem(&self.cfg, &pem, &alpn_refs)?
+        else {
             return Ok(false);
         };
 
         *self.current.write() = new_acceptor;
-        *self.fingerprint.lock() = new_fp;
+        *self.fingerprint.lock() = pem.fp;
         let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         tracing::info!(
             target = self.label,
@@ -449,15 +656,18 @@ pub struct ReloadableTlsConnector {
 
 impl ReloadableTlsConnector {
     pub fn new(label: &'static str, cfg: TlsConfig) -> Result<Option<Arc<Self>>, String> {
-        let Some(connector) = build_peer_client_connector(&cfg)? else {
+        if !cfg.is_configured() {
+            return Ok(None);
+        }
+        let pem = load_tls_pem_once(&cfg)?;
+        let Some(connector) = build_peer_client_connector_from_pem(&cfg, &pem)? else {
             return Ok(None);
         };
-        let fp = fingerprint_tls_config(&cfg)?;
         Ok(Some(Arc::new(Self {
             label,
             cfg,
             current: RwLock::new(connector),
-            fingerprint: Mutex::new(fp),
+            fingerprint: Mutex::new(pem.fp),
             generation: AtomicU64::new(1),
         })))
     }
@@ -473,26 +683,26 @@ impl ReloadableTlsConnector {
     }
 
     pub fn try_reload(&self, force: bool) -> Result<bool, String> {
-        let new_fp = fingerprint_tls_config(&self.cfg)?;
+        let pem = load_tls_pem_once(&self.cfg)?;
         {
             let prev = self.fingerprint.lock();
-            if !force && *prev == new_fp {
+            if !force && *prev == pem.fp {
                 return Ok(false);
             }
             if force
-                && prev.cert.as_ref().map(|s| s.sha256) == new_fp.cert.as_ref().map(|s| s.sha256)
-                && prev.key.as_ref().map(|s| s.sha256) == new_fp.key.as_ref().map(|s| s.sha256)
-                && prev.ca.as_ref().map(|s| s.sha256) == new_fp.ca.as_ref().map(|s| s.sha256)
+                && prev.cert.as_ref().map(|s| s.sha256) == pem.fp.cert.as_ref().map(|s| s.sha256)
+                && prev.key.as_ref().map(|s| s.sha256) == pem.fp.key.as_ref().map(|s| s.sha256)
+                && prev.ca.as_ref().map(|s| s.sha256) == pem.fp.ca.as_ref().map(|s| s.sha256)
             {
                 return Ok(false);
             }
         }
 
-        let Some(new_connector) = build_peer_client_connector(&self.cfg)? else {
+        let Some(new_connector) = build_peer_client_connector_from_pem(&self.cfg, &pem)? else {
             return Ok(false);
         };
         *self.current.write() = new_connector;
-        *self.fingerprint.lock() = new_fp;
+        *self.fingerprint.lock() = pem.fp;
         let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         tracing::info!(
             target = self.label,
@@ -503,11 +713,123 @@ impl ReloadableTlsConnector {
     }
 }
 
+/// Zero-downtime hot-reloadable client PEM bundle for `tonic::transport::ClientTlsConfig`
+/// (used by `kvox proxy` backend connections so rotated `--backend-ca`/`--backend-cert`/`--backend-key`
+/// are validated atomically from a single disk read and applied without restarting the proxy).
+#[derive(Clone)]
+struct CachedTonicPem {
+    ca_pem: Vec<u8>,
+    identity_pem: Option<(Vec<u8>, Vec<u8>)>,
+    cert_cn: Option<String>,
+}
+
+pub struct ReloadableBackendTls {
+    label: &'static str,
+    cfg: TlsConfig,
+    current: RwLock<CachedTonicPem>,
+    fingerprint: Mutex<TlsFilesFingerprint>,
+    generation: AtomicU64,
+}
+
+impl ReloadableBackendTls {
+    fn validate_pem(cfg: &TlsConfig, pem: &LoadedTlsPem) -> Result<CachedTonicPem, String> {
+        install_crypto_provider();
+        let ca_pem = pem
+            .ca
+            .as_ref()
+            .or(pem.cert.as_ref())
+            .ok_or_else(|| "backend TLS requires trusted-ca-file or cert-file".to_string())?
+            .clone();
+        // Validate CA parses cleanly before swapping.
+        let _ = parse_root_store_from_pem(&ca_pem, "backend-ca")?;
+        let (identity_pem, cert_cn) = match (pem.cert.as_ref(), pem.key.as_ref()) {
+            (Some(c), Some(k)) => {
+                let certs = parse_certs_from_pem(c, "backend-cert")?;
+                let _ = parse_private_key_from_pem(k, "backend-key")?;
+                let cn = certs
+                    .first()
+                    .and_then(|der| extract_cert_common_name(der.as_ref()));
+                // Validate cert/key pair matches via rustls builder.
+                let _ = build_peer_client_connector_from_pem(cfg, pem)?;
+                (Some((c.clone(), k.clone())), cn)
+            }
+            _ => (None, None),
+        };
+        Ok(CachedTonicPem {
+            ca_pem,
+            identity_pem,
+            cert_cn,
+        })
+    }
+
+    pub fn new(label: &'static str, cfg: TlsConfig) -> Result<Option<Arc<Self>>, String> {
+        if !cfg.is_configured() {
+            return Ok(None);
+        }
+        let pem = load_tls_pem_once(&cfg)?;
+        let validated = Self::validate_pem(&cfg, &pem)?;
+        Ok(Some(Arc::new(Self {
+            label,
+            cfg,
+            current: RwLock::new(validated),
+            fingerprint: Mutex::new(pem.fp),
+            generation: AtomicU64::new(1),
+        })))
+    }
+
+    pub fn cert_cn(&self) -> Option<String> {
+        self.current.read().cert_cn.clone()
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn client_tls_config(&self, domain: &str) -> tonic::transport::ClientTlsConfig {
+        let cur = self.current.read().clone();
+        let mut tls = tonic::transport::ClientTlsConfig::new()
+            .ca_certificate(tonic::transport::Certificate::from_pem(cur.ca_pem))
+            .domain_name(domain.to_string());
+        if let Some((cert_pem, key_pem)) = cur.identity_pem {
+            tls = tls.identity(tonic::transport::Identity::from_pem(cert_pem, key_pem));
+        }
+        tls
+    }
+
+    pub fn try_reload(&self, force: bool) -> Result<bool, String> {
+        let pem = load_tls_pem_once(&self.cfg)?;
+        {
+            let prev = self.fingerprint.lock();
+            if !force && *prev == pem.fp {
+                return Ok(false);
+            }
+            if force
+                && prev.cert.as_ref().map(|s| s.sha256) == pem.fp.cert.as_ref().map(|s| s.sha256)
+                && prev.key.as_ref().map(|s| s.sha256) == pem.fp.key.as_ref().map(|s| s.sha256)
+                && prev.ca.as_ref().map(|s| s.sha256) == pem.fp.ca.as_ref().map(|s| s.sha256)
+            {
+                return Ok(false);
+            }
+        }
+        let validated = Self::validate_pem(&self.cfg, &pem)?;
+        *self.current.write() = validated;
+        *self.fingerprint.lock() = pem.fp;
+        let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        tracing::info!(
+            target = self.label,
+            generation = gen,
+            "hot-reloaded proxy backend TLS certificate / CA bundle"
+        );
+        Ok(true)
+    }
+}
+
 /// Spawns a background TLS hot-reload watcher listening on both periodic mtime/digest checks
 /// and Unix `SIGHUP`.
 ///
-/// Whenever `client_acceptor` reloads successfully, `on_client_reload` is invoked so cached
-/// follower-to-leader forwarding channels also pick up rotated client certificates and CAs.
+/// All filesystem reads & cryptographic parsing execute inside `tokio::task::spawn_blocking`
+/// so the Tokio async reactor is NEVER blocked during certificate rotation checks!
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_tls_hot_reloader(
     client_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
@@ -516,9 +838,41 @@ pub fn spawn_tls_hot_reloader(
     interval: Duration,
     on_client_reload: Option<Arc<dyn Fn() + Send + Sync>>,
     metrics: Option<Arc<ServerMetrics>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    spawn_tls_hot_reloader_with_backend(
+        client_acceptor,
+        peer_acceptor,
+        peer_connector,
+        None,
+        interval,
+        on_client_reload,
+        None,
+        metrics,
+        shutdown,
+    );
+}
+
+/// Extended TLS hot-reloader supporting server client/peer TLS AND optional `kvox proxy`
+/// backend TLS hot-reload (`ReloadableBackendTls`), all executed off the async reactor via
+/// `spawn_blocking`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_tls_hot_reloader_with_backend(
+    client_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
+    peer_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
+    peer_connector: Option<Arc<ReloadableTlsConnector>>,
+    backend_tls: Option<Arc<ReloadableBackendTls>>,
+    interval: Duration,
+    on_client_reload: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_backend_reload: Option<Arc<dyn Fn() + Send + Sync>>,
+    metrics: Option<Arc<ServerMetrics>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    if client_acceptor.is_none() && peer_acceptor.is_none() && peer_connector.is_none() {
+    if client_acceptor.is_none()
+        && peer_acceptor.is_none()
+        && peer_connector.is_none()
+        && backend_tls.is_none()
+    {
         return;
     }
 
@@ -535,48 +889,6 @@ pub fn spawn_tls_hot_reloader(
         #[cfg(unix)]
         let mut sighup =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
-
-        let do_reload = |force: bool| {
-            let mut reloaded_any = 0u64;
-            if let Some(ref ca) = client_acceptor {
-                match ca.try_reload(force) {
-                    Ok(true) => {
-                        reloaded_any += 1;
-                        if let Some(ref cb) = on_client_reload {
-                            cb();
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "client TLS hot-reload skipped (keeping active certs)");
-                    }
-                }
-            }
-            if let Some(ref pa) = peer_acceptor {
-                match pa.try_reload(force) {
-                    Ok(true) => reloaded_any += 1,
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "peer inbound TLS hot-reload skipped (keeping active certs)");
-                    }
-                }
-            }
-            if let Some(ref pc) = peer_connector {
-                match pc.try_reload(force) {
-                    Ok(true) => reloaded_any += 1,
-                    Ok(false) => {}
-                    Err(e) => {
-                        tracing::warn!(error = %e, "peer outbound TLS hot-reload skipped (keeping active certs)");
-                    }
-                }
-            }
-            if reloaded_any > 0 {
-                if let Some(ref m) = metrics {
-                    m.tls_reloads_total
-                        .fetch_add(reloaded_any, Ordering::Relaxed);
-                }
-            }
-        };
 
         loop {
             let tick_fut = async {
@@ -600,20 +912,83 @@ pub fn spawn_tls_hot_reloader(
             #[cfg(not(unix))]
             let hup_fut = std::future::pending::<()>();
 
-            tokio::select! {
+            let force = tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         break;
                     }
+                    continue;
                 }
-                _ = tick_fut => {
-                    do_reload(false);
-                }
+                _ = tick_fut => false,
                 _ = hup_fut => {
                     tracing::info!("received SIGHUP, checking TLS certificates for hot reload");
-                    do_reload(true);
+                    true
                 }
-            }
+            };
+
+            let ca = client_acceptor.clone();
+            let pa = peer_acceptor.clone();
+            let pc = peer_connector.clone();
+            let bt = backend_tls.clone();
+            let on_c = on_client_reload.clone();
+            let on_b = on_backend_reload.clone();
+            let m = metrics.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut reloaded_any = 0u64;
+                if let Some(ref ca) = ca {
+                    match ca.try_reload(force) {
+                        Ok(true) => {
+                            reloaded_any += 1;
+                            if let Some(ref cb) = on_c {
+                                cb();
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "client TLS hot-reload skipped (keeping active certs)");
+                        }
+                    }
+                }
+                if let Some(ref pa) = pa {
+                    match pa.try_reload(force) {
+                        Ok(true) => reloaded_any += 1,
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "peer inbound TLS hot-reload skipped (keeping active certs)");
+                        }
+                    }
+                }
+                if let Some(ref pc) = pc {
+                    match pc.try_reload(force) {
+                        Ok(true) => reloaded_any += 1,
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "peer outbound TLS hot-reload skipped (keeping active certs)");
+                        }
+                    }
+                }
+                if let Some(ref bt) = bt {
+                    match bt.try_reload(force) {
+                        Ok(true) => {
+                            reloaded_any += 1;
+                            if let Some(ref cb) = on_b {
+                                cb();
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "proxy backend TLS hot-reload skipped (keeping active certs)");
+                        }
+                    }
+                }
+                if reloaded_any > 0 {
+                    if let Some(ref m) = m {
+                        m.tls_reloads_total
+                            .fetch_add(reloaded_any, Ordering::Relaxed);
+                    }
+                }
+            })
+            .await;
         }
     });
 }
@@ -1169,5 +1544,55 @@ mod tests {
 
         assert_eq!(extract_cert_common_name(&[]), None);
         assert_eq!(extract_cert_common_name(&[0x30, 0x82, 0xff, 0xff]), None);
+
+        // Verify SAN extraction (DNS, wildcard DNS, IPv4, IPv6) + RFC 6125 matching
+        let k3 = dir.path().join("peer.key");
+        let c3 = dir.path().join("peer.crt");
+        let ext = dir.path().join("peer_san.cnf");
+        std::fs::write(
+            &ext,
+            "[req]\ndistinguished_name=dn\nx509_extensions=v3_req\n[dn]\n[v3_req]\nsubjectAltName=DNS:kvox-1.kvox.svc.cluster.local,DNS:*.kvox-headless.default.svc.cluster.local,IP:127.0.0.1,IP:::1\n",
+        )
+        .expect("write ext");
+        run_ssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            &p(&k3),
+            "-out",
+            &p(&c3),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=kvox-peer-1",
+            "-extensions",
+            "v3_req",
+            "-config",
+            &p(&ext),
+        ]);
+        let certs3 = load_certs(&c3).expect("load peer cert");
+        let ids = extract_cert_identities(certs3[0].as_ref());
+        assert_eq!(ids.common_name.as_deref(), Some("kvox-peer-1"));
+        assert!(ids
+            .dns_names
+            .contains(&"kvox-1.kvox.svc.cluster.local".to_string()));
+        assert!(ids
+            .dns_names
+            .contains(&"*.kvox-headless.default.svc.cluster.local".to_string()));
+        assert!(ids.ip_addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(ids.ip_addrs.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(dns_name_matches(
+            "*.kvox-headless.default.svc.cluster.local",
+            "kvox-2.kvox-headless.default.svc.cluster.local"
+        ));
+        assert!(!dns_name_matches(
+            "*.kvox-headless.default.svc.cluster.local",
+            "a.b.kvox-headless.default.svc.cluster.local"
+        ));
     }
 }

@@ -9,6 +9,7 @@ ETCDCTL="$ROOT/.tools/etcd/etcdctl"
 ETCD_BENCH="$ROOT/.tools/etcd/benchmark"
 
 SYNC_MODE="${KVOX_WAL_SYNC_MODE:-full}"
+LEASE_READ="${KVOX_LEASE_READ:-false}"
 QUICK="${QUICK_BENCH:-0}"
 DURATION=5
 WARMUP=2
@@ -168,6 +169,7 @@ start_kvox_tls_cluster() {
       --data-dir "$TMPDIR/kvox-tls-n${id}" \
       --peers "$peers" \
       --wal-sync-mode "$SYNC_MODE" \
+      --lease-read="$LEASE_READ" \
       --cert-file "$cdir/node.crt" \
       --key-file "$cdir/node.key" \
       --trusted-ca-file "$cdir/ca.crt" \
@@ -226,6 +228,10 @@ start_kvox_cluster() {
     local pport=$((26100 + id))
     local cport=$((26200 + id))
     local mport=$((26300 + id))
+    local curp_flag=()
+    if [[ "$peer_latency" != "0" ]]; then
+      curp_flag+=(--enable-curp)
+    fi
     "$KVOX" \
       --id "$id" \
       --listen-peer-addr "127.0.0.1:${pport}" \
@@ -234,7 +240,9 @@ start_kvox_cluster() {
       --data-dir "$TMPDIR/kvox-n${id}-${peer_latency}" \
       --peers "$peers" \
       --wal-sync-mode "$SYNC_MODE" \
+      --lease-read="$LEASE_READ" \
       --peer-latency-ms "$peer_latency" \
+      ${curp_flag[@]+"${curp_flag[@]}"} \
       >"$TMPDIR/kvox-n${id}.log" 2>&1 &
     PIDS+=($!)
   done
@@ -264,7 +272,7 @@ echo "======================================================================"
 echo " kvox vs Stock Go etcd v3.7.4 — 3-Node Fair Benchmark Suite"
 echo " Host: $(host_summary)"
 echo " etcd: $($ETCD --version | head -n 1)"
-echo " kvox: $($KVOX --version) (--wal-sync-mode=${SYNC_MODE})"
+echo " kvox: $($KVOX --version) (--wal-sync-mode=${SYNC_MODE}, --lease-read=${LEASE_READ})"
 echo "======================================================================"
 
 echo ""

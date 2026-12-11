@@ -23,8 +23,8 @@ spec:
   ipAddresses:
     - 127.0.0.1
   issuerRef:
-    name: {{ .Values.tls.certManager.issuerRef.name }}
-    kind: {{ .Values.tls.certManager.issuerRef.kind }}
+    name: {{ default .Values.tls.certManager.issuerRef.name .Values.tls.certManager.clientIssuerRef.name }}
+    kind: {{ default .Values.tls.certManager.issuerRef.kind .Values.tls.certManager.clientIssuerRef.kind }}
 {{- end }}
 {{- if and .Values.tls.certManager.enabled .Values.tls.peer.enabled (not .Values.tls.peer.existingSecret) }}
 ---
@@ -49,6 +49,6 @@ spec:
   ipAddresses:
     - 127.0.0.1
   issuerRef:
-    name: {{ .Values.tls.certManager.issuerRef.name }}
-    kind: {{ .Values.tls.certManager.issuerRef.kind }}
+    name: {{ default .Values.tls.certManager.issuerRef.name .Values.tls.certManager.peerIssuerRef.name }}
+    kind: {{ default .Values.tls.certManager.issuerRef.kind .Values.tls.certManager.peerIssuerRef.kind }}
 {{- end }}

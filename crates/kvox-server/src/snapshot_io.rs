@@ -307,6 +307,67 @@ pub fn build_offline_snapshot_from_parts(
     }
 }
 
+/// Finalizes a streamed `KSDB` v1 snapshot file whose first [`OFFLINE_SNAP_HEADER_LEN`] bytes
+/// were reserved as zero placeholder and whose `MVCS` payload was streamed immediately after.
+///
+/// Appends 512-byte alignment padding, patches the real 64-byte `KSDB` v1 header at offset 0,
+/// computes the trailing 32-byte SHA-256 checksum in O(64 KiB) RAM, writes the trailer, and
+/// calls `sync_all()`.
+pub fn finalize_ksdb_file(
+    file: &mut File,
+    meta: kvox_mvcc::PortableSnapMeta,
+    raft_index: u64,
+    raft_term: u64,
+) -> Result<(), String> {
+    let raw_len = file
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("snapshot seek end failed: {e}"))?;
+    let payload_len = raw_len.saturating_sub(OFFLINE_SNAP_HEADER_LEN as u64);
+    let align = OFFLINE_SNAP_ALIGN as u64;
+    let aligned_len = raw_len.div_ceil(align).max(1) * align;
+    let pad = (aligned_len - raw_len) as usize;
+    if pad > 0 {
+        let zeros = [0u8; OFFLINE_SNAP_ALIGN];
+        file.write_all(&zeros[..pad])
+            .map_err(|e| format!("snapshot padding write failed: {e}"))?;
+    }
+
+    let mut hdr = BytesMut::with_capacity(OFFLINE_SNAP_HEADER_LEN);
+    hdr.put_slice(&OFFLINE_SNAP_MAGIC);
+    hdr.put_u32_le(OFFLINE_SNAP_VERSION);
+    hdr.put_i64_le(meta.revision);
+    hdr.put_i64_le(meta.compact_revision);
+    hdr.put_u64_le(raft_index);
+    hdr.put_u64_le(raft_term);
+    hdr.put_u32_le(meta.kv_hash);
+    hdr.put_u32_le(0);
+    hdr.put_u64_le(meta.key_count);
+    hdr.put_u64_le(payload_len);
+    debug_assert_eq!(hdr.len(), OFFLINE_SNAP_HEADER_LEN);
+
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.write_all(&hdr))
+        .and_then(|()| file.seek(SeekFrom::Start(0)))
+        .map_err(|e| format!("snapshot header patch failed: {e}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut remaining = aligned_len;
+    let mut buf = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        file.read_exact(&mut buf[..want])
+            .map_err(|e| format!("snapshot SHA-256 read failed: {e}"))?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    let digest = hasher.finalize();
+    file.seek(SeekFrom::End(0))
+        .and_then(|_| file.write_all(digest.as_slice()))
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("snapshot trailer write/sync failed: {e}"))?;
+    Ok(())
+}
+
 /// Validates framing, 512-byte alignment, trailing SHA-256 checksum, and `KSDB` v1 header,
 /// returning verified metadata and a zero-copy slice of the embedded `MVCP` payload.
 pub fn parse_and_verify_offline_snapshot(
@@ -702,20 +763,20 @@ mod tests {
             PeerSpec {
                 id: 1,
                 name: "node-1".into(),
-                peer_addr: "127.0.0.1:2480".parse::<SocketAddr>().expect("addr"),
-                client_addr: "127.0.0.1:2479".parse::<SocketAddr>().expect("addr"),
+                peer_addr: "127.0.0.1:2480".parse::<SocketAddr>().expect("addr").into(),
+                client_addr: "127.0.0.1:2479".parse::<SocketAddr>().expect("addr").into(),
             },
             PeerSpec {
                 id: 2,
                 name: "node-2".into(),
-                peer_addr: "127.0.0.1:2482".parse::<SocketAddr>().expect("addr"),
-                client_addr: "127.0.0.1:2481".parse::<SocketAddr>().expect("addr"),
+                peer_addr: "127.0.0.1:2482".parse::<SocketAddr>().expect("addr").into(),
+                client_addr: "127.0.0.1:2481".parse::<SocketAddr>().expect("addr").into(),
             },
             PeerSpec {
                 id: 3,
                 name: "node-3".into(),
-                peer_addr: "127.0.0.1:2484".parse::<SocketAddr>().expect("addr"),
-                client_addr: "127.0.0.1:2483".parse::<SocketAddr>().expect("addr"),
+                peer_addr: "127.0.0.1:2484".parse::<SocketAddr>().expect("addr").into(),
+                client_addr: "127.0.0.1:2483".parse::<SocketAddr>().expect("addr").into(),
             },
         ];
 

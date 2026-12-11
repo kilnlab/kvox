@@ -106,6 +106,7 @@ pub struct WalRecovery {
     pub compacted_before: u64,
     pub curp_specs: Vec<WalCurpSpec>,
     pub cluster_config: Option<(u64, bytes::Bytes)>,
+    pub cluster_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -170,12 +171,20 @@ pub struct Wal {
     active_offset: u64,
     active_max_index: u64,
     closed_segments: Vec<SegmentMeta>,
+    /// Authoritative metadata re-flushed into every rotated segment so purging old
+    /// closed segments NEVER loses HardState, ClusterConfig, ClusterID, or uncommitted CURP witnesses.
+    latest_hard_state: Option<WalHardState>,
+    latest_cluster_config: Option<(u64, Bytes)>,
+    latest_cluster_id: Option<u64>,
+    active_curp_specs: BTreeMap<(u64, u64), WalCurpSpec>,
     scratch: Vec<u8>,
     metrics: Arc<WalMetrics>,
     read_index: Arc<RwLock<WalReadIndex>>,
     prepared_next: Arc<Mutex<Option<PreparedSegment>>>,
     prep_in_flight: Arc<AtomicBool>,
     bg_handles: Vec<JoinHandle<()>>,
+    #[cfg(test)]
+    fail_next_write: Arc<AtomicBool>,
 }
 
 impl Drop for Wal {
@@ -199,6 +208,7 @@ impl Wal {
         let mut curp_map: BTreeMap<(u64, u64), WalCurpSpec> = BTreeMap::new();
         let mut compacted_before: u64 = 0;
         let mut cluster_config: Option<(u64, bytes::Bytes)> = None;
+        let mut cluster_id: Option<u64> = None;
 
         let mut closed_segments = Vec::new();
         let mut active_id = 1u64;
@@ -278,21 +288,43 @@ impl Wal {
                                     cluster_config = Some((commit_index, data));
                                 }
                             }
+                            WalRecord::ClusterId(cid) => {
+                                cluster_id = Some(cid);
+                            }
                         }
                         pos += consumed;
                     }
                     DecodeOutcome::EofZero => {
-                        // In a preallocated zero-filled segment, all bytes after EofZero must be 0.
-                        // Non-zero bytes after EofZero indicate bit-rot of a frame header magic!
+                        // In a preallocated zero-filled segment:
+                        // - In any closed segment OR whenever a valid CRC32C-verified frame
+                        //   follows `pos`, non-zero bytes indicate mid-segment header bit-rot!
+                        // - In the active (last) segment with NO valid subsequent frame, non-zero
+                        //   bytes after zeros can come from an out-of-order cross-page NVMe power-loss
+                        //   flush of an uncommitted batch -> safely zero out the torn tail.
                         if raw[pos..].iter().any(|&b| b != 0) {
+                            if !is_last || has_valid_subsequent_frame(&raw, pos + 1) {
+                                return Err(StorageError::Corruption {
+                                    offset: pos as u64,
+                                    reason: format!(
+                                        "silent bit-rot: non-zero data after zero header in {:020}.wal",
+                                        seg_id
+                                    ),
+                                });
+                            }
+                            saw_torn_tail = true;
+                        }
+                        break;
+                    }
+                    DecodeOutcome::BadHeader { reason } => {
+                        // Distinguish 1–2 byte torn header at the tail of an active segment
+                        // from bit-rot in a closed segment or preceding any subsequent valid frame.
+                        if !is_last || has_valid_subsequent_frame(&raw, pos + 1) {
                             return Err(StorageError::Corruption {
                                 offset: pos as u64,
-                                reason: format!(
-                                    "silent bit-rot: non-zero data after zero header in {:020}.wal",
-                                    seg_id
-                                ),
+                                reason: format!("{reason} in {:020}.wal at offset {pos}", seg_id),
                             });
                         }
+                        saw_torn_tail = true;
                         break;
                     }
                     DecodeOutcome::TornTail => {
@@ -312,8 +344,8 @@ impl Wal {
                         break;
                     }
                     DecodeOutcome::CrcMismatch { frame_len } => {
-                        let tail_has_more = raw[pos + frame_len..].iter().any(|&b| b != 0);
-                        if !is_last || tail_has_more || has_valid_subsequent_frame(&raw, pos + 12) {
+                        let has_more_valid = has_valid_subsequent_frame(&raw, pos + 12);
+                        if !is_last || has_more_valid {
                             return Err(StorageError::Corruption {
                                 offset: pos as u64,
                                 reason: format!(
@@ -322,8 +354,10 @@ impl Wal {
                                 ),
                             });
                         }
-                        // CRC mismatch on the very last frame of the active segment (followed
-                        // strictly by zero-filled preallocated tail): treat as crash torn tail.
+                        // CRC mismatch at the tail of the active segment with no valid subsequent
+                        // frame (covers both single-frame torn write and multi-frame out-of-order
+                        // uncommitted batch flush): treat as crash torn tail and zero from `pos`.
+                        let _ = frame_len;
                         saw_torn_tail = true;
                         break;
                     }
@@ -375,11 +409,12 @@ impl Wal {
         };
 
         let recovery = WalRecovery {
-            hard_state,
+            hard_state: hard_state.clone(),
             entries: entry_map.into_values().collect(),
             compacted_before,
-            curp_specs: curp_map.into_values().collect(),
-            cluster_config,
+            curp_specs: curp_map.values().cloned().collect(),
+            cluster_config: cluster_config.clone(),
+            cluster_id,
         };
 
         let wal = Self {
@@ -389,12 +424,18 @@ impl Wal {
             active_offset,
             active_max_index,
             closed_segments,
+            latest_hard_state: hard_state,
+            latest_cluster_config: cluster_config,
+            latest_cluster_id: cluster_id,
+            active_curp_specs: curp_map,
             scratch: Vec::with_capacity(256 * 1024),
             metrics: Arc::new(WalMetrics::default()),
             read_index: Arc::new(RwLock::new(read_index_inner)),
             prepared_next: Arc::new(Mutex::new(None)),
             prep_in_flight: Arc::new(AtomicBool::new(false)),
             bg_handles: Vec::new(),
+            #[cfg(test)]
+            fail_next_write: Arc::new(AtomicBool::new(false)),
         };
 
         Ok((wal, recovery))
@@ -463,6 +504,12 @@ impl Wal {
 
         self.cfg.pacer.begin_wal_sync();
         let write_res = (|| -> Result<u64> {
+            #[cfg(test)]
+            if self.fail_next_write.swap(false, Ordering::AcqRel) {
+                return Err(StorageError::Io(std::io::Error::other(
+                    "injected WAL write failure",
+                )));
+            }
             self.active_file.write_all(&self.scratch)?;
             let t0 = Instant::now();
             sync_file(&self.active_file, self.cfg.sync_mode)?;
@@ -472,12 +519,70 @@ impl Wal {
         let elapsed_ns = match write_res {
             Ok(ns) => ns,
             Err(e) => {
-                // Rewind file position on write/ENOSPC failure so a subsequent retry never
-                // appends past partially written garbage bytes.
-                let _ = self.active_file.seek(SeekFrom::Start(self.active_offset));
+                // Rewind and zero out any partially written dirty tail bytes on write/ENOSPC
+                // failure so a subsequent open or retry never encounters half-written garbage.
+                let cur_pos = self
+                    .active_file
+                    .stream_position()
+                    .unwrap_or(self.active_offset.saturating_add(write_len));
+                let file_len = self
+                    .active_file
+                    .metadata()
+                    .map(|m| m.len())
+                    .unwrap_or(cur_pos);
+                let dirty_end = cur_pos
+                    .max(self.active_offset.saturating_add(write_len))
+                    .min(file_len);
+                let dirty_len = dirty_end.saturating_sub(self.active_offset) as usize;
+                if self
+                    .active_file
+                    .seek(SeekFrom::Start(self.active_offset))
+                    .is_ok()
+                {
+                    if dirty_len > 0 {
+                        let zeros = vec![0u8; dirty_len.min(64 * 1024)];
+                        let mut rem = dirty_len;
+                        while rem > 0 {
+                            let n = rem.min(zeros.len());
+                            if self.active_file.write_all(&zeros[..n]).is_err() {
+                                break;
+                            }
+                            rem -= n;
+                        }
+                    }
+                    let _ = self.active_file.seek(SeekFrom::Start(self.active_offset));
+                }
                 return Err(e);
             }
         };
+        // Update tracked durable metadata ONLY after write + fsync succeed!
+        for r in records {
+            match r {
+                WalRecord::HardState(hs) => {
+                    self.latest_hard_state = Some(hs.clone());
+                }
+                WalRecord::ClusterConfig { commit_index, data } => {
+                    if self
+                        .latest_cluster_config
+                        .as_ref()
+                        .is_none_or(|(ci, _)| *commit_index >= *ci)
+                    {
+                        self.latest_cluster_config = Some((*commit_index, data.clone()));
+                    }
+                }
+                WalRecord::ClusterId(cid) => {
+                    self.latest_cluster_id = Some(*cid);
+                }
+                WalRecord::CurpSpecInsert(spec) => {
+                    self.active_curp_specs
+                        .insert((spec.client_id, spec.seq_num), spec.clone());
+                }
+                WalRecord::CurpSpecRemove { client_id, seq_num } => {
+                    self.active_curp_specs.remove(&(*client_id, *seq_num));
+                }
+                _ => {}
+            }
+        }
         if !index_ops.is_empty() {
             let mut idx = self.read_index.write();
             for op in index_ops {
@@ -634,16 +739,12 @@ impl Wal {
 
     fn rotate_segment(&mut self) -> Result<()> {
         let t0 = Instant::now();
-        let old_path = segment_path(&self.cfg.dir, self.active_id);
-        self.closed_segments.push(SegmentMeta {
-            id: self.active_id,
-            path: old_path,
-            max_raft_index: self.active_max_index,
-        });
         let next_id = self.active_id + 1;
-        let next_file = if let Some(prep) = self.prepared_next.lock().take() {
+        let final_path = segment_path(&self.cfg.dir, next_id);
+
+        // 1. Create / rename the new segment FIRST before touching `closed_segments` or `active_*`.
+        let mut next_file = if let Some(prep) = self.prepared_next.lock().take() {
             if prep.id == next_id {
-                let final_path = segment_path(&self.cfg.dir, next_id);
                 fs::rename(&prep.prep_path, &final_path)?;
                 sync_dir(&self.cfg.dir, self.cfg.sync_mode)?;
                 prep.file
@@ -664,15 +765,59 @@ impl Wal {
                 self.cfg.sync_mode,
             )?
         };
-        if let Ok(reader) = File::open(segment_path(&self.cfg.dir, next_id)) {
-            self.read_index
-                .write()
-                .seg_readers
-                .insert(next_id, Arc::new(reader));
+
+        // 2. Carry over authoritative HardState, ClusterId, ClusterConfig, and uncommitted CURP
+        // witness records into the new segment and fsync BEFORE retiring the old segment so
+        // `purge_before` can NEVER erase voted_for/term/cluster metadata!
+        let mut preamble = Vec::new();
+        if let Some(ref hs) = self.latest_hard_state {
+            encode_record(&WalRecord::HardState(hs.clone()), &mut preamble);
         }
+        if let Some(cid) = self.latest_cluster_id {
+            encode_record(&WalRecord::ClusterId(cid), &mut preamble);
+        }
+        if let Some((ci, ref data)) = self.latest_cluster_config {
+            encode_record(
+                &WalRecord::ClusterConfig {
+                    commit_index: ci,
+                    data: data.clone(),
+                },
+                &mut preamble,
+            );
+        }
+        for spec in self.active_curp_specs.values() {
+            encode_record(&WalRecord::CurpSpecInsert(spec.clone()), &mut preamble);
+        }
+        let preamble_len = preamble.len() as u64;
+        if preamble_len > 0 {
+            if let Err(e) = (|| -> Result<()> {
+                next_file.write_all(&preamble)?;
+                sync_file(&next_file, self.cfg.sync_mode)?;
+                Ok(())
+            })() {
+                drop(next_file);
+                let _ = fs::remove_file(&final_path);
+                return Err(e);
+            }
+        }
+
+        // 3. Open reader handle for the new segment before committing rotation in memory.
+        let reader = File::open(&final_path)?;
+        self.read_index
+            .write()
+            .seg_readers
+            .insert(next_id, Arc::new(reader));
+
+        // 4. Only now retire the old active segment into `closed_segments` and swap active state.
+        let old_path = segment_path(&self.cfg.dir, self.active_id);
+        self.closed_segments.push(SegmentMeta {
+            id: self.active_id,
+            path: old_path,
+            max_raft_index: self.active_max_index,
+        });
         self.active_id = next_id;
         self.active_file = next_file;
-        self.active_offset = 0;
+        self.active_offset = preamble_len;
         self.active_max_index = 0;
         let rot_ms = t0.elapsed().as_millis();
         if rot_ms >= 15 {
@@ -707,6 +852,7 @@ impl Wal {
         let removed = to_remove.len();
         if removed > 0 {
             self.reap_finished_bg();
+            let to_remove_fallback = to_remove.clone();
             match thread::Builder::new()
                 .name("kvox-wal-unlink".into())
                 .spawn(move || {
@@ -717,6 +863,9 @@ impl Wal {
                 Ok(h) => self.bg_handles.push(h),
                 Err(_) => {
                     // Fallback to synchronous unlink if OS thread spawn fails.
+                    for p in to_remove_fallback {
+                        let _ = fs::remove_file(p);
+                    }
                 }
             }
         }
@@ -758,6 +907,10 @@ pub struct GroupCommitWal {
     metrics: Arc<WalMetrics>,
     pacer: Arc<IoPacer>,
     entry_reader: WalEntryReader,
+    poisoned: Arc<AtomicBool>,
+    poison_reason: Arc<Mutex<Option<String>>>,
+    #[cfg(test)]
+    fail_next_write: Arc<AtomicBool>,
     _thread: Arc<WalThreadGuard>,
 }
 
@@ -783,11 +936,26 @@ impl GroupCommitWal {
         let (wal, recovery) = Wal::open(cfg)?;
         let metrics = wal.metrics();
         let entry_reader = wal.entry_reader();
+        let poisoned = Arc::new(AtomicBool::new(false));
+        let poison_reason = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let fail_next_write = Arc::clone(&wal.fail_next_write);
         let (tx, rx) = crossbeam_channel::bounded::<WalCmd>(4096);
 
+        let loop_poisoned = Arc::clone(&poisoned);
+        let loop_reason = Arc::clone(&poison_reason);
         let handle = thread::Builder::new()
             .name("kvox-wal-io".into())
-            .spawn(move || wal_io_loop(wal, rx, max_batch_reqs, max_batch_bytes))
+            .spawn(move || {
+                wal_io_loop(
+                    wal,
+                    rx,
+                    max_batch_reqs,
+                    max_batch_bytes,
+                    loop_poisoned,
+                    loop_reason,
+                )
+            })
             .map_err(StorageError::Io)?;
 
         let guard = Arc::new(WalThreadGuard {
@@ -801,10 +969,32 @@ impl GroupCommitWal {
                 metrics,
                 pacer,
                 entry_reader,
+                poisoned,
+                poison_reason,
+                #[cfg(test)]
+                fail_next_write,
                 _thread: guard,
             },
             recovery,
         ))
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    fn poisoned_err(&self) -> StorageError {
+        let reason = self
+            .poison_reason
+            .lock()
+            .clone()
+            .unwrap_or_else(|| "WAL poisoned after prior persistence failure".into());
+        StorageError::Io(std::io::Error::other(format!("WAL poisoned: {reason}")))
+    }
+
+    #[cfg(test)]
+    pub fn inject_fail_next_write(&self) {
+        self.fail_next_write.store(true, Ordering::Release);
     }
 
     pub fn entry_reader(&self) -> WalEntryReader {
@@ -825,6 +1015,9 @@ impl GroupCommitWal {
         &self,
         records: Vec<WalRecord>,
     ) -> Result<crossbeam_channel::Receiver<Result<()>>> {
+        if self.is_poisoned() {
+            return Err(self.poisoned_err());
+        }
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
         self.tx
             .send(WalCmd::Write {
@@ -843,6 +1036,9 @@ impl GroupCommitWal {
 
     /// Purges closed WAL segments strictly covered by `snapshot_index`.
     pub fn purge_before(&self, snapshot_index: u64) -> Result<usize> {
+        if self.is_poisoned() {
+            return Err(self.poisoned_err());
+        }
         let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
         self.tx
             .send(WalCmd::Purge {
@@ -854,15 +1050,51 @@ impl GroupCommitWal {
     }
 }
 
-fn wal_io_loop(mut wal: Wal, rx: Receiver<WalCmd>, max_batch_reqs: usize, max_batch_bytes: usize) {
+fn wal_io_loop(
+    mut wal: Wal,
+    rx: Receiver<WalCmd>,
+    max_batch_reqs: usize,
+    max_batch_bytes: usize,
+    poisoned_flag: Arc<AtomicBool>,
+    poison_reason: Arc<Mutex<Option<String>>>,
+) {
     let mut pending_records: Vec<WalRecord> = Vec::with_capacity(256);
     let mut pending_acks: Vec<crossbeam_channel::Sender<Result<()>>> = Vec::with_capacity(256);
+    let mut poisoned_msg: Option<String> = None;
+
+    let mark_poisoned = |msg: &str,
+                         poisoned_msg: &mut Option<String>,
+                         poisoned_flag: &AtomicBool,
+                         poison_reason: &Mutex<Option<String>>| {
+        if poisoned_msg.is_none() {
+            *poisoned_msg = Some(msg.to_string());
+            *poison_reason.lock() = Some(msg.to_string());
+            poisoned_flag.store(true, Ordering::Release);
+        }
+    };
 
     loop {
         let first = match rx.recv() {
             Ok(cmd) => cmd,
             Err(_) => break,
         };
+
+        if let Some(ref pmsg) = poisoned_msg {
+            match first {
+                WalCmd::Shutdown => break,
+                WalCmd::Write { ack, .. } => {
+                    let _ = ack.send(Err(StorageError::Io(std::io::Error::other(format!(
+                        "WAL poisoned: {pmsg}"
+                    )))));
+                }
+                WalCmd::Purge { ack, .. } => {
+                    let _ = ack.send(Err(StorageError::Io(std::io::Error::other(format!(
+                        "WAL poisoned: {pmsg}"
+                    )))));
+                }
+            }
+            continue;
+        }
 
         pending_records.clear();
         pending_acks.clear();
@@ -901,9 +1133,23 @@ fn wal_io_loop(mut wal: Wal, rx: Receiver<WalCmd>, max_batch_reqs: usize, max_ba
                 }) => {
                     // Flush current writes first, then purge.
                     let wres = wal.append_batch(&pending_records);
+                    if let Err(ref e) = wres {
+                        mark_poisoned(
+                            &e.to_string(),
+                            &mut poisoned_msg,
+                            &poisoned_flag,
+                            &poison_reason,
+                        );
+                    }
                     notify_acks(&mut pending_acks, wres);
                     pending_records.clear();
                     approx_bytes = 0;
+                    if let Some(ref pmsg) = poisoned_msg {
+                        let _ = ack.send(Err(StorageError::Io(std::io::Error::other(format!(
+                            "WAL poisoned: {pmsg}"
+                        )))));
+                        break;
+                    }
                     let pres = wal.purge_before(snapshot_index);
                     let _ = ack.send(pres);
                 }
@@ -917,6 +1163,14 @@ fn wal_io_loop(mut wal: Wal, rx: Receiver<WalCmd>, max_batch_reqs: usize, max_ba
 
         if !pending_records.is_empty() {
             let res = wal.append_batch(&pending_records);
+            if let Err(ref e) = res {
+                mark_poisoned(
+                    &e.to_string(),
+                    &mut poisoned_msg,
+                    &poisoned_flag,
+                    &poison_reason,
+                );
+            }
             notify_acks(&mut pending_acks, res);
         }
 
@@ -1328,5 +1582,216 @@ mod tests {
         for e in &rec.entries {
             assert_eq!(reader2.read_entry_data(e.index), Some(e.data.clone()));
         }
+    }
+
+    #[test]
+    fn test_wal_rotation_preserves_hard_state_cluster_config_and_curp_after_purge() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_size = 512;
+
+        {
+            let (mut wal, _) = Wal::open(cfg.clone()).expect("open");
+            // Write HardState, ClusterConfig, and uncommitted CURP witness into segment 1.
+            wal.append_batch(&[
+                WalRecord::HardState(WalHardState {
+                    term: 7,
+                    voted_for: Some(2),
+                }),
+                WalRecord::ClusterConfig {
+                    commit_index: 1,
+                    data: Bytes::from_static(b"cluster-cfg-seg1"),
+                },
+                WalRecord::CurpSpecInsert(WalCurpSpec {
+                    client_id: 42,
+                    seq_num: 9,
+                    term: 7,
+                    data: Bytes::from_static(b"uncommitted-curp"),
+                }),
+                WalRecord::EntryBatch(vec![WalEntry {
+                    index: 1,
+                    term: 7,
+                    data: Bytes::from(vec![b'a'; 128]),
+                }]),
+            ])
+            .expect("append seg1");
+
+            // Push enough entries to rotate into segment 2 (and segment 3) without touching HardState.
+            for idx in 2..=8u64 {
+                wal.append_batch(&[WalRecord::EntryBatch(vec![WalEntry {
+                    index: idx,
+                    term: 7,
+                    data: Bytes::from(vec![b'x'; 200]),
+                }])])
+                .expect("append rotate");
+            }
+            // Purge all closed segments up through index 4 (definitely unlinks segment 1).
+            let removed = wal.purge_before(4).expect("purge");
+            assert!(removed >= 1, "expected segment 1 to be purged");
+        }
+
+        // Reopen WAL: HardState, ClusterConfig, and uncommitted CURP witness MUST survive!
+        let (_wal2, rec) = Wal::open(cfg).expect("reopen after purge");
+        assert_eq!(
+            rec.hard_state,
+            Some(WalHardState {
+                term: 7,
+                voted_for: Some(2),
+            }),
+            "HardState must survive WAL segment rotation + purge to prevent double-vote split-brain"
+        );
+        assert_eq!(
+            rec.cluster_config,
+            Some((1, Bytes::from_static(b"cluster-cfg-seg1"))),
+            "ClusterConfig must survive WAL segment rotation + purge"
+        );
+        assert_eq!(
+            rec.curp_specs.len(),
+            1,
+            "uncommitted CURP witness must survive WAL segment rotation + purge"
+        );
+        assert_eq!(rec.curp_specs[0].client_id, 42);
+        assert_eq!(rec.curp_specs[0].seq_num, 9);
+    }
+
+    #[test]
+    fn test_group_commit_wal_poisons_fail_closed_after_write_error() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        let (wal, _) = GroupCommitWal::open(cfg).expect("open gc wal");
+
+        wal.write_blocking(vec![WalRecord::EntryBatch(vec![WalEntry {
+            index: 1,
+            term: 1,
+            data: Bytes::from_static(b"ok-1"),
+        }])])
+        .expect("initial write succeeds");
+        assert!(!wal.is_poisoned());
+
+        // Inject write error on next batch -> must fail AND poison the WAL permanently.
+        wal.inject_fail_next_write();
+        let err1 = wal.write_blocking(vec![WalRecord::EntryBatch(vec![WalEntry {
+            index: 2,
+            term: 1,
+            data: Bytes::from_static(b"fail-2"),
+        }])]);
+        assert!(err1.is_err(), "injected write error must fail");
+        assert!(wal.is_poisoned(), "WAL must poison fail-closed after error");
+
+        // Subsequent writes and purges MUST be rejected fail-closed so no WAL hole is ever created.
+        let err2 = wal.write_blocking(vec![WalRecord::EntryBatch(vec![WalEntry {
+            index: 3,
+            term: 1,
+            data: Bytes::from_static(b"must-not-pass-3"),
+        }])]);
+        assert!(err2.is_err(), "subsequent write after poison must fail");
+        assert!(
+            wal.purge_before(1).is_err(),
+            "purge after poison must fail closed"
+        );
+    }
+
+    #[test]
+    fn test_p0_wal_power_loss_1byte_torn_header_and_out_of_order_page_recovery() {
+        // Case 1: 1-byte torn header (`[b'R', 0x00, ...]`) at tail of preallocated active segment.
+        {
+            let dir = tempdir().expect("tempdir");
+            let mut cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+            cfg.segment_size = 8192;
+            let tail_off;
+            {
+                let (mut wal, _) = Wal::open(cfg.clone()).expect("open");
+                wal.append_batch(&[WalRecord::EntryBatch(vec![WalEntry {
+                    index: 1,
+                    term: 1,
+                    data: Bytes::from_static(b"committed-1"),
+                }])])
+                .expect("append");
+                tail_off = wal.active_offset;
+            }
+            let seg = segment_path(dir.path(), 1);
+            {
+                let mut f = OpenOptions::new().write(true).open(&seg).expect("open seg");
+                f.seek(SeekFrom::Start(tail_off)).expect("seek");
+                f.write_all(b"R").expect("write 1 byte torn magic");
+            }
+            let (_wal2, rec) = Wal::open(cfg)
+                .expect("1-byte torn header at active tail must recover cleanly, not brick node");
+            assert_eq!(rec.entries.len(), 1);
+            assert_eq!(rec.entries[0].data, Bytes::from_static(b"committed-1"));
+        }
+
+        // Case 2: Out-of-order cross-page power-loss flush (page 1 still zero, page 2 has non-zero payload,
+        // with NO valid subsequent frame).
+        {
+            let dir = tempdir().expect("tempdir");
+            let mut cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+            cfg.segment_size = 16384;
+            let tail_off;
+            {
+                let (mut wal, _) = Wal::open(cfg.clone()).expect("open");
+                wal.append_batch(&[WalRecord::EntryBatch(vec![WalEntry {
+                    index: 1,
+                    term: 1,
+                    data: Bytes::from_static(b"committed-before-ooo"),
+                }])])
+                .expect("append");
+                tail_off = wal.active_offset;
+            }
+            let seg = segment_path(dir.path(), 1);
+            {
+                let mut f = OpenOptions::new().write(true).open(&seg).expect("open seg");
+                f.seek(SeekFrom::Start(tail_off + 4096))
+                    .expect("seek page 2");
+                f.write_all(b"uncommitted-page2-payload-bytes")
+                    .expect("write ooo page 2");
+            }
+            let (_wal2, rec) = Wal::open(cfg).expect(
+                "out-of-order cross-page uncommitted tail with no valid subsequent frame must recover",
+            );
+            assert_eq!(rec.entries.len(), 1);
+            assert_eq!(
+                rec.entries[0].data,
+                Bytes::from_static(b"committed-before-ooo")
+            );
+        }
+    }
+
+    /// Regression test caught by real-WAL DST seed 12009:
+    /// When a preallocated WAL segment fills to exactly `segment_size - 1` bytes before rotating
+    /// to segment 2, the closed segment ends with a single preallocated `0x00` padding byte.
+    /// `decode_record` MUST treat a 1-byte zero remainder as `EofZero` (NOT `TornTail`), or
+    /// `Wal::open` falsely rejects the closed segment with `Corruption` and bricks the node!
+    #[test]
+    fn test_p0_wal_closed_segment_single_trailing_zero_padding_recovers_cleanly() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = WalConfig::new(dir.path(), SyncMode::None);
+        cfg.segment_size = 128;
+        {
+            let (mut wal, _) = Wal::open(cfg.clone()).expect("open");
+            // Frame overhead for EntryBatch with 1 entry = 12 (hdr) + 4 (count) + 20 (entry hdr) = 36 bytes.
+            // Payload of 91 bytes -> total frame = 127 bytes -> leaves EXACTLY 1 zero byte at offset 127!
+            wal.append_batch(&[WalRecord::EntryBatch(vec![WalEntry {
+                index: 1,
+                term: 1,
+                data: Bytes::from(vec![b'A'; 91]),
+            }])])
+            .expect("append seg 1");
+            assert_eq!(wal.active_offset, 127);
+            // Next write rotates to segment 2, leaving segment 1 closed with 1 trailing 0x00 byte!
+            wal.append_batch(&[WalRecord::EntryBatch(vec![WalEntry {
+                index: 2,
+                term: 1,
+                data: Bytes::from_static(b"seg2-entry"),
+            }])])
+            .expect("append seg 2 (rotate)");
+            assert_eq!(wal.active_id, 2);
+        }
+
+        let (_wal2, rec) = Wal::open(cfg)
+            .expect("closed preallocated segment ending in single 0x00 byte must reopen cleanly");
+        assert_eq!(rec.entries.len(), 2);
+        assert_eq!(rec.entries[0].index, 1);
+        assert_eq!(rec.entries[1].index, 2);
     }
 }

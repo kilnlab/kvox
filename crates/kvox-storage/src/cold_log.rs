@@ -59,6 +59,35 @@ pub trait ColdBackend: Send + Sync {
     /// Returns the number of physical bytes reclaimed.
     fn reclaim_unreferenced(&self, referenced_segs: &FxHashSet<u32>) -> Result<u64>;
 
+    /// Returns the current active segment ID (any segment `< active_segment_id()` is sealed).
+    fn active_segment_id(&self) -> u32 {
+        u32::MAX
+    }
+
+    /// Deletes closed segments whose `seg_id < max_seg_exclusive` AND `seg_id` is NOT in
+    /// `referenced_segs`, eliminating TOCTOU races against segments sealed concurrently after
+    /// the caller released its metadata read lock.
+    fn reclaim_unreferenced_below(
+        &self,
+        referenced_segs: &FxHashSet<u32>,
+        max_seg_exclusive: u32,
+    ) -> Result<u64> {
+        let _ = max_seg_exclusive;
+        self.reclaim_unreferenced(referenced_segs)
+    }
+
+    /// Rotates to a fresh cold segment strictly separated from existing segments and returns
+    /// its `seg_id`, enabling streaming low-memory defragmentation with rollback cleanup.
+    fn begin_defrag_session(&self) -> Result<u32> {
+        Ok(self.active_segment_id().saturating_add(1))
+    }
+
+    /// Cleans up any half-written segments with `seg_id >= start_seg_id` created during a
+    /// failed defragmentation attempt so disk space is immediately restored.
+    fn abort_defrag_session(&self, start_seg_id: u32) {
+        let _ = start_seg_id;
+    }
+
     /// Rewrites every record in `live_ptrs` into fresh synced segment(s) and returns the
     /// exact `old_ptr -> new_ptr` remapping WITHOUT deleting old segments yet (caller deletes
     /// old segments via `reclaim_unreferenced` AFTER committing a fresh snapshot pointing to
@@ -180,7 +209,8 @@ struct DiskSegment {
     path: PathBuf,
     reader: Arc<File>,
     size_bytes: u64,
-    dirty: bool,
+    write_gen: u64,
+    synced_gen: u64,
 }
 
 struct PendingFlush {
@@ -192,6 +222,11 @@ struct PendingFlush {
 enum FlushCmd {
     Write(PendingFlush),
     Drain(Sender<Result<()>>),
+    AbortFrom {
+        start_seg_id: u32,
+        new_active_seg_id: u32,
+        ack: Sender<Result<()>>,
+    },
     Reset {
         new_seg_id: u32,
         ack: Sender<Result<()>>,
@@ -257,7 +292,10 @@ pub struct DiskColdLog {
     writer: Mutex<ActiveWriter>,
     inflight: Arc<Mutex<VecDeque<PendingFlush>>>,
     segments: Arc<RwLock<BTreeMap<u32, DiskSegment>>>,
-    dir_dirty: Arc<AtomicBool>,
+    dir_write_gen: Arc<AtomicU64>,
+    dir_synced_gen: Arc<AtomicU64>,
+    flusher_failed: Arc<AtomicBool>,
+    flusher_err: Arc<Mutex<Option<String>>>,
     cache: Mutex<BoundedCache>,
     total_disk_bytes: Arc<AtomicU64>,
     flush_tx: Sender<FlushCmd>,
@@ -280,26 +318,49 @@ struct ColdFlusherCtx {
     active_file: File,
     segments: Arc<RwLock<BTreeMap<u32, DiskSegment>>>,
     inflight: Arc<Mutex<VecDeque<PendingFlush>>>,
-    dir_dirty: Arc<AtomicBool>,
+    dir_write_gen: Arc<AtomicU64>,
+    flusher_failed: Arc<AtomicBool>,
+    flusher_err: Arc<Mutex<Option<String>>>,
     total_disk_bytes: Arc<AtomicU64>,
 }
 
 fn run_cold_flusher(mut ctx: ColdFlusherCtx, rx: Receiver<FlushCmd>) {
-    let mut last_err: Option<String> = None;
+    let mut poisoned_err: Option<String> = None;
+    let mark_failed = |msg: String,
+                       poisoned_err: &mut Option<String>,
+                       flusher_failed: &AtomicBool,
+                       flusher_err: &Mutex<Option<String>>| {
+        if poisoned_err.is_none() {
+            *poisoned_err = Some(msg.clone());
+            *flusher_err.lock() = Some(msg);
+            flusher_failed.store(true, Ordering::Release);
+        }
+    };
+
     while let Ok(cmd) = rx.recv() {
         match cmd {
             FlushCmd::Write(pf) => {
+                // Fail-Closed: once any flush write fails, NEVER pop `inflight` buffers (so
+                // in-memory `read()` stays intact) and NEVER append subsequent chunks at shifted
+                // offsets that would silently corrupt `ColdPtr` locations!
+                if poisoned_err.is_some() {
+                    continue;
+                }
                 if pf.seg_id != ctx.active_id {
                     match create_cold_segment(&ctx.dir, pf.seg_id) {
                         Ok((new_file, new_seg)) => {
                             ctx.segments.write().insert(pf.seg_id, new_seg);
                             ctx.active_file = new_file;
                             ctx.active_id = pf.seg_id;
-                            ctx.dir_dirty.store(true, Ordering::Release);
+                            ctx.dir_write_gen.fetch_add(1, Ordering::Release);
                         }
                         Err(e) => {
-                            last_err = Some(e.to_string());
-                            ctx.inflight.lock().pop_front();
+                            mark_failed(
+                                e.to_string(),
+                                &mut poisoned_err,
+                                &ctx.flusher_failed,
+                                &ctx.flusher_err,
+                            );
                             continue;
                         }
                     }
@@ -308,26 +369,96 @@ fn run_cold_flusher(mut ctx: ColdFlusherCtx, rx: Receiver<FlushCmd>) {
                     p.wait_for_wal_gap(Duration::from_millis(4));
                 }
                 if let Err(e) = ctx.active_file.write_all(&pf.data) {
-                    last_err = Some(e.to_string());
-                } else if let Some(seg) = ctx.segments.write().get_mut(&pf.seg_id) {
+                    let _ = ctx
+                        .active_file
+                        .seek(SeekFrom::Start(pf.start_offset as u64));
+                    mark_failed(
+                        e.to_string(),
+                        &mut poisoned_err,
+                        &ctx.flusher_failed,
+                        &ctx.flusher_err,
+                    );
+                    continue;
+                }
+                if let Some(seg) = ctx.segments.write().get_mut(&pf.seg_id) {
                     let end = (pf.start_offset as u64).saturating_add(pf.data.len() as u64);
                     if end > seg.size_bytes {
                         seg.size_bytes = end;
                     }
-                    seg.dirty = true;
+                    seg.write_gen = seg.write_gen.saturating_add(1);
                 }
-                // Pop ONLY AFTER `write_all` + `segments` update so `pread` always succeeds!
+                // Pop ONLY AFTER `write_all` + `segments` update succeed so `pread` always works!
                 ctx.inflight.lock().pop_front();
             }
             FlushCmd::Drain(ack) => {
-                let res = match last_err.take() {
-                    Some(msg) => Err(StorageError::Io(std::io::Error::other(msg))),
+                let res = match &poisoned_err {
+                    Some(msg) => Err(StorageError::Io(std::io::Error::other(msg.clone()))),
                     None => Ok(()),
                 };
                 let _ = ack.send(res);
             }
+            FlushCmd::AbortFrom {
+                start_seg_id,
+                new_active_seg_id,
+                ack,
+            } => {
+                // Clear any poisoned error caused by the aborted defrag session and delete
+                // half-written segments >= start_seg_id.
+                poisoned_err = None;
+                *ctx.flusher_err.lock() = None;
+                ctx.flusher_failed.store(false, Ordering::Release);
+                ctx.inflight.lock().retain(|pf| pf.seg_id < start_seg_id);
+                let mut removed_bytes = 0u64;
+                let removed_paths: Vec<PathBuf> = {
+                    let mut segs = ctx.segments.write();
+                    let ids: Vec<u32> = segs
+                        .keys()
+                        .copied()
+                        .filter(|&id| id >= start_seg_id)
+                        .collect();
+                    let mut paths = Vec::with_capacity(ids.len());
+                    for id in ids {
+                        if let Some(seg) = segs.remove(&id) {
+                            removed_bytes = removed_bytes.saturating_add(seg.size_bytes);
+                            paths.push(seg.path);
+                        }
+                    }
+                    paths
+                };
+                for p in removed_paths {
+                    let _ = fs::remove_file(p);
+                }
+                if removed_bytes > 0 {
+                    let mut cur = ctx.total_disk_bytes.load(Ordering::Relaxed);
+                    loop {
+                        let next = cur.saturating_sub(removed_bytes);
+                        match ctx.total_disk_bytes.compare_exchange_weak(
+                            cur,
+                            next,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
+                    }
+                }
+                let res = match create_cold_segment(&ctx.dir, new_active_seg_id) {
+                    Ok((f, seg)) => {
+                        ctx.segments.write().insert(new_active_seg_id, seg);
+                        ctx.active_file = f;
+                        ctx.active_id = new_active_seg_id;
+                        ctx.dir_write_gen.fetch_add(1, Ordering::Release);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = ack.send(res);
+            }
             FlushCmd::Reset { new_seg_id, ack } => {
-                last_err = None;
+                poisoned_err = None;
+                *ctx.flusher_err.lock() = None;
+                ctx.flusher_failed.store(false, Ordering::Release);
                 ctx.inflight.lock().clear();
                 let old_paths: Vec<PathBuf> = {
                     let mut segs = ctx.segments.write();
@@ -343,7 +474,7 @@ fn run_cold_flusher(mut ctx: ColdFlusherCtx, rx: Receiver<FlushCmd>) {
                         ctx.segments.write().insert(new_seg_id, seg);
                         ctx.active_file = f;
                         ctx.active_id = new_seg_id;
-                        ctx.dir_dirty.store(true, Ordering::Release);
+                        ctx.dir_write_gen.fetch_add(1, Ordering::Release);
                         ctx.total_disk_bytes.store(0, Ordering::Relaxed);
                         Ok(())
                     }
@@ -358,6 +489,19 @@ fn run_cold_flusher(mut ctx: ColdFlusherCtx, rx: Receiver<FlushCmd>) {
 
 impl DiskColdLog {
     pub fn open(cfg: ColdLogConfig) -> Result<Self> {
+        Self::open_with_referenced_segs(cfg, None)
+    }
+
+    /// Opens `DiskColdLog` with explicit snapshot-referenced segment awareness:
+    /// - When `referenced_segs` is `Some(refs)`: ONLY segments present in `refs` undergo strict
+    ///   closed-segment verification (refusing startup on bit-rot/truncation). Unreferenced new
+    ///   segments written after the last snapshot tolerate power-loss tail truncation (since
+    ///   committed records are replayed from the WAL), eliminating crash-recovery bricking.
+    /// - When `referenced_segs` is `None`: strictly validates all non-last segments.
+    pub fn open_with_referenced_segs(
+        cfg: ColdLogConfig,
+        referenced_segs: Option<&FxHashSet<u32>>,
+    ) -> Result<Self> {
         fs::create_dir_all(&cfg.dir)?;
         let mut seg_ids = list_cold_segment_ids(&cfg.dir)?;
         seg_ids.sort_unstable();
@@ -369,10 +513,14 @@ impl DiskColdLog {
         for (i, &seg_id) in seg_ids.iter().enumerate() {
             let path = cold_seg_path(&cfg.dir, seg_id);
             let is_last = i + 1 == seg_count;
-            let valid_len = if is_last {
-                validate_and_truncate_tail(&path, cfg.sync_mode)?
-            } else {
+            let must_strict_validate = match referenced_segs {
+                Some(refs) => refs.contains(&seg_id),
+                None => !is_last,
+            };
+            let valid_len = if must_strict_validate {
                 validate_closed_segment(&path)?
+            } else {
+                validate_and_truncate_tail(&path, cfg.sync_mode)?
             };
             let reader = Arc::new(File::open(&path)?);
             total_bytes += valid_len;
@@ -382,12 +530,13 @@ impl DiskColdLog {
                     path,
                     reader,
                     size_bytes: valid_len,
-                    dirty: false,
+                    write_gen: 0,
+                    synced_gen: 0,
                 },
             );
         }
 
-        let mut initial_dir_dirty = false;
+        let mut initial_dir_gen = 0u64;
         let (active_id, active_file, flushed_offset) = if let Some(&last_id) = seg_ids.last() {
             let path = cold_seg_path(&cfg.dir, last_id);
             let mut f = OpenOptions::new().read(true).write(true).open(&path)?;
@@ -399,13 +548,16 @@ impl DiskColdLog {
             let id = 1u32;
             let (f, seg) = create_cold_segment(&cfg.dir, id)?;
             segments_map.insert(id, seg);
-            initial_dir_dirty = true;
+            initial_dir_gen = 1;
             (id, f, 0u32)
         };
 
         let segments = Arc::new(RwLock::new(segments_map));
         let inflight = Arc::new(Mutex::new(VecDeque::new()));
-        let dir_dirty = Arc::new(AtomicBool::new(initial_dir_dirty));
+        let dir_write_gen = Arc::new(AtomicU64::new(initial_dir_gen));
+        let dir_synced_gen = Arc::new(AtomicU64::new(0));
+        let flusher_failed = Arc::new(AtomicBool::new(false));
+        let flusher_err = Arc::new(Mutex::new(None));
         let total_disk_bytes = Arc::new(AtomicU64::new(total_bytes));
         let (flush_tx, flush_rx) = bounded(64);
 
@@ -416,7 +568,9 @@ impl DiskColdLog {
             active_file,
             segments: Arc::clone(&segments),
             inflight: Arc::clone(&inflight),
-            dir_dirty: Arc::clone(&dir_dirty),
+            dir_write_gen: Arc::clone(&dir_write_gen),
+            flusher_failed: Arc::clone(&flusher_failed),
+            flusher_err: Arc::clone(&flusher_err),
             total_disk_bytes: Arc::clone(&total_disk_bytes),
         };
         let handle = thread::Builder::new()
@@ -435,7 +589,10 @@ impl DiskColdLog {
             }),
             inflight,
             segments,
-            dir_dirty,
+            dir_write_gen,
+            dir_synced_gen,
+            flusher_failed,
+            flusher_err,
             total_disk_bytes,
             flush_tx,
             flusher_handle: Mutex::new(Some(handle)),
@@ -530,6 +687,16 @@ impl DiskColdLog {
 
 impl ColdBackend for DiskColdLog {
     fn append(&self, payload: &[u8]) -> Result<ColdPtr> {
+        if self.flusher_failed.load(Ordering::Acquire) {
+            let reason = self
+                .flusher_err
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "cold flusher failed".into());
+            return Err(StorageError::Io(std::io::Error::other(format!(
+                "cold log flusher poisoned: {reason}"
+            ))));
+        }
         let payload_len = u32::try_from(payload.len()).map_err(|_| {
             StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -590,18 +757,19 @@ impl ColdBackend for DiskColdLog {
         // 2. Wait for background flusher to finish writing all queued buffers to disk files.
         self.drain_flusher()?;
 
-        // 3. Collect dirty segment paths and `F_FULLFSYNC` them completely lock-free!
-        let dirty_paths: Vec<(u32, PathBuf)> = {
+        // 3. Collect dirty segment paths with monotonic `write_gen` and sync lock-free!
+        let dirty_paths: Vec<(u32, PathBuf, u64)> = {
             let segs = self.segments.read();
             segs.iter()
-                .filter(|(_, seg)| seg.dirty)
-                .map(|(&id, seg)| (id, seg.path.clone()))
+                .filter(|(_, seg)| seg.write_gen > seg.synced_gen)
+                .map(|(&id, seg)| (id, seg.path.clone(), seg.write_gen))
                 .collect()
         };
 
-        let dir_needs_sync = self.dir_dirty.swap(false, Ordering::AcqRel);
+        let target_dir_gen = self.dir_write_gen.load(Ordering::Acquire);
+        let dir_needs_sync = target_dir_gen > self.dir_synced_gen.load(Ordering::Acquire);
         let seg_count = dirty_paths.len();
-        for (idx, (id, path)) in dirty_paths.into_iter().enumerate() {
+        for (idx, (id, path, captured_gen)) in dirty_paths.into_iter().enumerate() {
             let is_final_barrier = !dir_needs_sync && (idx + 1 == seg_count);
             // On macOS APFS, `F_FULLFSYNC` issues a volume-wide NVMe FLUSH barrier; flushing
             // prefix segments with POSIX `fsync` and executing one final `F_FULLFSYNC` persists
@@ -619,13 +787,24 @@ impl ColdBackend for DiskColdLog {
                     p.wait_for_background_sync_slot(Duration::from_millis(25));
                 }
             }
-            if let Ok(f) = OpenOptions::new().read(true).write(true).open(&path) {
-                sync_file(&f, mode)?;
-                // Evict freshly synced clean cold-segment pages from Linux page cache.
-                let _ = set_nocache(&f, true);
-            }
+            let f = match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(f) => f,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && !self.segments.read().contains_key(&id) =>
+                {
+                    // Segment was legitimately reclaimed concurrently after capture.
+                    continue;
+                }
+                Err(e) => return Err(StorageError::Io(e)),
+            };
+            sync_file(&f, mode)?;
+            // Evict freshly synced clean cold-segment pages from Linux page cache.
+            let _ = set_nocache(&f, true);
             if let Some(seg) = self.segments.write().get_mut(&id) {
-                seg.dirty = false;
+                if captured_gen > seg.synced_gen {
+                    seg.synced_gen = captured_gen;
+                }
             }
         }
         if dir_needs_sync {
@@ -633,22 +812,40 @@ impl ColdBackend for DiskColdLog {
                 p.wait_for_background_sync_slot(Duration::from_millis(25));
             }
             sync_dir(&self.cfg.dir, self.cfg.sync_mode)?;
+            // Advance `dir_synced_gen` ONLY AFTER `sync_dir` succeeds!
+            self.dir_synced_gen
+                .fetch_max(target_dir_gen, Ordering::Release);
         }
         Ok(())
     }
 
+    fn active_segment_id(&self) -> u32 {
+        self.writer.lock().seg_id
+    }
+
     fn reclaim_unreferenced(&self, referenced_segs: &FxHashSet<u32>) -> Result<u64> {
+        let active_id = self.writer.lock().seg_id;
+        self.reclaim_unreferenced_below(referenced_segs, active_id)
+    }
+
+    fn reclaim_unreferenced_below(
+        &self,
+        referenced_segs: &FxHashSet<u32>,
+        max_seg_exclusive: u32,
+    ) -> Result<u64> {
         // Drain any in-flight closed-segment writes before computing reclaimable segments
         // so GC never skips a recently rotated dead segment due to flusher scheduling lag.
         self.drain_flusher()?;
         let active_id = self.writer.lock().seg_id;
+        let ceiling = max_seg_exclusive.min(active_id);
         let inflight_segs: FxHashSet<u32> =
             self.inflight.lock().iter().map(|pf| pf.seg_id).collect();
         let to_remove: Vec<(u32, PathBuf, u64)> = {
             let segs = self.segments.read();
             segs.iter()
                 .filter(|(&id, _)| {
-                    id != active_id
+                    id < ceiling
+                        && id != active_id
                         && !inflight_segs.contains(&id)
                         && !referenced_segs.contains(&id)
                 })
@@ -687,33 +884,64 @@ impl ColdBackend for DiskColdLog {
         Ok(freed)
     }
 
-    fn defragment_rewrite(&self, live_ptrs: &[ColdPtr]) -> Result<FxHashMap<ColdPtr, ColdPtr>> {
-        // 1. Rotate to a brand-new segment cleanly separated from all old segments BEFORE
-        //    streaming records one by one, so peak RAM is O(single record) instead of O(DB)!
-        {
+    fn begin_defrag_session(&self) -> Result<u32> {
+        let start_seg = {
             let mut w = self.writer.lock();
             w.enqueue_buf(&self.inflight, &self.flush_tx);
             w.seg_id = w.seg_id.saturating_add(1);
             w.flushed_offset = 0;
-        }
+            w.seg_id
+        };
         self.drain_flusher()?;
+        Ok(start_seg)
+    }
 
-        // 2. Stream surviving live records one by one into fresh segment(s) without LRU bloat.
-        let mut remap: FxHashMap<ColdPtr, ColdPtr> =
-            FxHashMap::with_capacity_and_hasher(live_ptrs.len(), Default::default());
-        for &ptr in live_ptrs {
-            if remap.contains_key(&ptr) {
-                continue;
-            }
-            let payload = self.read_uncached(ptr)?;
-            let new_ptr = self.append(&payload)?;
-            remap.insert(ptr, new_ptr);
+    fn abort_defrag_session(&self, start_seg_id: u32) {
+        let new_active = {
+            let mut w = self.writer.lock();
+            w.buf.clear();
+            let nid = w.seg_id.max(start_seg_id).saturating_add(1);
+            w.seg_id = nid;
+            w.flushed_offset = 0;
+            nid
+        };
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        if self
+            .flush_tx
+            .send(FlushCmd::AbortFrom {
+                start_seg_id,
+                new_active_seg_id: new_active,
+                ack: ack_tx,
+            })
+            .is_ok()
+        {
+            let _ = ack_rx.recv();
         }
+        self.cache.lock().clear();
+    }
 
-        // 3. Durably sync the fresh segment(s) before returning!
-        self.sync()?;
-        self.clear_cache();
-        Ok(remap)
+    fn defragment_rewrite(&self, live_ptrs: &[ColdPtr]) -> Result<FxHashMap<ColdPtr, ColdPtr>> {
+        let start_seg = self.begin_defrag_session()?;
+
+        let res = (|| -> Result<FxHashMap<ColdPtr, ColdPtr>> {
+            let mut remap: FxHashMap<ColdPtr, ColdPtr> =
+                FxHashMap::with_capacity_and_hasher(live_ptrs.len(), Default::default());
+            for &ptr in live_ptrs {
+                if remap.contains_key(&ptr) {
+                    continue;
+                }
+                let payload = self.read_uncached(ptr)?;
+                let new_ptr = self.append(&payload)?;
+                remap.insert(ptr, new_ptr);
+            }
+            self.sync()?;
+            self.clear_cache();
+            Ok(remap)
+        })();
+        if res.is_err() {
+            self.abort_defrag_session(start_seg);
+        }
+        res
     }
 
     fn disk_bytes(&self) -> u64 {
@@ -861,12 +1089,26 @@ impl ColdBackend for MemColdLog {
         Ok(())
     }
 
+    fn active_segment_id(&self) -> u32 {
+        self.inner.read().active_seg
+    }
+
     fn reclaim_unreferenced(&self, referenced_segs: &FxHashSet<u32>) -> Result<u64> {
+        let active = self.inner.read().active_seg;
+        self.reclaim_unreferenced_below(referenced_segs, active)
+    }
+
+    fn reclaim_unreferenced_below(
+        &self,
+        referenced_segs: &FxHashSet<u32>,
+        max_seg_exclusive: u32,
+    ) -> Result<u64> {
         let mut g = self.inner.write();
         let active = g.active_seg;
+        let ceiling = max_seg_exclusive.min(active);
         let mut freed = 0u64;
         g.segments.retain(|&id, buf| {
-            if id != active && !referenced_segs.contains(&id) {
+            if id < ceiling && id != active && !referenced_segs.contains(&id) {
                 freed += buf.len() as u64;
                 false
             } else {
@@ -883,25 +1125,42 @@ impl ColdBackend for MemColdLog {
         Ok(freed)
     }
 
+    fn begin_defrag_session(&self) -> Result<u32> {
+        let mut g = self.inner.write();
+        let next = g.active_seg.saturating_add(1);
+        g.active_seg = next;
+        g.segments.insert(next, Vec::new());
+        Ok(next)
+    }
+
+    fn abort_defrag_session(&self, start_seg_id: u32) {
+        let mut g = self.inner.write();
+        let next = g.active_seg.max(start_seg_id).saturating_add(1);
+        g.segments.retain(|&id, _| id < start_seg_id);
+        g.segments.insert(next, Vec::new());
+        g.active_seg = next;
+    }
+
     fn defragment_rewrite(&self, live_ptrs: &[ColdPtr]) -> Result<FxHashMap<ColdPtr, ColdPtr>> {
-        {
-            let mut g = self.inner.write();
-            let next = g.active_seg.saturating_add(1);
-            g.active_seg = next;
-            g.segments.insert(next, Vec::new());
-        }
-        let mut remap: FxHashMap<ColdPtr, ColdPtr> =
-            FxHashMap::with_capacity_and_hasher(live_ptrs.len(), Default::default());
-        for &ptr in live_ptrs {
-            if remap.contains_key(&ptr) {
-                continue;
+        let start_seg = self.begin_defrag_session()?;
+        let res = (|| -> Result<FxHashMap<ColdPtr, ColdPtr>> {
+            let mut remap: FxHashMap<ColdPtr, ColdPtr> =
+                FxHashMap::with_capacity_and_hasher(live_ptrs.len(), Default::default());
+            for &ptr in live_ptrs {
+                if remap.contains_key(&ptr) {
+                    continue;
+                }
+                let data = self.read(ptr)?;
+                let new_ptr = self.append(&data)?;
+                remap.insert(ptr, new_ptr);
             }
-            let data = self.read(ptr)?;
-            let new_ptr = self.append(&data)?;
-            remap.insert(ptr, new_ptr);
+            self.sync()?;
+            Ok(remap)
+        })();
+        if res.is_err() {
+            self.abort_defrag_session(start_seg);
         }
-        self.sync()?;
-        Ok(remap)
+        res
     }
 
     fn disk_bytes(&self) -> u64 {
@@ -1017,7 +1276,8 @@ fn create_cold_segment(dir: &Path, seg_id: u32) -> Result<(File, DiskSegment)> {
         path,
         reader,
         size_bytes: 0,
-        dirty: true,
+        write_gen: 1,
+        synced_gen: 0,
     };
     Ok((f, seg))
 }
@@ -1248,5 +1508,98 @@ mod tests {
             matches!(res, Err(StorageError::Corruption { .. })),
             "bit-rot in closed cold segment must refuse startup"
         );
+    }
+
+    #[test]
+    fn test_p0_cold_log_unreferenced_segment_torn_tail_recovers_while_referenced_bitrot_refuses() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = ColdLogConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_bytes = 256;
+
+        let p1;
+        {
+            let log = DiskColdLog::open(cfg.clone()).expect("open");
+            p1 = log
+                .append(b"referenced-seg1-value-payload-1234567890")
+                .expect("p1");
+            for i in 0..10u32 {
+                let payload = format!("unreferenced-seg-{i:02}-{}", "Y".repeat(120));
+                log.append(payload.as_bytes()).expect("append");
+            }
+            log.sync().expect("sync");
+        }
+
+        let mut segs = list_cold_segment_ids(dir.path()).expect("list");
+        segs.sort_unstable();
+        assert!(
+            segs.len() >= 3,
+            "expected at least 3 segments, got {segs:?}"
+        );
+        let middle_seg = segs[1];
+
+        // Append torn tail to non-last unreferenced `middle_seg` (simulates crash before snapshot).
+        let mid_path = cold_seg_path(dir.path(), middle_seg);
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&mid_path)
+                .expect("open mid");
+            f.write_all(b"CL\x50\x00\x00\x00trunc").expect("torn tail");
+        }
+
+        let mut referenced = FxHashSet::default();
+        referenced.insert(p1.seg_id);
+
+        // With snapshot-referenced set = {p1.seg_id}, torn unreferenced middle segment MUST recover!
+        let log = DiskColdLog::open_with_referenced_segs(cfg.clone(), Some(&referenced))
+            .expect("unreferenced segment torn tail must not brick recovery");
+        assert_eq!(
+            log.read(p1).expect("read p1").as_ref(),
+            b"referenced-seg1-value-payload-1234567890"
+        );
+        drop(log);
+
+        // Now flip a bit inside REFERENCED segment 1 -> MUST refuse startup with Corruption!
+        let seg1_path = cold_seg_path(dir.path(), p1.seg_id);
+        let mut raw = fs::read(&seg1_path).expect("read seg1");
+        raw[12] ^= 0x10;
+        fs::write(&seg1_path, raw).expect("corrupt seg1");
+        let err = DiskColdLog::open_with_referenced_segs(cfg, Some(&referenced));
+        assert!(
+            matches!(err, Err(StorageError::Corruption { .. })),
+            "bit-rot in snapshot-referenced cold segment MUST refuse startup"
+        );
+    }
+
+    #[test]
+    fn test_p0_cold_log_reclaim_below_prevents_toctou_deletion() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = ColdLogConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_bytes = 256;
+        let log = DiskColdLog::open(cfg).expect("open");
+
+        let p1 = log.append(&[b'a'; 200]).expect("p1");
+        let p2 = log.append(&[b'b'; 200]).expect("p2");
+        let ceiling = log.active_segment_id(); // seg 2
+                                               // Concurrently seal seg 2 by rotating to seg 3!
+        let p3 = log.append(&[b'c'; 200]).expect("p3");
+        assert!(p3.seg_id > p2.seg_id);
+
+        // Reclaim below `ceiling` with empty referenced set: seg 1 may be deleted, seg 2 MUST NOT!
+        let empty = FxHashSet::default();
+        let _ = log
+            .reclaim_unreferenced_below(&empty, ceiling)
+            .expect("reclaim");
+        assert!(
+            log.read(p1).is_err(),
+            "seg 1 (< ceiling) should be reclaimed"
+        );
+        assert_eq!(
+            log.read(p2)
+                .expect("seg 2 (>= ceiling) MUST survive TOCTOU GC")
+                .len(),
+            200
+        );
+        assert_eq!(log.read(p3).expect("seg 3 alive").len(), 200);
     }
 }

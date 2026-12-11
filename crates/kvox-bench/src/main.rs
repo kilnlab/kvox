@@ -1284,11 +1284,9 @@ async fn main() -> anyhow::Result<()> {
                 let fh = Arc::clone(&fast_hits);
                 let tc = Arc::clone(&total_curp);
                 handles.push(tokio::spawn(async move {
-                    let client = KvoxClient::connect_with_wan_delays(eps, (w as u64) + 100, d)
-                        .await
-                        .expect("connect wan client");
-                    let mut hist =
-                        Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).expect("histogram");
+                    let client =
+                        KvoxClient::connect_with_wan_delays(eps, (w as u64) + 100, d).await?;
+                    let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
                     for i in 0..ops_per_client {
                         let key = Bytes::from(format!("wan/k/{w}/{i}"));
                         let val = Bytes::from(vec![b'w'; 64]);
@@ -1317,13 +1315,13 @@ async fn main() -> anyhow::Result<()> {
                             }
                         }
                     }
-                    hist
+                    Ok::<_, anyhow::Error>(hist)
                 }));
             }
 
             let mut total = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
             for h in handles {
-                total.add(&h.await?)?;
+                total.add(&h.await??)?;
             }
             let elapsed = t_start.elapsed();
             let tc = total_curp.load(Ordering::Relaxed);
