@@ -50,8 +50,8 @@ use crate::h2grpc::{
     write_server_settings, write_settings_ack, write_unary_error, write_window_update, ConnOut,
     H2FlowState, CLIENT_PREFACE, CONN_WINDOW_INC, FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM,
     FRAME_CONTINUATION, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_PING, FRAME_PRIORITY,
-    FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, MAX_FORWARD_MSG_BYTES,
-    WATCH_STREAM_MAX_INFLIGHT,
+    FRAME_RST_STREAM, FRAME_SETTINGS, FRAME_WINDOW_UPDATE, MAX_CONN_PENDING_OUT_BYTES,
+    MAX_FORWARD_MSG_BYTES, WATCH_STREAM_MAX_INFLIGHT,
 };
 use crate::hpack::{HpackDecoder, RpcMethod, HTTP_503_JSON_HEADERS, HTTP_JSON_RESP_HEADERS};
 use crate::tls::{
@@ -1405,7 +1405,7 @@ async fn handle_proxy_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut flow = H2FlowState::new();
     let mut conn_recv_unacked: u32 = 0;
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ConnOut>();
+    let (out_tx, mut out_rx) = mpsc::channel::<ConnOut>(1024);
 
     write_server_settings(&mut write_buf);
     write_window_update(&mut write_buf, 0, CONN_WINDOW_INC);
@@ -1438,6 +1438,12 @@ async fn handle_proxy_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 if !write_buf.is_empty() || flow.has_sendable_pending() {
                     flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
+                }
+                if flow.pending_bytes() > MAX_CONN_PENDING_OUT_BYTES {
+                    write_goaway(&mut write_buf, 0, 0x0b);
+                    let _ = tcp.write_all(&write_buf).await;
+                    let _ = tcp.flush().await;
+                    return Ok(());
                 }
             }
 
@@ -1698,6 +1704,12 @@ async fn handle_proxy_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 if !write_buf.is_empty() || flow.has_sendable_pending() {
                     flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
                 }
+                if flow.pending_bytes() > MAX_CONN_PENDING_OUT_BYTES {
+                    write_goaway(&mut write_buf, 0, 0x0b);
+                    let _ = tcp.write_all(&write_buf).await;
+                    let _ = tcp.flush().await;
+                    return Ok(());
+                }
             }
         }
     }
@@ -1711,7 +1723,7 @@ fn dispatch_proxy_unary(
     auth_token: Option<Arc<str>>,
     body: Bytes,
     engine: &Arc<ProxyEngine>,
-    out_tx: &mpsc::UnboundedSender<ConnOut>,
+    out_tx: &mpsc::Sender<ConnOut>,
     write_buf: &mut BytesMut,
 ) {
     if method == RpcMethod::Unknown {
@@ -1723,17 +1735,21 @@ fn dispatch_proxy_unary(
     tokio::spawn(async move {
         match eng.handle_unary(method, auth_token.as_deref(), body).await {
             Ok(proto_bytes) => {
-                let _ = tx.send(ConnOut::UnaryOk {
-                    stream_id,
-                    proto_bytes,
-                });
+                let _ = tx
+                    .send(ConnOut::UnaryOk {
+                        stream_id,
+                        proto_bytes,
+                    })
+                    .await;
             }
             Err(st) => {
-                let _ = tx.send(ConnOut::UnaryErr {
-                    stream_id,
-                    code: st.code() as u32,
-                    message: st.message().to_string(),
-                });
+                let _ = tx
+                    .send(ConnOut::UnaryErr {
+                        stream_id,
+                        code: st.code() as u32,
+                        message: st.message().to_string(),
+                    })
+                    .await;
             }
         }
     });
@@ -1744,7 +1760,7 @@ fn start_proxy_streaming(
     method: RpcMethod,
     auth_token: Option<Arc<str>>,
     engine: &Arc<ProxyEngine>,
-    out_tx: mpsc::UnboundedSender<ConnOut>,
+    out_tx: mpsc::Sender<ConnOut>,
 ) -> ProxyStream {
     let (in_tx, mut in_rx) = mpsc::channel::<Bytes>(256);
     let eng = Arc::clone(engine);
@@ -1756,15 +1772,23 @@ fn start_proxy_streaming(
         RpcMethod::Watch => {
             let tok = auth_token.clone();
             tokio::spawn(async move {
-                let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
+                if out_tx
+                    .send(ConnOut::StreamHeaders { stream_id })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let member = match eng.pick_nearest_or_rr() {
                     Ok(m) => m,
                     Err(st) => {
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: st.code() as u32,
-                            message: st.message().to_string(),
-                        });
+                        let _ = out_tx
+                            .send(ConnOut::StreamEnd {
+                                stream_id,
+                                code: st.code() as u32,
+                                message: st.message().to_string(),
+                            })
+                            .await;
                         return;
                     }
                 };
@@ -1778,11 +1802,13 @@ fn start_proxy_streaming(
                 {
                     Ok(r) => r.into_inner(),
                     Err(st) => {
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: st.code() as u32,
-                            message: st.message().to_string(),
-                        });
+                        let _ = out_tx
+                            .send(ConnOut::StreamEnd {
+                                stream_id,
+                                code: st.code() as u32,
+                                message: st.message().to_string(),
+                            })
+                            .await;
                         return;
                     }
                 };
@@ -1815,6 +1841,7 @@ fn start_proxy_streaming(
                                         proto_bytes: buf.freeze(),
                                         permit: Some(permit),
                                     })
+                                    .await
                                     .is_err()
                             {
                                 break;
@@ -1827,25 +1854,35 @@ fn start_proxy_streaming(
                     }
                 }
                 pump_in.abort();
-                let _ = out_tx.send(ConnOut::StreamEnd {
-                    stream_id,
-                    code: end_status.0,
-                    message: end_status.1,
-                });
+                let _ = out_tx
+                    .send(ConnOut::StreamEnd {
+                        stream_id,
+                        code: end_status.0,
+                        message: end_status.1,
+                    })
+                    .await;
             });
         }
         RpcMethod::LeaseKeepAlive => {
             let tok = auth_token.clone();
             tokio::spawn(async move {
-                let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
+                if out_tx
+                    .send(ConnOut::StreamHeaders { stream_id })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let member = match eng.pick_leader() {
                     Ok(m) => m,
                     Err(st) => {
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: st.code() as u32,
-                            message: st.message().to_string(),
-                        });
+                        let _ = out_tx
+                            .send(ConnOut::StreamEnd {
+                                stream_id,
+                                code: st.code() as u32,
+                                message: st.message().to_string(),
+                            })
+                            .await;
                         return;
                     }
                 };
@@ -1857,11 +1894,13 @@ fn start_proxy_streaming(
                 {
                     Ok(r) => r.into_inner(),
                     Err(st) => {
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: st.code() as u32,
-                            message: st.message().to_string(),
-                        });
+                        let _ = out_tx
+                            .send(ConnOut::StreamEnd {
+                                stream_id,
+                                code: st.code() as u32,
+                                message: st.message().to_string(),
+                            })
+                            .await;
                         return;
                     }
                 };
@@ -1887,6 +1926,7 @@ fn start_proxy_streaming(
                                         proto_bytes: buf.freeze(),
                                         permit: None,
                                     })
+                                    .await
                                     .is_err()
                             {
                                 break;
@@ -1899,23 +1939,33 @@ fn start_proxy_streaming(
                     }
                 }
                 pump_in.abort();
-                let _ = out_tx.send(ConnOut::StreamEnd {
-                    stream_id,
-                    code: end_status.0,
-                    message: end_status.1,
-                });
+                let _ = out_tx
+                    .send(ConnOut::StreamEnd {
+                        stream_id,
+                        code: end_status.0,
+                        message: end_status.1,
+                    })
+                    .await;
             });
         }
         RpcMethod::KvRangeStream => {
             let tok = auth_token.clone();
             tokio::spawn(async move {
-                let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
+                if out_tx
+                    .send(ConnOut::StreamHeaders { stream_id })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let Some(body) = in_rx.recv().await else {
-                    let _ = out_tx.send(ConnOut::StreamEnd {
-                        stream_id,
-                        code: 3,
-                        message: "empty RangeStream request".into(),
-                    });
+                    let _ = out_tx
+                        .send(ConnOut::StreamEnd {
+                            stream_id,
+                            code: 3,
+                            message: "empty RangeStream request".into(),
+                        })
+                        .await;
                     return;
                 };
                 match eng
@@ -1928,25 +1978,31 @@ fn start_proxy_streaming(
                                 range_response: Some(rr),
                             };
                             if let Ok(pb) = encode_proto(&sr) {
-                                let _ = out_tx.send(ConnOut::StreamData {
-                                    stream_id,
-                                    proto_bytes: pb,
-                                    permit: None,
-                                });
+                                let _ = out_tx
+                                    .send(ConnOut::StreamData {
+                                        stream_id,
+                                        proto_bytes: pb,
+                                        permit: None,
+                                    })
+                                    .await;
                             }
                         }
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: 0,
-                            message: String::new(),
-                        });
+                        let _ = out_tx
+                            .send(ConnOut::StreamEnd {
+                                stream_id,
+                                code: 0,
+                                message: String::new(),
+                            })
+                            .await;
                     }
                     Err(st) => {
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: st.code() as u32,
-                            message: st.message().to_string(),
-                        });
+                        let _ = out_tx
+                            .send(ConnOut::StreamEnd {
+                                stream_id,
+                                code: st.code() as u32,
+                                message: st.message().to_string(),
+                            })
+                            .await;
                     }
                 }
             });
@@ -1955,15 +2011,23 @@ fn start_proxy_streaming(
             let tok = auth_token.clone();
             tokio::spawn(async move {
                 let _ = in_rx.recv().await;
-                let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
+                if out_tx
+                    .send(ConnOut::StreamHeaders { stream_id })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 let member = match eng.pick_leader() {
                     Ok(m) => m,
                     Err(st) => {
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: st.code() as u32,
-                            message: st.message().to_string(),
-                        });
+                        let _ = out_tx
+                            .send(ConnOut::StreamEnd {
+                                stream_id,
+                                code: st.code() as u32,
+                                message: st.message().to_string(),
+                            })
+                            .await;
                         return;
                     }
                 };
@@ -1976,11 +2040,13 @@ fn start_proxy_streaming(
                 {
                     Ok(r) => r.into_inner(),
                     Err(st) => {
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: st.code() as u32,
-                            message: st.message().to_string(),
-                        });
+                        let _ = out_tx
+                            .send(ConnOut::StreamEnd {
+                                stream_id,
+                                code: st.code() as u32,
+                                message: st.message().to_string(),
+                            })
+                            .await;
                         return;
                     }
                 };
@@ -1995,6 +2061,7 @@ fn start_proxy_streaming(
                                         proto_bytes: pb,
                                         permit: None,
                                     })
+                                    .await
                                     .is_err()
                                 {
                                     break;
@@ -2007,11 +2074,13 @@ fn start_proxy_streaming(
                         }
                     }
                 }
-                let _ = out_tx.send(ConnOut::StreamEnd {
-                    stream_id,
-                    code: end_status.0,
-                    message: end_status.1,
-                });
+                let _ = out_tx
+                    .send(ConnOut::StreamEnd {
+                        stream_id,
+                        code: end_status.0,
+                        message: end_status.1,
+                    })
+                    .await;
             });
         }
         _ => {}
@@ -2158,6 +2227,7 @@ mod tests {
                 client_tls: TlsConfig::default(),
                 peer_tls: TlsConfig::default(),
                 tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+                ..ServerConfig::default()
             };
             let node = KvoxNode::start(cfg, sd_rx.clone()).expect("start node");
             let srv_node = Arc::clone(&node);

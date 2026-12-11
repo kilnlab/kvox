@@ -29,6 +29,9 @@ pub enum MvccError {
     #[error("etcdserver: mvcc: database space exceeded")]
     NoSpace,
 
+    #[error("etcdserver: range response exceeds maximum byte limit ({0} bytes); use paginated Range (--limit) or RangeStream")]
+    ResponseTooLarge(usize),
+
     #[error("etcdserver: requested lease not found")]
     LeaseNotFound(i64),
 

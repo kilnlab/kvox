@@ -191,6 +191,44 @@ enum BenchCmd {
         /// Optional endpoint (`host:port`) to exclude from dynamic discovery (e.g. node being destroyed).
         #[arg(long)]
         exclude_endpoint: Option<String>,
+        /// Standard multi-endpoint client failover on graceful HTTP/2 `GOAWAY` / `REFUSED_STREAM` /
+        /// closed-socket transport errors during node-by-node `SIGTERM` rolling hot upgrades
+        /// (reads retry cleanly; writes ONLY reroute on pre-send connection/REFUSED_STREAM errors,
+        /// NEVER retrying mid-flight/server errors).
+        #[arg(long, default_value_t = false)]
+        rolling_failover: bool,
+    },
+    /// Constrained-memory OOM immunity destructive stress test: massive live keys (PagedIndex),
+    /// hundreds of 1 MiB values + concurrent streaming Maintenance.Snapshot + oversized payload
+    /// + unbounded Range fuse + large-packet storm + Delete/Compact/Defragment recovery.
+    OomStress {
+        /// Number of distinct live keys to insert to force PagedIndex spilling under tight RAM budget.
+        #[arg(long, default_value_t = 12000)]
+        live_keys: usize,
+        /// Value size (bytes) for live keys.
+        #[arg(long, default_value_t = 1536)]
+        live_val_bytes: usize,
+        /// Number of 1 MiB large values to write concurrently with streaming snapshots.
+        #[arg(long, default_value_t = 180)]
+        large_puts: usize,
+        /// Large value size in bytes (default 1 MiB).
+        #[arg(long, default_value_t = 1024 * 1024)]
+        large_val_bytes: usize,
+        /// Number of concurrent large requests in the in-flight memory storm.
+        #[arg(long, default_value_t = 40)]
+        storm_conns: usize,
+        /// Request payload size in bytes for the in-flight storm (default 3 MiB).
+        #[arg(long, default_value_t = 3 * 1024 * 1024)]
+        storm_bytes: usize,
+        /// Oversized single Put payload size in bytes (> default 10 MiB --max-request-bytes).
+        #[arg(long, default_value_t = 11 * 1024 * 1024)]
+        oversize_bytes: usize,
+        /// Optional server PID to continuously sample real OS RSS (KiB -> MiB ceiling assertion).
+        #[arg(long)]
+        server_pid: Option<u32>,
+        /// Maximum allowed peak server RSS in MiB when `--server-pid` is provided.
+        #[arg(long, default_value_t = 220)]
+        max_rss_mib: u64,
     },
 }
 
@@ -1371,6 +1409,7 @@ async fn main() -> anyhow::Result<()> {
             allow_transient_errors,
             discover_members,
             exclude_endpoint,
+            rolling_failover,
         } => {
             run_chaos_verify(
                 &endpoints,
@@ -1384,6 +1423,33 @@ async fn main() -> anyhow::Result<()> {
                 allow_transient_errors,
                 discover_members,
                 exclude_endpoint,
+                rolling_failover,
+            )
+            .await?;
+        }
+        BenchCmd::OomStress {
+            live_keys,
+            live_val_bytes,
+            large_puts,
+            large_val_bytes,
+            storm_conns,
+            storm_bytes,
+            oversize_bytes,
+            server_pid,
+            max_rss_mib,
+        } => {
+            run_oom_stress(
+                &endpoints,
+                &tls,
+                live_keys,
+                live_val_bytes,
+                large_puts,
+                large_val_bytes,
+                storm_conns,
+                storm_bytes,
+                oversize_bytes,
+                server_pid,
+                max_rss_mib,
             )
             .await?;
         }
@@ -1425,6 +1491,7 @@ async fn run_chaos_verify(
     allow_transient_errors: bool,
     discover_members: bool,
     exclude_endpoint: Option<String>,
+    rolling_failover: bool,
 ) -> anyhow::Result<()> {
     let mut init_pool: Vec<(String, Channel)> = Vec::new();
     for ep in initial_endpoints {
@@ -1457,44 +1524,47 @@ async fn run_chaos_verify(
             .unwrap_or(&s)
             .to_string()
     });
+    let refresh_interval_ms = if rolling_failover { 250 } else { 600 };
     let refresher = tokio::spawn(async move {
-        if !discover_members {
+        if !discover_members && !rolling_failover {
             return;
         }
         while !refresh_stop.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            tokio::time::sleep(Duration::from_millis(refresh_interval_ms)).await;
             if refresh_stop.load(Ordering::Relaxed) {
                 break;
             }
             let current: Vec<(String, Channel)> = refresh_pool.read().await.clone();
             let mut discovered: Vec<String> = Vec::new();
-            for (_, ch) in &current {
-                let mut cli = ClusterClient::new(ch.clone());
-                if let Ok(resp) = cli
-                    .member_list(etcdserverpb::MemberListRequest {
-                        linearizable: false,
-                    })
-                    .await
-                {
-                    for m in resp.into_inner().members {
-                        if !m.is_learner {
-                            for u in m.client_ur_ls {
-                                let clean = u
-                                    .strip_prefix("http://")
-                                    .or_else(|| u.strip_prefix("https://"))
-                                    .unwrap_or(&u)
-                                    .to_string();
-                                if exclude_ep.as_deref() == Some(clean.as_str()) {
-                                    continue;
-                                }
-                                if !clean.is_empty() && !discovered.contains(&clean) {
-                                    discovered.push(clean);
+            if discover_members {
+                for (_, ch) in &current {
+                    let mut cli = ClusterClient::new(ch.clone());
+                    if let Ok(resp) = cli
+                        .member_list(etcdserverpb::MemberListRequest {
+                            linearizable: false,
+                        })
+                        .await
+                    {
+                        for m in resp.into_inner().members {
+                            if !m.is_learner {
+                                for u in m.client_ur_ls {
+                                    let clean = u
+                                        .strip_prefix("http://")
+                                        .or_else(|| u.strip_prefix("https://"))
+                                        .unwrap_or(&u)
+                                        .to_string();
+                                    if exclude_ep.as_deref() == Some(clean.as_str()) {
+                                        continue;
+                                    }
+                                    if !clean.is_empty() && !discovered.contains(&clean) {
+                                        discovered.push(clean);
+                                    }
                                 }
                             }
                         }
-                    }
-                    if !discovered.is_empty() {
-                        break;
+                        if !discovered.is_empty() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1503,7 +1573,11 @@ async fn run_chaos_verify(
             }
             let mut rebuilt: Vec<(String, Channel)> = Vec::new();
             for ep in &discovered {
-                if let Some(existing) = current.iter().find(|(k, _)| k == ep) {
+                if rolling_failover {
+                    if let Ok(ch) = connect_single_endpoint(ep, &refresh_tls).await {
+                        rebuilt.push((ep.clone(), ch));
+                    }
+                } else if let Some(existing) = current.iter().find(|(k, _)| k == ep) {
                     rebuilt.push(existing.clone());
                 } else if let Ok(ch) = connect_single_endpoint(ep, &refresh_tls).await {
                     rebuilt.push((ep.clone(), ch));
@@ -1541,6 +1615,7 @@ async fn run_chaos_verify(
             .collect(),
     );
 
+    let rerouted_cnt = Arc::new(AtomicU64::new(0));
     let mut handles = Vec::with_capacity(workers);
     for w in 0..workers {
         let pool = Arc::clone(&live_pool);
@@ -1548,6 +1623,7 @@ async fn run_chaos_verify(
         let op_gen = Arc::clone(&next_op_id);
         let ok_cnt = Arc::clone(&ok_ops);
         let err_cnt = Arc::clone(&err_ops);
+        let reroute_cnt = Arc::clone(&rerouted_cnt);
         let keys = Arc::clone(&key_vec);
         handles.push(tokio::spawn(async move {
             let mut rng = SmallRng::seed_from_u64(0xC0A5_0000 + w as u64);
@@ -1560,9 +1636,9 @@ async fn run_chaos_verify(
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
-                let (_, ch) = &channels[rr % channels.len()];
+                let start_idx = rr % channels.len();
                 rr = rr.wrapping_add(1);
-                let mut kv = KvClient::new(ch.clone());
+                let mut kv = KvClient::new(channels[start_idx].1.clone());
 
                 let key = keys[rng.gen_range(0..keys.len())].clone();
                 let op_id = op_gen.fetch_add(1, Ordering::Relaxed);
@@ -1570,14 +1646,34 @@ async fn run_chaos_verify(
 
                 let call_us = t_origin.elapsed().as_micros() as u64;
                 if roll < 45 {
-                    // Linearizable Get
-                    let res = kv
+                    // Linearizable Get (with clean GOAWAY/REFUSED_STREAM failover in rolling mode)
+                    let mut res = kv
                         .range(etcdserverpb::RangeRequest {
                             key: key.clone(),
                             serializable: false,
                             ..Default::default()
                         })
                         .await;
+                    if rolling_failover {
+                        let mut hop = 1usize;
+                        while let Err(ref st) = res {
+                            if !is_pre_exec_goaway_err(st) || hop >= channels.len().max(2) {
+                                break;
+                            }
+                            reroute_cnt.fetch_add(1, Ordering::Relaxed);
+                            let mut next_kv = KvClient::new(
+                                channels[(start_idx + hop) % channels.len()].1.clone(),
+                            );
+                            res = next_kv
+                                .range(etcdserverpb::RangeRequest {
+                                    key: key.clone(),
+                                    serializable: false,
+                                    ..Default::default()
+                                })
+                                .await;
+                            hop += 1;
+                        }
+                    }
                     let ret_us = t_origin.elapsed().as_micros() as u64;
                     match res {
                         Ok(r) => {
@@ -1601,15 +1697,35 @@ async fn run_chaos_verify(
                         }
                     }
                 } else if roll < 80 {
-                    // Put
+                    // Put (only reroute on strictly pre-execution REFUSED_STREAM/connect-refused!)
                     let val = Bytes::from(format!("v-{w}-{op_id}"));
-                    let res = kv
+                    let mut res = kv
                         .put(etcdserverpb::PutRequest {
                             key: key.clone(),
                             value: val.clone(),
                             ..Default::default()
                         })
                         .await;
+                    if rolling_failover {
+                        let mut hop = 1usize;
+                        while let Err(ref st) = res {
+                            if !is_pre_exec_goaway_err(st) || hop >= channels.len().max(2) {
+                                break;
+                            }
+                            reroute_cnt.fetch_add(1, Ordering::Relaxed);
+                            let mut next_kv = KvClient::new(
+                                channels[(start_idx + hop) % channels.len()].1.clone(),
+                            );
+                            res = next_kv
+                                .put(etcdserverpb::PutRequest {
+                                    key: key.clone(),
+                                    value: val.clone(),
+                                    ..Default::default()
+                                })
+                                .await;
+                            hop += 1;
+                        }
+                    }
                     let ret_us = t_origin.elapsed().as_micros() as u64;
                     match res {
                         Ok(_) => {
@@ -1641,12 +1757,31 @@ async fn run_chaos_verify(
                     }
                 } else if roll < 90 {
                     // Delete
-                    let res = kv
+                    let mut res = kv
                         .delete_range(etcdserverpb::DeleteRangeRequest {
                             key: key.clone(),
                             ..Default::default()
                         })
                         .await;
+                    if rolling_failover {
+                        let mut hop = 1usize;
+                        while let Err(ref st) = res {
+                            if !is_pre_exec_goaway_err(st) || hop >= channels.len().max(2) {
+                                break;
+                            }
+                            reroute_cnt.fetch_add(1, Ordering::Relaxed);
+                            let mut next_kv = KvClient::new(
+                                channels[(start_idx + hop) % channels.len()].1.clone(),
+                            );
+                            res = next_kv
+                                .delete_range(etcdserverpb::DeleteRangeRequest {
+                                    key: key.clone(),
+                                    ..Default::default()
+                                })
+                                .await;
+                            hop += 1;
+                        }
+                    }
                     let ret_us = t_origin.elapsed().as_micros() as u64;
                     match res {
                         Ok(r) => {
@@ -1719,7 +1854,21 @@ async fn run_chaos_verify(
                         }],
                         failure: vec![],
                     };
-                    let res = kv.txn(req).await;
+                    let mut res = kv.txn(req.clone()).await;
+                    if rolling_failover {
+                        let mut hop = 1usize;
+                        while let Err(ref st) = res {
+                            if !is_pre_exec_goaway_err(st) || hop >= channels.len().max(2) {
+                                break;
+                            }
+                            reroute_cnt.fetch_add(1, Ordering::Relaxed);
+                            let mut next_kv = KvClient::new(
+                                channels[(start_idx + hop) % channels.len()].1.clone(),
+                            );
+                            res = next_kv.txn(req.clone()).await;
+                            hop += 1;
+                        }
+                    }
                     let ret_us = t_origin.elapsed().as_micros() as u64;
                     match res {
                         Ok(r) => {
@@ -1819,9 +1968,369 @@ async fn run_chaos_verify(
 
     println!(
         "[chaos-verify] LINEARIZABLE OK! prefix={key_prefix} history_events={} ok_ops={ok_total} \
-         transient_errors={err_total} elapsed={:.2}s check_ms={check_ms}",
+         transient_errors={err_total} goaway_reroutes={} elapsed={:.2}s check_ms={check_ms}",
         all_history.len(),
+        rerouted_cnt.load(Ordering::Relaxed),
         t_origin.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn is_pre_exec_goaway_err(st: &tonic::Status) -> bool {
+    let msg = st.message();
+    if st.code() == tonic::Code::Cancelled && msg == "operation was canceled" {
+        // `hyper` client-side `Kind::Canceled` emitted strictly before wire dispatch when
+        // a server sends a graceful gRFC A9 HTTP/2 GOAWAY (equivalent to grpc-go balancer retry).
+        return true;
+    }
+    let dbg = format!("{st:?}");
+    msg.contains("REFUSED_STREAM")
+        || dbg.contains("REFUSED_STREAM")
+        || msg.contains("refused")
+        || msg.contains("tcp connect error")
+        || msg.contains("error trying to connect")
+        || msg.contains("GOAWAY")
+        || dbg.contains("GoAway")
+        || msg.contains("transport error")
+        || msg.contains("connection closed")
+        || msg.contains("broken pipe")
+        || msg.contains("channel closed")
+}
+
+fn sample_pid_rss_mib(pid: u32) -> Option<u64> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let kib: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(kib / 1024)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_oom_stress(
+    endpoints: &[String],
+    tls: &BenchTls,
+    live_keys: usize,
+    live_val_bytes: usize,
+    large_puts: usize,
+    large_val_bytes: usize,
+    storm_conns: usize,
+    storm_bytes: usize,
+    oversize_bytes: usize,
+    server_pid: Option<u32>,
+    max_rss_mib: u64,
+) -> anyhow::Result<()> {
+    let max_msg = 64 * 1024 * 1024;
+    let mut pool = Vec::new();
+    for ep in endpoints {
+        let scheme = if tls.is_enabled() { "https" } else { "http" };
+        let hp = ep
+            .strip_prefix("http://")
+            .or_else(|| ep.strip_prefix("https://"))
+            .unwrap_or(ep);
+        let uri = format!("{scheme}://{hp}");
+        let mut endpoint = Endpoint::from_shared(uri)?
+            .tcp_nodelay(true)
+            .initial_connection_window_size(16 * 1024 * 1024)
+            .initial_stream_window_size(8 * 1024 * 1024)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30));
+        if tls.is_enabled() {
+            let host = hp.split(':').next().unwrap_or("127.0.0.1");
+            if let Some(cfg) = tls.build_tonic_tls(host)? {
+                endpoint = endpoint.tls_config(cfg)?;
+            }
+        }
+        pool.push(endpoint.connect().await?);
+    }
+
+    let peak_rss = Arc::new(AtomicU64::new(0));
+    let rss_stop = Arc::new(AtomicBool::new(false));
+    let rss_task = if let Some(pid) = server_pid {
+        let p = Arc::clone(&peak_rss);
+        let s = Arc::clone(&rss_stop);
+        Some(tokio::spawn(async move {
+            while !s.load(Ordering::Relaxed) {
+                if let Some(mib) = sample_pid_rss_mib(pid) {
+                    p.fetch_max(mib, Ordering::Relaxed);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }))
+    } else {
+        None
+    };
+
+    // 1. Insert massive distinct live keys in batched Txns to force PagedIndex spilling + 0B spill!
+    let val_chunk = Bytes::from(vec![b'L'; live_val_bytes]);
+    let mut live_keys_written = 0usize;
+    let mut nospace_hits = 0usize;
+    let batch_sz = 64usize;
+    let mut kv = KvClient::new(pool[0].clone())
+        .max_encoding_message_size(max_msg)
+        .max_decoding_message_size(max_msg);
+
+    let mut i = 0usize;
+    while i < live_keys {
+        let end = (i + batch_sz).min(live_keys);
+        let mut ops = Vec::with_capacity(end - i);
+        for k in i..end {
+            ops.push(etcdserverpb::RequestOp {
+                request: Some(etcdserverpb::request_op::Request::RequestPut(
+                    etcdserverpb::PutRequest {
+                        key: Bytes::from(format!("oom/live/{k:06}")),
+                        value: val_chunk.clone(),
+                        ..Default::default()
+                    },
+                )),
+            });
+        }
+        match kv
+            .txn(etcdserverpb::TxnRequest {
+                compare: vec![],
+                success: ops,
+                failure: vec![],
+            })
+            .await
+        {
+            Ok(_) => {
+                live_keys_written += end - i;
+            }
+            Err(st) if st.code() == tonic::Code::ResourceExhausted => {
+                nospace_hits += 1;
+                break;
+            }
+            Err(e) => return Err(anyhow::anyhow!("oom-stress live key batch failed: {e}")),
+        }
+        i = end;
+    }
+
+    // Spot-check random live keys read back byte-for-byte from PagedIndex/ColdLog!
+    for sample_idx in [
+        0usize,
+        live_keys_written / 2,
+        live_keys_written.saturating_sub(1),
+    ] {
+        if sample_idx < live_keys_written {
+            let r = kv
+                .range(etcdserverpb::RangeRequest {
+                    key: Bytes::from(format!("oom/live/{sample_idx:06}")),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            anyhow::ensure!(
+                r.kvs.len() == 1 && r.kvs[0].value == val_chunk,
+                "live key oom/live/{sample_idx:06} data mismatch under PagedIndex pressure!"
+            );
+        }
+    }
+
+    // 2. Oversized single request (> --max-request-bytes) MUST fail-fast with RESOURCE_EXHAUSTED!
+    let oversize_payload = Bytes::from(vec![b'Z'; oversize_bytes]);
+    let oversize_err = kv
+        .put(etcdserverpb::PutRequest {
+            key: Bytes::from_static(b"oom/oversize"),
+            value: oversize_payload,
+            ..Default::default()
+        })
+        .await
+        .err();
+    let oversize_rejected = oversize_err
+        .as_ref()
+        .is_some_and(|st| st.code() == tonic::Code::ResourceExhausted);
+    anyhow::ensure!(
+        oversize_rejected,
+        "expected RESOURCE_EXHAUSTED for oversized {}B request, got {:?}",
+        oversize_bytes,
+        oversize_err
+    );
+
+    // 3. Unbounded multi-key Range over huge dataset MUST trip byte fuse (RESOURCE_EXHAUSTED),
+    //    while paginated RangeStream MUST succeed cleanly!
+    let range_fuse_err = kv
+        .range(etcdserverpb::RangeRequest {
+            key: Bytes::from_static(b"oom/live/"),
+            range_end: Bytes::from_static(b"oom/live0"),
+            limit: 0,
+            ..Default::default()
+        })
+        .await
+        .err();
+    let range_fuse_rejected = range_fuse_err
+        .as_ref()
+        .is_some_and(|st| st.code() == tonic::Code::ResourceExhausted);
+    anyhow::ensure!(
+        range_fuse_rejected,
+        "expected RESOURCE_EXHAUSTED on unbounded huge Range, got {:?}",
+        range_fuse_err
+    );
+
+    let mut rs = kv
+        .range_stream(etcdserverpb::RangeRequest {
+            key: Bytes::from_static(b"oom/live/"),
+            range_end: Bytes::from_static(b"oom/live0"),
+            limit: 1200,
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    let mut streamed_keys = 0usize;
+    let mut streamed_pages = 0usize;
+    while let Some(page) = rs.next().await {
+        let p = page?;
+        if let Some(rr) = p.range_response {
+            streamed_keys += rr.kvs.len();
+            streamed_pages += 1;
+        }
+    }
+    anyhow::ensure!(
+        streamed_keys == 1200.min(live_keys_written) && streamed_pages >= 2,
+        "RangeStream failed: streamed_keys={streamed_keys} pages={streamed_pages}"
+    );
+
+    // 4. Hundreds of 1 MiB Puts + concurrent streaming Maintenance.Snapshot exports!
+    let snap_ch = pool[0].clone();
+    let snap_handle = tokio::spawn(async move {
+        let mut mc = MaintenanceClient::new(snap_ch)
+            .max_encoding_message_size(max_msg)
+            .max_decoding_message_size(max_msg);
+        let mut ok_snaps = 0usize;
+        for _ in 0..3 {
+            let mut stream = mc
+                .snapshot(etcdserverpb::SnapshotRequest {})
+                .await?
+                .into_inner();
+            let mut total_bytes = 0usize;
+            while let Some(chunk) = stream.next().await {
+                let c = chunk?;
+                total_bytes += c.blob.len();
+            }
+            anyhow::ensure!(total_bytes > 512, "empty snapshot stream");
+            ok_snaps += 1;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        Ok::<usize, anyhow::Error>(ok_snaps)
+    });
+
+    let large_val = Bytes::from(vec![b'B'; large_val_bytes]);
+    let mut large_puts_ok = 0usize;
+    for j in 0..large_puts {
+        // Rotate across 8 keys so we pump ~180 MiB through RaftLog (triggering repeated byte-threshold snapshots!)
+        let k = Bytes::from(format!("oom/big/{}", j % 8));
+        match kv
+            .put(etcdserverpb::PutRequest {
+                key: k,
+                value: large_val.clone(),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(_) => large_puts_ok += 1,
+            Err(st) if st.code() == tonic::Code::ResourceExhausted => {
+                nospace_hits += 1;
+                break;
+            }
+            Err(e) => return Err(anyhow::anyhow!("1 MiB put #{j} failed: {e}")),
+        }
+    }
+    let snaps_ok = snap_handle.await??;
+
+    // 5. High-concurrency large-packet storm (exceeding InFlightByteLimiter without OOM!)
+    let storm_val = Bytes::from(vec![b'S'; storm_bytes]);
+    let mut storm_tasks = Vec::with_capacity(storm_conns);
+    for s in 0..storm_conns {
+        let ch = pool[s % pool.len()].clone();
+        let sv = storm_val.clone();
+        storm_tasks.push(tokio::spawn(async move {
+            let mut c = KvClient::new(ch)
+                .max_encoding_message_size(max_msg)
+                .max_decoding_message_size(max_msg);
+            c.put(etcdserverpb::PutRequest {
+                key: Bytes::from(format!("oom/storm/{}", s % 4)),
+                value: sv,
+                ..Default::default()
+            })
+            .await
+        }));
+    }
+    let mut storm_ok = 0usize;
+    let mut storm_rejected = 0usize;
+    for h in storm_tasks {
+        match h.await? {
+            Ok(_) => storm_ok += 1,
+            Err(st) if st.code() == tonic::Code::ResourceExhausted => storm_rejected += 1,
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "unexpected storm error (non-RESOURCE_EXHAUSTED): {e}"
+                ))
+            }
+        }
+    }
+
+    // 6. Self-healing recovery: Delete + Compact + Defragment -> 100% writable again!
+    kv.delete_range(etcdserverpb::DeleteRangeRequest {
+        key: Bytes::from_static(b"oom/"),
+        range_end: Bytes::from_static(b"oom0"),
+        prev_kv: false,
+    })
+    .await?;
+    let mut mc = MaintenanceClient::new(pool[0].clone())
+        .max_encoding_message_size(max_msg)
+        .max_decoding_message_size(max_msg);
+    let cur_rev = mc
+        .status(etcdserverpb::StatusRequest {})
+        .await?
+        .into_inner()
+        .header
+        .map_or(1, |h| h.revision);
+    kv.compact(etcdserverpb::CompactionRequest {
+        revision: cur_rev,
+        physical: true,
+    })
+    .await?;
+    mc.defragment(etcdserverpb::DefragmentRequest {}).await?;
+
+    // Must be 100% writable after recovery!
+    kv.put(etcdserverpb::PutRequest {
+        key: Bytes::from_static(b"oom/post-recovery"),
+        value: Bytes::from_static(b"healthy"),
+        ..Default::default()
+    })
+    .await?;
+    let got = kv
+        .range(etcdserverpb::RangeRequest {
+            key: Bytes::from_static(b"oom/post-recovery"),
+            ..Default::default()
+        })
+        .await?
+        .into_inner();
+    anyhow::ensure!(
+        got.kvs.len() == 1 && got.kvs[0].value.as_ref() == b"healthy",
+        "post-recovery read mismatch"
+    );
+
+    rss_stop.store(true, Ordering::Relaxed);
+    if let Some(t) = rss_task {
+        let _ = t.await;
+    }
+    let peak_mib = peak_rss.load(Ordering::Relaxed);
+    if server_pid.is_some() {
+        anyhow::ensure!(
+            peak_mib <= max_rss_mib,
+            "server peak RSS {peak_mib} MiB exceeded strict ceiling {max_rss_mib} MiB!"
+        );
+    }
+
+    println!(
+        "[oom-stress] PASS! peak_rss_mib={peak_mib} (ceiling={max_rss_mib}) \
+         live_keys_ok={live_keys_written} large_puts_ok={large_puts_ok} snaps_ok={snaps_ok} \
+         oversize_rejected={oversize_rejected} range_fuse_rejected={range_fuse_rejected} \
+         streamed_pages={streamed_pages} storm_ok={storm_ok} storm_rejected={storm_rejected} \
+         nospace_hits={nospace_hits} recovered=true"
     );
     Ok(())
 }

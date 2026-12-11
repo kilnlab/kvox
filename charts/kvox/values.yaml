@@ -5,7 +5,7 @@ replicaCount: 3
 image:
   repository: ghcr.io/spoonnotfound/kvox
   pullPolicy: IfNotPresent
-  tag: "0.5.0"
+  tag: "0.6.0"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -20,13 +20,25 @@ cluster:
   electionTimeoutMaxMs: 600
   heartbeatIntervalMs: 50
   snapshotEntries: 25000
+  snapshotBytes: 67108864
   quotaBackendBytes: 2147483648
+  # 0 => auto-detect 62% of cgroup v2/v1 / host RAM
+  memoryBudgetBytes: 0
+  # 0 => auto-detect min(10%, 512 MiB) via statvfs
+  diskMinFreeBytes: 0
+  maxRequestBytes: 10485760
+  autoCompactionMode: periodic
+  autoCompactionRetention: ""
+  gracefulTransferTimeoutMs: 2000
   coldCacheMib: 16
   coldSegmentMib: 16
   snapshotRateMib: 16
   watchProgressNotifyIntervalSecs: 10
   tlsReloadIntervalSecs: 2
   extraArgs: []
+
+terminationGracePeriodSeconds: 30
+minReadySeconds: 5
 
 service:
   type: ClusterIP

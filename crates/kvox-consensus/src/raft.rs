@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use rand::rngs::SmallRng;
@@ -7,9 +8,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::curp::SpecPool;
 use crate::log::RaftLog;
+use crate::traits::LogPayloadReader;
 use crate::types::{
-    decode_snapshot_envelope_v2, encode_snapshot_envelope_v2, ClusterConfig, ConfChange,
-    ConsensusError, CurpFastAck, CurpProposeOutcome, EntryType, HardState, KeySpan,
+    decode_snapshot_envelope_v2, encode_snapshot_envelope_v2, ChunkInstallAction, ClusterConfig,
+    ConfChange, ConsensusError, CurpFastAck, CurpProposeOutcome, EntryType, HardState, KeySpan,
     LinearizableReadDecision, LogEntry, LogIndex, NodeId, OutboundMessage, PersistBatch, ProposeId,
     RaftConfig, RaftMessage, Ready, Role, SpecEntry, Term,
 };
@@ -24,6 +26,63 @@ struct PeerProgress {
     last_read_round: u64,
     last_active_ms: u64,
     snapshot_inflight: bool,
+    // Adaptive LeaseRead inter-node clock health calibration state.
+    clock_anchor_leader_ms: u64,
+    clock_anchor_peer_ms: u64,
+    clock_anchor_rtt_ms: u64,
+    last_sample_leader_ms: u64,
+    last_sample_peer_ms: u64,
+    last_sample_rtt_ms: u64,
+    last_peer_clock_ms: u64,
+    clock_healthy: bool,
+    clock_calibrated: bool,
+    clean_heartbeat_streak: u32,
+    high_rtt_streak: u32,
+}
+
+impl PeerProgress {
+    fn new(
+        match_index: LogIndex,
+        next_index: LogIndex,
+        last_ack_send_ms: u64,
+        last_active_ms: u64,
+        is_self: bool,
+    ) -> Self {
+        Self {
+            match_index,
+            next_index,
+            inflight: VecDeque::new(),
+            last_sent_commit: 0,
+            last_ack_send_ms,
+            last_read_round: 0,
+            last_active_ms,
+            snapshot_inflight: false,
+            clock_anchor_leader_ms: 0,
+            clock_anchor_peer_ms: 0,
+            clock_anchor_rtt_ms: 0,
+            last_sample_leader_ms: 0,
+            last_sample_peer_ms: 0,
+            last_sample_rtt_ms: 0,
+            last_peer_clock_ms: 0,
+            clock_healthy: is_self,
+            clock_calibrated: is_self,
+            clean_heartbeat_streak: if is_self { 3 } else { 0 },
+            high_rtt_streak: 0,
+        }
+    }
+
+    fn reset_clock_health(&mut self) {
+        self.clock_anchor_leader_ms = 0;
+        self.clock_anchor_peer_ms = 0;
+        self.clock_anchor_rtt_ms = 0;
+        self.last_sample_leader_ms = 0;
+        self.last_sample_peer_ms = 0;
+        self.last_sample_rtt_ms = 0;
+        self.clock_healthy = false;
+        self.clock_calibrated = false;
+        self.clean_heartbeat_streak = 0;
+        self.high_rtt_streak = 0;
+    }
 }
 
 #[derive(Debug)]
@@ -82,6 +141,11 @@ pub struct RaftCore {
     // Leader replication & transfer state
     progress: FxHashMap<NodeId, PeerProgress>,
     lease_valid_until_ms: u64,
+    /// When `now_ms < lease_degraded_until_ms`, `LeaseRead` is automatically degraded to
+    /// Batched `ReadIndex` due to detected clock drift, clock jump, or heartbeat RTT jitter.
+    lease_degraded_until_ms: u64,
+    /// Total number of adaptive `LeaseRead -> ReadIndex` clock-health degradations observed.
+    lease_degradations_total: u64,
     /// Disabled for the remainder of `current_term` once `TimeoutNow` is sent to guarantee
     /// zero stale LeaseReads even if `TimeoutNow` is arbitrarily delayed on the network.
     term_lease_disabled: bool,
@@ -247,6 +311,8 @@ impl RaftCore {
             recovered_spec_entries: Vec::new(),
             progress: FxHashMap::default(),
             lease_valid_until_ms: 0,
+            lease_degraded_until_ms: 0,
+            lease_degradations_total: 0,
             term_lease_disabled: false,
             lead_transferee: None,
             transfer_started_ms: 0,
@@ -340,6 +406,22 @@ impl RaftCore {
     }
 
     #[inline]
+    pub fn is_lease_degraded(&self, now_ms: u64) -> bool {
+        now_ms < self.lease_degraded_until_ms
+    }
+
+    #[inline]
+    pub fn lease_degradations_total(&self) -> u64 {
+        self.lease_degradations_total
+    }
+
+    /// Reports an externally detected OS clock anomaly (e.g. wall-clock jump vs monotonic clock),
+    /// immediately degrading `LeaseRead` to Batched `ReadIndex` until clocks stabilize.
+    pub fn report_clock_anomaly(&mut self, now_ms: u64) {
+        self.degrade_lease(now_ms, true);
+    }
+
+    #[inline]
     pub fn has_valid_lease(&self, now_ms: u64) -> bool {
         self.role == Role::Leader
             && self.cfg.lease_read_enabled
@@ -347,7 +429,66 @@ impl RaftCore {
             && self.lead_transferee.is_none()
             && self.commit_index >= self.term_start_index
             && self.term_start_index > 0
-            && (self.cluster_config.voter_count() == 1 || now_ms < self.lease_valid_until_ms)
+            && (self.cluster_config.voter_count() == 1
+                || (now_ms >= self.lease_degraded_until_ms && now_ms < self.lease_valid_until_ms))
+    }
+
+    /// Selects the healthiest, most up-to-date voting follower for graceful automatic
+    /// leadership transfer (e.g. on `SIGTERM` rolling hot upgrade).
+    pub fn best_transfer_target(&self, now_ms: u64) -> Option<NodeId> {
+        if self.role != Role::Leader {
+            return None;
+        }
+        let max_stale_ms = self.cfg.election_timeout_min_ms;
+        self.cluster_config
+            .voters()
+            .filter(|&id| id != self.cfg.node_id)
+            .filter_map(|id| {
+                let p = self.progress.get(&id)?;
+                if p.snapshot_inflight {
+                    return None;
+                }
+                let age = now_ms.saturating_sub(p.last_active_ms);
+                if age > max_stale_ms {
+                    return None;
+                }
+                Some((id, p.match_index, age))
+            })
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
+            .map(|(id, _, _)| id)
+    }
+
+    /// Attaches an on-demand WAL entry reader so persisted, applied log payloads can be
+    /// evicted from RAM and hydrated transparently via lock-free positional `pread`.
+    pub fn set_log_payload_reader(&mut self, reader: Arc<dyn LogPayloadReader>) {
+        self.log.set_payload_reader(reader);
+    }
+
+    /// Total logical bytes across entries retained in `RaftLog` since `snapshot_index`
+    /// (used for dual `entries >= snapshot_entries || bytes >= snapshot_bytes` triggers).
+    #[inline]
+    pub fn log_total_bytes(&self) -> usize {
+        self.log.total_bytes()
+    }
+
+    /// Actual RAM bytes currently pinned by resident payloads in `RaftLog`.
+    #[inline]
+    pub fn log_in_memory_bytes(&self) -> usize {
+        self.log.in_memory_bytes()
+    }
+
+    /// Evicts in-memory payloads of entries `<= persisted_index.min(applied_index)` when
+    /// resident `RaftLog` memory exceeds `max_hot_bytes`.
+    pub fn evict_cold_log_payloads(
+        &mut self,
+        applied_index: LogIndex,
+        max_hot_bytes: usize,
+    ) -> usize {
+        let safe_max = self
+            .persisted_index
+            .min(applied_index)
+            .min(self.commit_index);
+        self.log.evict_persisted_payloads(safe_max, max_hot_bytes)
     }
 
     #[inline]
@@ -472,7 +613,7 @@ impl RaftCore {
         self.spec_pool.is_committed(id)
     }
 
-    pub fn log_entry_at(&self, index: LogIndex) -> Option<&LogEntry> {
+    pub fn log_entry_at(&self, index: LogIndex) -> Option<LogEntry> {
         self.log.entry_at(index)
     }
 
@@ -508,7 +649,7 @@ impl RaftCore {
         // and elections/heartbeats can never deadlock.
         if self.last_tick_ms > 0 {
             if now_ms < self.last_tick_ms {
-                self.lease_valid_until_ms = 0;
+                self.degrade_lease(now_ms, true);
                 self.next_heartbeat_ms = now_ms;
                 self.next_check_quorum_ms = now_ms.saturating_add(self.cfg.election_timeout_min_ms);
                 self.last_leader_contact_ms = self.last_leader_contact_ms.min(now_ms);
@@ -521,7 +662,7 @@ impl RaftCore {
             } else if now_ms.saturating_sub(self.last_tick_ms)
                 > self.cfg.heartbeat_interval_ms.saturating_mul(3)
             {
-                self.lease_valid_until_ms = 0;
+                self.degrade_lease(now_ms, true);
             }
         }
         self.last_tick_ms = now_ms;
@@ -966,6 +1107,7 @@ impl RaftCore {
                 conflict_index,
                 echo_send_ms,
                 echo_read_round,
+                peer_clock_ms,
             } => self.handle_append_entries_resp(
                 term,
                 from,
@@ -975,6 +1117,7 @@ impl RaftCore {
                 conflict_index,
                 echo_send_ms,
                 echo_read_round,
+                peer_clock_ms,
                 now_ms,
             ),
             RaftMessage::InstallSnapshotReq {
@@ -1019,6 +1162,75 @@ impl RaftCore {
                     self.out_attr_announces.push((from, name, client_urls));
                 }
             }
+            RaftMessage::InstallSnapshotChunkReq {
+                term,
+                leader_id,
+                snapshot_id,
+                last_included_index,
+                send_ms,
+                ..
+            } => {
+                match self.validate_snapshot_chunk_term(
+                    term,
+                    leader_id,
+                    last_included_index,
+                    now_ms,
+                ) {
+                    ChunkInstallAction::RejectStaleTerm(cur_term) => {
+                        self.out_messages.push(OutboundMessage {
+                            to: leader_id,
+                            msg: RaftMessage::InstallSnapshotChunkResp {
+                                term: cur_term,
+                                from: self.cfg.node_id,
+                                snapshot_id,
+                                accepted: false,
+                                next_offset: 0,
+                                done: true,
+                                match_index: 0,
+                                echo_send_ms: send_ms,
+                            },
+                        });
+                    }
+                    ChunkInstallAction::AlreadyCommitted(cidx) => {
+                        self.out_messages.push(OutboundMessage {
+                            to: leader_id,
+                            msg: RaftMessage::InstallSnapshotChunkResp {
+                                term: self.current_term,
+                                from: self.cfg.node_id,
+                                snapshot_id,
+                                accepted: true,
+                                next_offset: 0,
+                                done: true,
+                                match_index: cidx,
+                                echo_send_ms: send_ms,
+                            },
+                        });
+                    }
+                    ChunkInstallAction::Accept => {}
+                }
+            }
+            RaftMessage::InstallSnapshotChunkResp {
+                term,
+                from,
+                accepted,
+                done,
+                match_index,
+                echo_send_ms,
+                ..
+            } => {
+                if done {
+                    self.handle_install_snapshot_resp(
+                        term,
+                        from,
+                        accepted,
+                        match_index,
+                        echo_send_ms,
+                        now_ms,
+                    );
+                } else if term > self.current_term {
+                    self.become_follower(term, None, now_ms);
+                }
+            }
         }
     }
 
@@ -1047,7 +1259,7 @@ impl RaftCore {
             }
             let old_commit = self.commit_index;
             self.maybe_advance_commit_index(now_ms);
-            self.recompute_lease();
+            self.recompute_lease(now_ms);
             self.resolve_pending_reads();
             if self.commit_index > old_commit && self.role == Role::Leader {
                 self.notify_commit_to_idle_peers(now_ms);
@@ -1124,6 +1336,152 @@ impl RaftCore {
         }
     }
 
+    /// Marks whether a streaming snapshot transfer is currently active for `peer`.
+    pub fn mark_snapshot_inflight(&mut self, peer: NodeId, inflight: bool) {
+        if let Some(p) = self.progress.get_mut(&peer) {
+            p.snapshot_inflight = inflight;
+        }
+    }
+
+    /// Collects all CURP `ProposeId`s committed in `last_term` up through `last_index`
+    /// using zero-I/O metadata lookups (safe even when cold WAL payloads were evicted).
+    pub fn collect_curp_ids_for_snapshot(
+        &self,
+        last_index: LogIndex,
+        last_term: Term,
+    ) -> Vec<ProposeId> {
+        let mut curp_ids = self.committed_curp_in_term.clone();
+        let end = last_index.min(self.log.last_index());
+        for idx in self.log.first_index()..=end {
+            if let Some((eterm, _etype, Some(pid))) = self.log.entry_meta_at(idx) {
+                if eterm == last_term && !curp_ids.contains(&pid) {
+                    curp_ids.push(pid);
+                }
+            }
+        }
+        curp_ids
+    }
+
+    /// Validates term and leader contact for an incoming streaming `InstallSnapshotChunkReq`.
+    pub fn validate_snapshot_chunk_term(
+        &mut self,
+        term: Term,
+        leader_id: NodeId,
+        last_included_index: LogIndex,
+        now_ms: u64,
+    ) -> ChunkInstallAction {
+        if term < self.current_term {
+            return ChunkInstallAction::RejectStaleTerm(self.current_term);
+        }
+        if term > self.current_term || self.role != Role::Follower {
+            self.become_follower(term, Some(leader_id), now_ms);
+        } else {
+            self.leader_id = Some(leader_id);
+            self.reset_election_deadline(now_ms);
+        }
+        self.last_leader_contact_ms = now_ms;
+        if last_included_index <= self.commit_index {
+            return ChunkInstallAction::AlreadyCommitted(self.commit_index);
+        }
+        ChunkInstallAction::Accept
+    }
+
+    /// Finalizes a follower's streaming chunked snapshot install after `kvox-server` has
+    /// streamed & restored MVCC state and durably committed a local V3 snapshot to disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_streamed_snapshot_install(
+        &mut self,
+        term: Term,
+        leader_id: NodeId,
+        snapshot_id: u64,
+        last_included_index: LogIndex,
+        last_included_term: Term,
+        snap_pids: Vec<ProposeId>,
+        snap_cc: Option<ClusterConfig>,
+        send_ms: u64,
+        now_ms: u64,
+    ) {
+        if term < self.current_term {
+            return;
+        }
+        if term > self.current_term || self.role != Role::Follower {
+            self.become_follower(term, Some(leader_id), now_ms);
+        } else {
+            self.leader_id = Some(leader_id);
+            self.reset_election_deadline(now_ms);
+        }
+        self.last_leader_contact_ms = now_ms;
+
+        if last_included_index > self.commit_index {
+            if last_included_term > self.committed_term {
+                self.committed_term = last_included_term;
+                self.committed_curp_in_term.clear();
+                let stale = self.spec_pool.evict_older_than_term(self.committed_term);
+                self.pending_curp_removes.extend(stale);
+            }
+            for pid in snap_pids {
+                self.spec_pool.mark_committed(pid);
+                if last_included_term == self.committed_term
+                    && !self.committed_curp_in_term.contains(&pid)
+                {
+                    self.committed_curp_in_term.push(pid);
+                }
+                self.pending_curp_removes.push(pid);
+            }
+            if let Some(cc) = snap_cc {
+                self.cluster_config = cc.clone();
+                self.conf_applied_index = last_included_index;
+                self.cfg.peers = self.cluster_config.all_peer_ids();
+                self.dirty_cluster_config = Some((last_included_index, cc.clone()));
+                self.out_conf_changed = Some(cc);
+            }
+            self.log
+                .install_snapshot(last_included_index, last_included_term);
+            self.commit_index = last_included_index;
+            self.last_delivered_commit = last_included_index;
+            self.follower_leader_commit = self.follower_leader_commit.max(last_included_index);
+            self.persisted_index = self.persisted_index.max(last_included_index);
+            self.pending_entries
+                .retain(|e| e.index > last_included_index);
+            self.latest_snapshot = None;
+        }
+
+        let resp = OutboundMessage {
+            to: leader_id,
+            msg: RaftMessage::InstallSnapshotChunkResp {
+                term: self.current_term,
+                from: self.cfg.node_id,
+                snapshot_id,
+                accepted: true,
+                next_offset: 0,
+                done: true,
+                match_index: self.commit_index,
+                echo_send_ms: send_ms,
+            },
+        };
+        if self.dirty_hard_state
+            || self.dirty_cluster_config.is_some()
+            || !self.pending_curp_removes.is_empty()
+        {
+            self.pending_deferred_msgs.push(resp);
+        } else {
+            self.out_messages.push(resp);
+        }
+    }
+
+    /// Notifies leader `RaftCore` that a streaming snapshot transfer finished for `from`.
+    pub fn handle_streamed_snapshot_complete(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        success: bool,
+        match_index: LogIndex,
+        echo_send_ms: u64,
+        now_ms: u64,
+    ) {
+        self.handle_install_snapshot_resp(term, from, success, match_index, echo_send_ms, now_ms);
+    }
+
     /// Records a newly created local MVCC snapshot so the Raft log prefix can be compacted
     /// and lagging followers can be caught up via `InstallSnapshotReq`.
     /// Returns the consensus-enveloped snapshot bytes (`RCS2`, including `ClusterConfig`)
@@ -1137,19 +1495,7 @@ impl RaftCore {
             return None;
         }
         let last_term = self.log.term_at(last_index)?;
-        // Collect all CURP ProposeIds committed in `last_term` up through `last_index`.
-        let mut curp_ids = self.committed_curp_in_term.clone();
-        for idx in self.log.first_index()..=last_index {
-            if let Some(e) = self.log.entry_at(idx) {
-                if e.term == last_term {
-                    if let Some(pid) = e.propose_id {
-                        if !curp_ids.contains(&pid) {
-                            curp_ids.push(pid);
-                        }
-                    }
-                }
-            }
-        }
+        let curp_ids = self.collect_curp_ids_for_snapshot(last_index, last_term);
         let enveloped =
             encode_snapshot_envelope_v2(&curp_ids, Some(&self.cluster_config), &app_data);
         self.log.compact_to(last_index);
@@ -1372,10 +1718,8 @@ impl RaftCore {
         // Scan uncommitted log suffix for any in-flight ConfChange entry (single-step §4.1 guard!).
         self.pending_conf_index = 0;
         for idx in (self.commit_index + 1)..=self.log.last_index() {
-            if let Some(e) = self.log.entry_at(idx) {
-                if e.entry_type == EntryType::ConfChange {
-                    self.pending_conf_index = idx;
-                }
+            if let Some((_, EntryType::ConfChange, _)) = self.log.entry_meta_at(idx) {
+                self.pending_conf_index = idx;
             }
         }
 
@@ -1383,10 +1727,8 @@ impl RaftCore {
         // Deduplicate by ProposeId (highest term wins) and exclude already-logged/committed IDs.
         let mut logged_ids: FxHashSet<ProposeId> = FxHashSet::default();
         for idx in self.log.first_index()..=self.log.last_index() {
-            if let Some(e) = self.log.entry_at(idx) {
-                if let Some(pid) = e.propose_id {
-                    logged_ids.insert(pid);
-                }
+            if let Some((_, _, Some(pid))) = self.log.entry_meta_at(idx) {
+                logged_ids.insert(pid);
             }
         }
         let mut by_id: FxHashMap<ProposeId, SpecEntry> = FxHashMap::default();
@@ -1447,16 +1789,13 @@ impl RaftCore {
             let is_self = peer == self.cfg.node_id;
             self.progress.insert(
                 peer,
-                PeerProgress {
-                    match_index: if is_self { self.persisted_index } else { 0 },
-                    next_index: if is_self { next_idx } else { first_idx },
-                    inflight: VecDeque::new(),
-                    last_sent_commit: 0,
-                    last_ack_send_ms: if is_self { now_ms } else { 0 },
-                    last_read_round: 0,
-                    last_active_ms: now_ms,
-                    snapshot_inflight: false,
-                },
+                PeerProgress::new(
+                    if is_self { self.persisted_index } else { 0 },
+                    if is_self { next_idx } else { first_idx },
+                    if is_self { now_ms } else { 0 },
+                    now_ms,
+                    is_self,
+                ),
             );
         }
 
@@ -1638,6 +1977,7 @@ impl RaftCore {
                     conflict_index: 0,
                     echo_send_ms: send_ms,
                     echo_read_round: read_round,
+                    peer_clock_ms: now_ms,
                 },
             });
             return;
@@ -1657,19 +1997,24 @@ impl RaftCore {
             let skip = (snap_idx - prev_log_index) as usize;
             if skip > entries.len() {
                 // Entire batch is already inside our committed snapshot.
-                self.out_messages.push(OutboundMessage {
+                // Persistence Safety Invariant: NEVER advertise a `match_index` beyond
+                // `self.persisted_index`, otherwise a crash/ENOSPC before WAL fsync would
+                // leave the leader thinking unpersisted tail entries are durable on this peer!
+                let resp = OutboundMessage {
                     to: leader_id,
                     msg: RaftMessage::AppendEntriesResp {
                         term: self.current_term,
                         from: self.cfg.node_id,
                         success: true,
-                        match_index: self.log.last_index(),
+                        match_index: self.log.last_index().min(self.persisted_index),
                         conflict_term: 0,
                         conflict_index: 0,
                         echo_send_ms: send_ms,
                         echo_read_round: read_round,
+                        peer_clock_ms: now_ms,
                     },
-                });
+                };
+                self.emit_or_defer_msg(resp);
                 return;
             }
             (snap_idx, self.log.snapshot_term(), skip)
@@ -1692,6 +2037,7 @@ impl RaftCore {
                         conflict_index,
                         echo_send_ms: send_ms,
                         echo_read_round: read_round,
+                        peer_clock_ms: now_ms,
                     },
                 };
                 self.emit_or_defer_msg(resp);
@@ -1710,6 +2056,7 @@ impl RaftCore {
                         conflict_index,
                         echo_send_ms: send_ms,
                         echo_read_round: read_round,
+                        peer_clock_ms: now_ms,
                     },
                 };
                 self.emit_or_defer_msg(resp);
@@ -1774,6 +2121,7 @@ impl RaftCore {
                 conflict_index: 0,
                 echo_send_ms: send_ms,
                 echo_read_round: read_round,
+                peer_clock_ms: now_ms,
             },
         };
 
@@ -1811,9 +2159,9 @@ impl RaftCore {
         while self.commit_index < target_commit {
             let mut next_conf: Option<(LogIndex, Bytes)> = None;
             for idx in (self.commit_index + 1)..=target_commit {
-                if let Some(e) = self.log.entry_at(idx) {
-                    if e.entry_type == EntryType::ConfChange {
-                        next_conf = Some((idx, e.data.clone()));
+                if let Some((_, EntryType::ConfChange, _)) = self.log.entry_meta_at(idx) {
+                    if let Some(e) = self.log.entry_at(idx) {
+                        next_conf = Some((idx, e.data));
                         break;
                     }
                 }
@@ -1866,16 +2214,7 @@ impl RaftCore {
                 if pid != self.cfg.node_id && !self.progress.contains_key(&pid) {
                     self.progress.insert(
                         pid,
-                        PeerProgress {
-                            match_index: 0,
-                            next_index: self.log.last_index() + 1,
-                            inflight: VecDeque::new(),
-                            last_sent_commit: 0,
-                            last_ack_send_ms: 0,
-                            last_read_round: 0,
-                            last_active_ms: now_ms,
-                            snapshot_inflight: false,
-                        },
+                        PeerProgress::new(0, self.log.last_index() + 1, 0, now_ms, false),
                     );
                     self.send_append_to(pid, now_ms, true);
                 }
@@ -1908,6 +2247,7 @@ impl RaftCore {
         conflict_index: LogIndex,
         echo_send_ms: u64,
         echo_read_round: u64,
+        peer_clock_ms: u64,
         now_ms: u64,
     ) {
         if term > self.current_term {
@@ -1918,18 +2258,128 @@ impl RaftCore {
             return;
         }
 
+        let max_drift_pct = self.cfg.max_clock_drift_pct;
+        let min_sample_dl = self.cfg.heartbeat_interval_ms.clamp(25, 100);
+        let max_healthy_rtt = (self.cfg.election_timeout_min_ms / 3).max(20);
+        let mut clock_anomaly = false;
+
         let Some(prog) = self.progress.get_mut(&from) else {
             return;
         };
         prog.last_active_ms = now_ms;
-        if echo_send_ms > prog.last_ack_send_ms {
+        let is_newer_ack = echo_send_ms > prog.last_ack_send_ms;
+        if is_newer_ack {
             prog.last_ack_send_ms = echo_send_ms;
         }
         if echo_read_round > prog.last_read_round {
             prog.last_read_round = echo_read_round;
         }
 
+        // Zero-config adaptive LeaseRead clock health self-check.
+        // Only evaluate strictly monotonic `echo_send_ms` replies so reordered network packets
+        // never masquerade as backward clock jumps or false RTT spikes!
+        if is_newer_ack && echo_send_ms > 0 && now_ms >= echo_send_ms && peer_clock_ms > 0 {
+            let rtt = now_ms - echo_send_ms;
+            let mid_ms = echo_send_ms + rtt / 2;
+
+            if rtt > max_healthy_rtt {
+                prog.high_rtt_streak = prog.high_rtt_streak.saturating_add(1);
+                prog.clock_healthy = false;
+                prog.clean_heartbeat_streak = 0;
+                // Sustained heartbeat RTT jitter degrades the whole lease; a single delayed
+                // minority packet merely excludes that peer from lease quorum.
+                if prog.high_rtt_streak >= 3 {
+                    clock_anomaly = true;
+                }
+            } else if prog.last_peer_clock_ms > 0 && peer_clock_ms < prog.last_peer_clock_ms {
+                prog.reset_clock_health();
+                prog.clock_anchor_leader_ms = mid_ms;
+                prog.clock_anchor_peer_ms = peer_clock_ms;
+                prog.clock_anchor_rtt_ms = rtt;
+                prog.last_sample_leader_ms = mid_ms;
+                prog.last_sample_peer_ms = peer_clock_ms;
+                prog.last_sample_rtt_ms = rtt;
+                clock_anomaly = true;
+            } else {
+                prog.high_rtt_streak = 0;
+                if prog.clock_anchor_leader_ms == 0 || mid_ms < prog.clock_anchor_leader_ms {
+                    prog.clock_anchor_leader_ms = mid_ms;
+                    prog.clock_anchor_peer_ms = peer_clock_ms;
+                    prog.clock_anchor_rtt_ms = rtt;
+                    prog.last_sample_leader_ms = mid_ms;
+                    prog.last_sample_peer_ms = peer_clock_ms;
+                    prog.last_sample_rtt_ms = rtt;
+                } else {
+                    let mut drift_bad = false;
+                    let mut evaluated = false;
+
+                    if mid_ms >= prog.last_sample_leader_ms
+                        && peer_clock_ms >= prog.last_sample_peer_ms
+                    {
+                        let dl_s = mid_ms - prog.last_sample_leader_ms;
+                        if dl_s >= min_sample_dl {
+                            let dp_s = peer_clock_ms - prog.last_sample_peer_ms;
+                            let jitter_s = (rtt + prog.last_sample_rtt_ms) / 2 + 6;
+                            let max_dp = dl_s.saturating_mul(100 + max_drift_pct) / 100 + jitter_s;
+                            let min_dp = (dl_s.saturating_mul(100) / (100 + max_drift_pct))
+                                .saturating_sub(jitter_s);
+                            if dp_s > max_dp || dp_s < min_dp {
+                                drift_bad = true;
+                            }
+                            evaluated = true;
+                            prog.last_sample_leader_ms = mid_ms;
+                            prog.last_sample_peer_ms = peer_clock_ms;
+                            prog.last_sample_rtt_ms = rtt;
+                        }
+                    }
+
+                    if !drift_bad && peer_clock_ms >= prog.clock_anchor_peer_ms {
+                        let dl_l = mid_ms - prog.clock_anchor_leader_ms;
+                        if dl_l >= 250 {
+                            let dp_l = peer_clock_ms - prog.clock_anchor_peer_ms;
+                            let jitter_l = (rtt + prog.clock_anchor_rtt_ms) / 2 + 4;
+                            let max_dp = dl_l.saturating_mul(100 + max_drift_pct) / 100 + jitter_l;
+                            let min_dp = (dl_l.saturating_mul(100) / (100 + max_drift_pct))
+                                .saturating_sub(jitter_l);
+                            if dp_l > max_dp || dp_l < min_dp {
+                                drift_bad = true;
+                            }
+                            evaluated = true;
+                            if dl_l >= 1_500 {
+                                prog.clock_anchor_leader_ms = mid_ms;
+                                prog.clock_anchor_peer_ms = peer_clock_ms;
+                                prog.clock_anchor_rtt_ms = rtt;
+                            }
+                        }
+                    }
+
+                    if drift_bad {
+                        prog.reset_clock_health();
+                        prog.clock_anchor_leader_ms = mid_ms;
+                        prog.clock_anchor_peer_ms = peer_clock_ms;
+                        prog.clock_anchor_rtt_ms = rtt;
+                        prog.last_sample_leader_ms = mid_ms;
+                        prog.last_sample_peer_ms = peer_clock_ms;
+                        prog.last_sample_rtt_ms = rtt;
+                        clock_anomaly = true;
+                    } else if evaluated {
+                        prog.clock_calibrated = true;
+                        prog.clock_healthy = true;
+                        prog.clean_heartbeat_streak = prog.clean_heartbeat_streak.saturating_add(1);
+                    }
+                }
+            }
+            prog.last_peer_clock_ms = peer_clock_ms;
+        }
+
+        if clock_anomaly {
+            self.degrade_lease(now_ms, false);
+        }
+
         if success {
+            let Some(prog) = self.progress.get_mut(&from) else {
+                return;
+            };
             prog.snapshot_inflight = false;
             if match_index > prog.match_index {
                 prog.match_index = match_index;
@@ -1952,7 +2402,7 @@ impl RaftCore {
                 self.lead_transferee == Some(from) && prog.match_index >= self.log.last_index();
             let old_commit = self.commit_index;
             self.maybe_advance_commit_index(now_ms);
-            self.recompute_lease();
+            self.recompute_lease(now_ms);
             self.resolve_pending_reads();
             if self.role != Role::Leader {
                 return;
@@ -1975,9 +2425,10 @@ impl RaftCore {
                 self.notify_commit_to_idle_peers(now_ms);
             }
         } else {
-            // Fast log backtrack (Raft §5.3) with out-of-order rejection protection.
+            let Some(prog) = self.progress.get_mut(&from) else {
+                return;
+            };
             if conflict_index > 0 && conflict_index <= prog.match_index {
-                // Stale pipelined rejection behind already-confirmed match_index; ignore.
                 return;
             }
             let new_next = if conflict_term > 0 {
@@ -2030,16 +2481,17 @@ impl RaftCore {
         self.last_leader_contact_ms = now_ms;
 
         if last_included_index <= self.commit_index {
-            self.out_messages.push(OutboundMessage {
+            let resp = OutboundMessage {
                 to: leader_id,
                 msg: RaftMessage::InstallSnapshotResp {
                     term: self.current_term,
                     from: self.cfg.node_id,
                     success: true,
-                    match_index: self.commit_index,
+                    match_index: self.commit_index.min(self.persisted_index),
                     echo_send_ms: send_ms,
                 },
-            });
+            };
+            self.emit_or_defer_msg(resp);
             return;
         }
 
@@ -2072,7 +2524,11 @@ impl RaftCore {
         self.commit_index = last_included_index;
         self.last_delivered_commit = last_included_index;
         self.follower_leader_commit = self.follower_leader_commit.max(last_included_index);
-        self.persisted_index = self.persisted_index.max(last_included_index);
+        // Persistence Safety Invariant: do NOT bump `self.persisted_index` here!
+        // `take_ready()` records `persisted_log_index = self.log.last_index()` and
+        // `on_persisted()` advances `self.persisted_index` ONLY after `batch.snapshot`
+        // is durably synced to disk (prevents advertising an unpersisted snapshot index
+        // if a subsequent heartbeat arrives right before an ENOSPC/crash!).
         self.pending_entries
             .retain(|e| e.index > last_included_index);
         self.latest_snapshot = Some((last_included_index, last_included_term, data.clone()));
@@ -2124,7 +2580,7 @@ impl RaftCore {
             }
         }
         self.maybe_advance_commit_index(now_ms);
-        self.recompute_lease();
+        self.recompute_lease(now_ms);
         if self.role != Role::Leader {
             return;
         }
@@ -2298,19 +2754,63 @@ impl RaftCore {
         }
     }
 
-    fn recompute_lease(&mut self) {
+    fn degrade_lease(&mut self, now_ms: u64, reset_all_peers: bool) {
+        let was_degraded = now_ms < self.lease_degraded_until_ms;
+        self.lease_valid_until_ms = 0;
+        let cooldown = self
+            .cfg
+            .election_timeout_max_ms
+            .saturating_mul(2)
+            .max(1_000);
+        self.lease_degraded_until_ms = now_ms.saturating_add(cooldown);
+        if !was_degraded {
+            self.lease_degradations_total = self.lease_degradations_total.saturating_add(1);
+        }
+        if reset_all_peers {
+            let my_id = self.cfg.node_id;
+            for (&id, p) in &mut self.progress {
+                if id != my_id {
+                    p.reset_clock_health();
+                }
+            }
+        }
+    }
+
+    fn recompute_lease(&mut self, now_ms: u64) {
         if self.role != Role::Leader
             || !self.cfg.lease_read_enabled
             || self.term_lease_disabled
             || self.lead_transferee.is_some()
+            || now_ms < self.lease_degraded_until_ms
         {
             self.lease_valid_until_ms = 0;
             return;
         }
+        let my_id = self.cfg.node_id;
+        let require_streak = if self.lease_degradations_total > 0 {
+            3
+        } else {
+            1
+        };
         let mut acks: Vec<u64> = self
             .cluster_config
             .voters()
-            .map(|id| self.progress.get(&id).map_or(0, |p| p.last_ack_send_ms))
+            .map(|id| {
+                if id == my_id {
+                    self.progress.get(&id).map_or(0, |p| p.last_ack_send_ms)
+                } else {
+                    match self.progress.get(&id) {
+                        Some(p)
+                            if p.clock_calibrated
+                                && p.clock_healthy
+                                && p.clean_heartbeat_streak >= require_streak =>
+                        {
+                            p.last_ack_send_ms
+                        }
+                        _ => 0,
+                    }
+                }
+            })
             .collect();
         acks.sort_unstable_by(|a, b| b.cmp(a));
         let quorum_idx = self.voter_quorum().saturating_sub(1);
@@ -2446,6 +2946,14 @@ mod tests {
         }
 
         let leader_idx = nodes.iter().position(|n| n.is_leader()).expect("leader");
+        // Immediately after election (before 1 heartbeat interval calibrates peer clock rates),
+        // linearizable reads safely fall back to Batched ReadIndex; after 1 healthy heartbeat
+        // interval (~50ms), LeaseRead automatically activates!
+        now += 60;
+        for n in &mut nodes {
+            n.tick(now);
+        }
+        deliver_all(&mut nodes, now);
         assert!(nodes[leader_idx].has_valid_lease(now));
 
         // Linearizable LeaseRead succeeds in 0 RTT!
@@ -2737,5 +3245,221 @@ mod tests {
             nodes.iter().any(|n| n.node_id() != 4 && n.is_leader()),
             "remaining voters must elect a new leader after old leader self-removal"
         );
+    }
+
+    #[test]
+    fn test_adaptive_lease_read_degrades_on_clock_drift_and_recovers() {
+        let mut nodes = make_3node_cores();
+        let mut clocks = [0u64; 3];
+        // Elect a leader under healthy synchronized clocks.
+        for _ in 0..40 {
+            for c in &mut clocks {
+                *c += 25;
+            }
+            for (i, n) in nodes.iter_mut().enumerate() {
+                n.tick(clocks[i]);
+            }
+            deliver_all_skewed(&mut nodes, &clocks);
+            if nodes.iter().any(|n| n.is_leader()) {
+                break;
+            }
+        }
+        let leader_idx = nodes.iter().position(|n| n.is_leader()).expect("leader");
+
+        // Advance 2 healthy heartbeat intervals -> LeaseRead calibrates & activates.
+        for _ in 0..3 {
+            for c in &mut clocks {
+                *c += 55;
+            }
+            for (i, n) in nodes.iter_mut().enumerate() {
+                n.tick(clocks[i]);
+            }
+            deliver_all_skewed(&mut nodes, &clocks);
+        }
+        assert!(nodes[leader_idx].has_valid_lease(clocks[leader_idx]));
+        assert_eq!(nodes[leader_idx].lease_degradations_total(), 0);
+
+        // Now inject severe +40% clock drift on followers (1.4x speed vs leader 1.0x)!
+        for _ in 0..4 {
+            for (i, c) in clocks.iter_mut().enumerate() {
+                *c += if i == leader_idx { 50 } else { 70 };
+            }
+            for (i, n) in nodes.iter_mut().enumerate() {
+                n.tick(clocks[i]);
+            }
+            deliver_all_skewed(&mut nodes, &clocks);
+        }
+        assert!(
+            nodes[leader_idx].lease_degradations_total() >= 1,
+            "expected adaptive clock drift detector to trigger degradation"
+        );
+        assert!(
+            !nodes[leader_idx].has_valid_lease(clocks[leader_idx]),
+            "LeaseRead MUST be disabled during active >5% clock drift"
+        );
+        // Reads seamlessly degrade to Batched ReadIndex (0 errors!).
+        let dec = nodes[leader_idx]
+            .request_linearizable_read(clocks[leader_idx])
+            .expect("read must succeed via ReadIndex");
+        assert!(matches!(
+            dec,
+            LinearizableReadDecision::ReadIndexPending { .. }
+        ));
+
+        // Stabilize clocks back to 1.0x and advance past cooldown + clean streak -> auto-recover!
+        for _ in 0..35 {
+            for c in &mut clocks {
+                *c += 50;
+            }
+            for (i, n) in nodes.iter_mut().enumerate() {
+                n.tick(clocks[i]);
+            }
+            deliver_all_skewed(&mut nodes, &clocks);
+        }
+        assert!(
+            nodes[leader_idx].has_valid_lease(clocks[leader_idx]),
+            "LeaseRead should smoothly auto-recover after clocks stabilize"
+        );
+    }
+
+    fn deliver_all_skewed(nodes: &mut [RaftCore], clocks: &[u64]) {
+        let mut queue: VecDeque<OutboundMessage> = VecDeque::new();
+        for _ in 0..32 {
+            let mut progressed = false;
+            for (i, n) in nodes.iter_mut().enumerate() {
+                let ready = n.take_ready();
+                if let Some(batch) = ready.persist {
+                    n.on_persisted(batch.batch_id, clocks[i]);
+                    progressed = true;
+                }
+                for m in ready.messages {
+                    queue.push_back(m);
+                    progressed = true;
+                }
+            }
+            while let Some(om) = queue.pop_front() {
+                if let Some(idx) = nodes.iter().position(|n| n.node_id() == om.to) {
+                    nodes[idx].step(om.msg, clocks[idx]);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn test_raft_log_byte_tracking_eviction_and_wal_pread_hydration() {
+        struct MockWalReader(FxHashMap<LogIndex, Bytes>);
+        impl LogPayloadReader for MockWalReader {
+            fn read_entry_data(&self, index: LogIndex) -> Option<Bytes> {
+                self.0.get(&index).cloned()
+            }
+        }
+
+        let mut log = RaftLog::default();
+        let mut map = FxHashMap::default();
+        for idx in 1..=20u64 {
+            let payload = Bytes::from(vec![idx as u8; 4096]);
+            map.insert(idx, payload.clone());
+            log.append(LogEntry {
+                index: idx,
+                term: 1,
+                entry_type: EntryType::Normal,
+                propose_id: None,
+                data: payload,
+            });
+        }
+        assert!(log.total_bytes() >= 20 * 4096);
+        assert_eq!(log.in_memory_bytes(), log.total_bytes());
+
+        log.set_payload_reader(Arc::new(MockWalReader(map)));
+        let freed = log.evict_persisted_payloads(15, 24 * 1024);
+        assert!(freed >= 10 * 4096);
+        assert!(log.in_memory_bytes() <= 32 * 1024);
+        assert!(log.total_bytes() >= 20 * 4096);
+
+        // Transparent hydration on `entry_at` and `slice` for evicted indices!
+        let e3 = log.entry_at(3).expect("hydrated entry 3");
+        assert_eq!(e3.data, Bytes::from(vec![3u8; 4096]));
+        let sl = log.slice(1, 100 * 1024);
+        assert_eq!(sl.len(), 20);
+        assert_eq!(sl[0].data, Bytes::from(vec![1u8; 4096]));
+        assert_eq!(sl[19].data, Bytes::from(vec![20u8; 4096]));
+    }
+
+    #[test]
+    fn test_peer_handshake_negotiation_and_stream_chunk_wire_roundtrip() {
+        use crate::wire::{
+            negotiate_handshake, PeerHandshake, PEER_FEAT_ALL, PEER_FEAT_STREAM_SNAPSHOT,
+        };
+
+        let h1 = PeerHandshake::current(1, 0x1234);
+        let enc = h1.encode();
+        let dec = PeerHandshake::decode(&enc).expect("decode handshake");
+        assert_eq!(h1, dec);
+
+        let h2 = PeerHandshake::current(2, 0x1234);
+        let caps = negotiate_handshake(h1, h2).expect("negotiate");
+        assert_eq!(caps.version, 2);
+        assert_eq!(caps.features, PEER_FEAT_ALL);
+        assert!(caps.supports_stream_snapshot());
+
+        // Cluster ID mismatch must fail!
+        let h_bad = PeerHandshake::current(3, 0x9999);
+        assert!(negotiate_handshake(h1, h_bad).is_err());
+
+        // Chunked InstallSnapshot wire roundtrip.
+        let req = RaftMessage::InstallSnapshotChunkReq {
+            term: 7,
+            leader_id: 1,
+            snapshot_id: 42,
+            last_included_index: 999,
+            last_included_term: 6,
+            offset: 131_072,
+            data: Bytes::from_static(b"chunk-payload"),
+            done: false,
+            send_ms: 12345,
+        };
+        let mut buf = BytesMut::new();
+        encode_message(&req, &mut buf);
+        assert_eq!(decode_message(buf.freeze()).expect("dec req"), req);
+
+        let resp = RaftMessage::InstallSnapshotChunkResp {
+            term: 7,
+            from: 2,
+            snapshot_id: 42,
+            accepted: true,
+            next_offset: 131_085,
+            done: false,
+            match_index: 0,
+            echo_send_ms: 12345,
+        };
+        let mut buf2 = BytesMut::new();
+        encode_message(&resp, &mut buf2);
+        assert_eq!(decode_message(buf2.freeze()).expect("dec resp"), resp);
+        assert_ne!(PEER_FEAT_STREAM_SNAPSHOT, 0);
+    }
+
+    #[test]
+    fn test_best_transfer_target_prefers_healthiest_up_to_date_voter() {
+        let mut nodes = make_3node_cores();
+        let mut now = 0u64;
+        for _ in 0..40 {
+            now += 25;
+            for n in &mut nodes {
+                n.tick(now);
+            }
+            deliver_all(&mut nodes, now);
+            if nodes.iter().any(|n| n.is_leader()) {
+                break;
+            }
+        }
+        let leader_idx = nodes.iter().position(|n| n.is_leader()).expect("leader");
+        let target = nodes[leader_idx]
+            .best_transfer_target(now)
+            .expect("must pick a healthy voter follower");
+        assert_ne!(target, nodes[leader_idx].node_id());
     }
 }

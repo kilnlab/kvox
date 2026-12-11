@@ -1,7 +1,7 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Take, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
@@ -12,6 +12,10 @@ use crate::pacer::{write_rate_limited, IoPacer};
 const SNAP_MAGIC: [u8; 4] = *b"RSNP";
 const SNAP_VERSION_V1: u32 = 1;
 const SNAP_VERSION_V2: u32 = 2;
+const SNAP_VERSION_V3: u32 = 3;
+
+const V3_HEADER_LEN: usize = 33; // magic(4) + ver(4) + kind(1) + base_index(8) + last_index(8) + last_term(8)
+const V3_FOOTER_LEN: usize = 12; // payload_len(8) + crc32c(4)
 
 /// Default rate cap for background snapshot writes (24 MiB/s) so background flushes
 /// never saturate NVMe write queues or inflate foreground WAL `F_FULLFSYNC` p999 latency.
@@ -56,8 +60,134 @@ impl Snapshot {
     }
 }
 
+/// Verified on-disk snapshot file metadata supporting O(64 KiB) streaming payload reads
+/// (without loading the entire snapshot into heap RAM).
+#[derive(Debug, Clone)]
+pub struct VerifiedSnapshotFile {
+    pub path: PathBuf,
+    pub last_index: u64,
+    pub last_term: u64,
+    pub kind: SnapshotKind,
+    pub base_index: u64,
+    pub payload_offset: u64,
+    pub payload_len: u64,
+}
+
+impl VerifiedSnapshotFile {
+    /// Opens a buffered `Read` positioned strictly over `[payload_offset .. payload_offset + payload_len)`.
+    pub fn open_payload_reader(&self) -> Result<Take<BufReader<File>>> {
+        let mut f = File::open(&self.path)?;
+        f.seek(SeekFrom::Start(self.payload_offset))?;
+        Ok(BufReader::with_capacity(SNAP_CHUNK_BYTES, f).take(self.payload_len))
+    }
+}
+
+/// Fixed-64 KiB streaming writer with incremental CRC32C and token-bucket rate pacing.
+pub struct StreamingSnapshotWriter<'a> {
+    file: File,
+    buf: Vec<u8>,
+    hasher: crc32fast::Hasher,
+    payload_bytes: u64,
+    rate_bytes_per_sec: u64,
+    pacer: Option<&'a IoPacer>,
+    start: Instant,
+    paced_bytes: u64,
+}
+
+impl<'a> StreamingSnapshotWriter<'a> {
+    fn new(
+        mut file: File,
+        header: &[u8],
+        rate_bytes_per_sec: u64,
+        pacer: Option<&'a IoPacer>,
+    ) -> io::Result<Self> {
+        let _ = set_nocache(&file, true);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(header);
+        file.write_all(header)?;
+        Ok(Self {
+            file,
+            buf: Vec::with_capacity(SNAP_CHUNK_BYTES),
+            hasher,
+            payload_bytes: 0,
+            rate_bytes_per_sec,
+            pacer,
+            start: Instant::now(),
+            paced_bytes: 0,
+        })
+    }
+
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(p) = self.pacer {
+            p.wait_for_wal_gap(Duration::from_millis(8));
+        }
+        self.file.write_all(&self.buf)?;
+        let n = self.buf.len() as u64;
+        self.paced_bytes = self.paced_bytes.saturating_add(n);
+        self.buf.clear();
+
+        if self.rate_bytes_per_sec > 0 {
+            let expected_us = self.paced_bytes.saturating_mul(1_000_000) / self.rate_bytes_per_sec;
+            let actual_us = self.start.elapsed().as_micros() as u64;
+            if expected_us > actual_us {
+                let sleep_us = (expected_us - actual_us).min(20_000);
+                std::thread::sleep(Duration::from_micros(sleep_us));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, sync_mode: SyncMode) -> io::Result<u64> {
+        self.flush_buf()?;
+        let len_bytes = self.payload_bytes.to_le_bytes();
+        self.hasher.update(&len_bytes);
+        let crc = self.hasher.finalize();
+        self.file.write_all(&len_bytes)?;
+        self.file.write_all(&crc.to_le_bytes())?;
+        if let Some(p) = self.pacer {
+            if p.is_wal_busy(20_000) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            p.wait_for_background_sync_slot(Duration::from_millis(25));
+        }
+        sync_file(&self.file, sync_mode)?;
+        let _ = set_nocache(&self.file, true);
+        Ok(self.payload_bytes)
+    }
+}
+
+impl Write for StreamingSnapshotWriter<'_> {
+    fn write(&mut self, mut src: &[u8]) -> io::Result<usize> {
+        let total = src.len();
+        self.hasher.update(src);
+        self.payload_bytes = self.payload_bytes.saturating_add(total as u64);
+
+        while !src.is_empty() {
+            let space = SNAP_CHUNK_BYTES.saturating_sub(self.buf.len());
+            if space == 0 {
+                self.flush_buf()?;
+                continue;
+            }
+            let take = space.min(src.len());
+            self.buf.extend_from_slice(&src[..take]);
+            src = &src[take..];
+            if self.buf.len() >= SNAP_CHUNK_BYTES {
+                self.flush_buf()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buf()
+    }
+}
+
 /// Durable atomic CRC32C-verified snapshot store supporting both full checkpoints and
-/// incremental delta chains with rate-limited `F_NOCACHE` background flushing.
+/// incremental delta chains with rate-limited `F_NOCACHE` background streaming I/O.
 #[derive(Debug, Clone)]
 pub struct SnapshotStore {
     dir: PathBuf,
@@ -77,8 +207,70 @@ impl SnapshotStore {
         })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn save(&self, snap: &Snapshot) -> Result<PathBuf> {
         self.save_paced(snap, 0, None)
+    }
+
+    /// Streams a V3 snapshot directly to disk using a fixed 64 KiB buffer and incremental
+    /// CRC32C without ever staging the full snapshot in heap RAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_streaming_paced<F, T>(
+        &self,
+        kind: SnapshotKind,
+        base_index: u64,
+        last_index: u64,
+        last_term: u64,
+        rate_bytes_per_sec: u64,
+        pacer: Option<&IoPacer>,
+        write_payload: F,
+    ) -> Result<(PathBuf, T)>
+    where
+        F: FnOnce(&mut StreamingSnapshotWriter<'_>) -> Result<T>,
+    {
+        let final_name = snapshot_filename(kind, base_index, last_index, last_term);
+        let tmp_path = self.dir.join(format!("{final_name}.tmp"));
+        let final_path = self.dir.join(&final_name);
+
+        let mut header = [0u8; V3_HEADER_LEN];
+        header[0..4].copy_from_slice(&SNAP_MAGIC);
+        header[4..8].copy_from_slice(&SNAP_VERSION_V3.to_le_bytes());
+        header[8] = kind as u8;
+        header[9..17].copy_from_slice(&base_index.to_le_bytes());
+        header[17..25].copy_from_slice(&last_index.to_le_bytes());
+        header[25..33].copy_from_slice(&last_term.to_le_bytes());
+
+        let out = {
+            let f = File::create(&tmp_path)?;
+            let mut writer = StreamingSnapshotWriter::new(f, &header, rate_bytes_per_sec, pacer)?;
+            let res = match write_payload(&mut writer) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(writer);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = writer.finish(self.sync_mode) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(StorageError::Io(e));
+            }
+            res
+        };
+
+        fs::rename(&tmp_path, &final_path)?;
+        if let Some(p) = pacer {
+            if p.is_wal_busy(20_000) {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            p.wait_for_background_sync_slot(Duration::from_millis(25));
+        }
+        sync_dir(&self.dir, self.sync_mode)?;
+        self.prune_old()?;
+        Ok((final_path, out))
     }
 
     /// Saves a snapshot with `F_NOCACHE`, chunked byte-rate limiting, and WAL-gap pacing
@@ -89,17 +281,8 @@ impl SnapshotStore {
         rate_bytes_per_sec: u64,
         pacer: Option<&IoPacer>,
     ) -> Result<PathBuf> {
-        let final_name = match snap.kind {
-            SnapshotKind::Full => {
-                format!("snap-{:020}-{:020}.bin", snap.last_index, snap.last_term)
-            }
-            SnapshotKind::Delta => {
-                format!(
-                    "delta-{:020}-{:020}-{:020}.bin",
-                    snap.base_index, snap.last_index, snap.last_term
-                )
-            }
-        };
+        let final_name =
+            snapshot_filename(snap.kind, snap.base_index, snap.last_index, snap.last_term);
         let tmp_path = self.dir.join(format!("{final_name}.tmp"));
         let final_path = self.dir.join(&final_name);
 
@@ -132,15 +315,12 @@ impl SnapshotStore {
             )?;
             f.write_all(&crc.to_le_bytes())?;
             if let Some(p) = pacer {
-                // Space out background `F_FULLFSYNC` barriers when foreground WAL is busy so
-                // `cold.sync()` and `snap.tmp` never stack back-to-back NVMe cache flushes!
                 if p.is_wal_busy(20_000) {
                     std::thread::sleep(Duration::from_millis(30));
                 }
                 p.wait_for_background_sync_slot(Duration::from_millis(25));
             }
             sync_file(&f, self.sync_mode)?;
-            // On Linux, `POSIX_FADV_DONTNEED` evicts clean pages after sync; on macOS this is a no-op.
             let _ = set_nocache(&f, true);
         }
 
@@ -156,20 +336,18 @@ impl SnapshotStore {
         Ok(final_path)
     }
 
-    /// Loads the latest readable full base snapshot plus all readable incremental deltas
-    /// chained on top of it (sorted ascending by `last_index`).
-    ///
-    /// Finalized snapshots are written via `F_FULLFSYNC` + atomic `rename()`, so any CRC32C
-    /// or structural mismatch on a finalized base or delta file indicates silent disk bit-rot
-    /// and returns an error refusing startup rather than silently losing committed state.
-    pub fn load_latest_chain(&self) -> Result<Option<(Snapshot, Vec<Snapshot>)>> {
+    /// Streaming CRC32C verification of the latest full base snapshot + chained deltas
+    /// using O(64 KiB) RAM (works transparently across V1, V2, and streaming V3 files).
+    pub fn open_latest_chain_streaming(
+        &self,
+    ) -> Result<Option<(VerifiedSnapshotFile, Vec<VerifiedSnapshotFile>)>> {
         let (mut fulls, deltas) = self.list_all_snapshots()?;
         fulls.sort_by_key(|b| std::cmp::Reverse(b.0));
 
         let Some((_idx, path)) = fulls.into_iter().next() else {
             return Ok(None);
         };
-        let base = read_snapshot(&path)?;
+        let base = verify_snapshot_streaming(&path)?;
         if base.kind != SnapshotKind::Full {
             return Err(StorageError::InvalidSnapshot(format!(
                 "expected Full snapshot at {}, got {:?}",
@@ -188,7 +366,7 @@ impl SnapshotStore {
 
         let mut chain = Vec::with_capacity(matching_deltas.len());
         for (_didx, dpath) in matching_deltas {
-            let d = read_snapshot(&dpath)?;
+            let d = verify_snapshot_streaming(&dpath)?;
             if d.kind != SnapshotKind::Delta || d.base_index != base.last_index {
                 return Err(StorageError::InvalidSnapshot(format!(
                     "delta snapshot header mismatch at {}",
@@ -198,6 +376,20 @@ impl SnapshotStore {
             chain.push(d);
         }
         Ok(Some((base, chain)))
+    }
+
+    /// Loads the latest readable full base snapshot plus all readable incremental deltas
+    /// chained on top of it (sorted ascending by `last_index`).
+    pub fn load_latest_chain(&self) -> Result<Option<(Snapshot, Vec<Snapshot>)>> {
+        let Some((base_f, delta_fs)) = self.open_latest_chain_streaming()? else {
+            return Ok(None);
+        };
+        let base = materialize_verified(&base_f)?;
+        let mut deltas = Vec::with_capacity(delta_fs.len());
+        for df in &delta_fs {
+            deltas.push(materialize_verified(df)?);
+        }
+        Ok(Some((base, deltas)))
     }
 
     /// Loads the latest readable full snapshot (backwards-compatible helper).
@@ -271,6 +463,20 @@ impl SnapshotStore {
     }
 }
 
+fn snapshot_filename(
+    kind: SnapshotKind,
+    base_index: u64,
+    last_index: u64,
+    last_term: u64,
+) -> String {
+    match kind {
+        SnapshotKind::Full => format!("snap-{last_index:020}-{last_term:020}.bin"),
+        SnapshotKind::Delta => {
+            format!("delta-{base_index:020}-{last_index:020}-{last_term:020}.bin")
+        }
+    }
+}
+
 fn cleanup_tmp_files(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -283,44 +489,70 @@ fn cleanup_tmp_files(dir: &Path) {
     }
 }
 
-fn read_snapshot(path: &Path) -> Result<Snapshot> {
-    let mut raw = Vec::new();
-    File::open(path)?.read_to_end(&mut raw)?;
-    if raw.len() < 36 {
+fn materialize_verified(vf: &VerifiedSnapshotFile) -> Result<Snapshot> {
+    let mut reader = vf.open_payload_reader()?;
+    let mut data = Vec::with_capacity(vf.payload_len as usize);
+    reader.read_to_end(&mut data)?;
+    Ok(Snapshot {
+        last_index: vf.last_index,
+        last_term: vf.last_term,
+        kind: vf.kind,
+        base_index: vf.base_index,
+        data: Bytes::from(data),
+    })
+}
+
+/// Verifies a V1, V2, or V3 snapshot file in O(64 KiB) streaming RAM.
+pub fn verify_snapshot_streaming(path: &Path) -> Result<VerifiedSnapshotFile> {
+    let f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    if file_len < 36 {
         return Err(StorageError::InvalidSnapshot("file too short".into()));
     }
-    if raw[0..4] != SNAP_MAGIC {
+    let mut reader = BufReader::with_capacity(SNAP_CHUNK_BYTES, f);
+    let mut prefix = [0u8; 8];
+    reader.read_exact(&mut prefix)?;
+    if prefix[0..4] != SNAP_MAGIC {
         return Err(StorageError::InvalidSnapshot("bad magic".into()));
     }
-    let version = u32::from_le_bytes(raw[4..8].try_into().unwrap_or([0; 4]));
+    let version = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
+
     match version {
         SNAP_VERSION_V1 => {
-            let last_index = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
-            let last_term = u64::from_le_bytes(raw[16..24].try_into().unwrap_or([0; 8]));
-            let payload_len = u64::from_le_bytes(raw[24..32].try_into().unwrap_or([0; 8])) as usize;
-            if 32 + payload_len + 4 != raw.len() {
+            let mut rest_hdr = [0u8; 24];
+            reader.read_exact(&mut rest_hdr)?;
+            let last_index = u64::from_le_bytes(rest_hdr[0..8].try_into().unwrap_or([0; 8]));
+            let last_term = u64::from_le_bytes(rest_hdr[8..16].try_into().unwrap_or([0; 8]));
+            let payload_len = u64::from_le_bytes(rest_hdr[16..24].try_into().unwrap_or([0; 8]));
+            if 32u64.saturating_add(payload_len).saturating_add(4) != file_len {
                 return Err(StorageError::InvalidSnapshot("v1 length mismatch".into()));
             }
-            let stored_crc = u32::from_le_bytes(
-                raw[32 + payload_len..36 + payload_len]
-                    .try_into()
-                    .unwrap_or([0; 4]),
-            );
-            let computed_crc = crc32fast::hash(&raw[..32 + payload_len]);
-            if stored_crc != computed_crc {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&prefix);
+            hasher.update(&rest_hdr);
+            stream_hash_exact(&mut reader, payload_len, &mut hasher)?;
+            let mut crc_buf = [0u8; 4];
+            reader.read_exact(&mut crc_buf)?;
+            if u32::from_le_bytes(crc_buf) != hasher.finalize() {
                 return Err(StorageError::InvalidSnapshot("crc32c mismatch".into()));
             }
-            Ok(Snapshot::full(
+            Ok(VerifiedSnapshotFile {
+                path: path.to_path_buf(),
                 last_index,
                 last_term,
-                Bytes::copy_from_slice(&raw[32..32 + payload_len]),
-            ))
+                kind: SnapshotKind::Full,
+                base_index: 0,
+                payload_offset: 32,
+                payload_len,
+            })
         }
         SNAP_VERSION_V2 => {
-            if raw.len() < 45 {
+            if file_len < 45 {
                 return Err(StorageError::InvalidSnapshot("v2 file too short".into()));
             }
-            let kind = match raw[8] {
+            let mut rest_hdr = [0u8; 33];
+            reader.read_exact(&mut rest_hdr)?;
+            let kind = match rest_hdr[0] {
                 1 => SnapshotKind::Full,
                 2 => SnapshotKind::Delta,
                 other => {
@@ -329,34 +561,97 @@ fn read_snapshot(path: &Path) -> Result<Snapshot> {
                     )))
                 }
             };
-            let base_index = u64::from_le_bytes(raw[9..17].try_into().unwrap_or([0; 8]));
-            let last_index = u64::from_le_bytes(raw[17..25].try_into().unwrap_or([0; 8]));
-            let last_term = u64::from_le_bytes(raw[25..33].try_into().unwrap_or([0; 8]));
-            let payload_len = u64::from_le_bytes(raw[33..41].try_into().unwrap_or([0; 8])) as usize;
-            if 41 + payload_len + 4 != raw.len() {
+            let base_index = u64::from_le_bytes(rest_hdr[1..9].try_into().unwrap_or([0; 8]));
+            let last_index = u64::from_le_bytes(rest_hdr[9..17].try_into().unwrap_or([0; 8]));
+            let last_term = u64::from_le_bytes(rest_hdr[17..25].try_into().unwrap_or([0; 8]));
+            let payload_len = u64::from_le_bytes(rest_hdr[25..33].try_into().unwrap_or([0; 8]));
+            if 41u64.saturating_add(payload_len).saturating_add(4) != file_len {
                 return Err(StorageError::InvalidSnapshot("v2 length mismatch".into()));
             }
-            let stored_crc = u32::from_le_bytes(
-                raw[41 + payload_len..45 + payload_len]
-                    .try_into()
-                    .unwrap_or([0; 4]),
-            );
-            let computed_crc = crc32fast::hash(&raw[..41 + payload_len]);
-            if stored_crc != computed_crc {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&prefix);
+            hasher.update(&rest_hdr);
+            stream_hash_exact(&mut reader, payload_len, &mut hasher)?;
+            let mut crc_buf = [0u8; 4];
+            reader.read_exact(&mut crc_buf)?;
+            if u32::from_le_bytes(crc_buf) != hasher.finalize() {
                 return Err(StorageError::InvalidSnapshot("crc32c mismatch".into()));
             }
-            Ok(Snapshot {
+            Ok(VerifiedSnapshotFile {
+                path: path.to_path_buf(),
                 last_index,
                 last_term,
                 kind,
                 base_index,
-                data: Bytes::copy_from_slice(&raw[41..41 + payload_len]),
+                payload_offset: 41,
+                payload_len,
+            })
+        }
+        SNAP_VERSION_V3 => {
+            let min_len = (V3_HEADER_LEN + V3_FOOTER_LEN) as u64;
+            if file_len < min_len {
+                return Err(StorageError::InvalidSnapshot("v3 file too short".into()));
+            }
+            let mut rest_hdr = [0u8; V3_HEADER_LEN - 8];
+            reader.read_exact(&mut rest_hdr)?;
+            let kind = match rest_hdr[0] {
+                1 => SnapshotKind::Full,
+                2 => SnapshotKind::Delta,
+                other => {
+                    return Err(StorageError::InvalidSnapshot(format!(
+                        "unknown snapshot kind {other}"
+                    )))
+                }
+            };
+            let base_index = u64::from_le_bytes(rest_hdr[1..9].try_into().unwrap_or([0; 8]));
+            let last_index = u64::from_le_bytes(rest_hdr[9..17].try_into().unwrap_or([0; 8]));
+            let last_term = u64::from_le_bytes(rest_hdr[17..25].try_into().unwrap_or([0; 8]));
+            let expected_payload_len = file_len - min_len;
+
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&prefix);
+            hasher.update(&rest_hdr);
+            stream_hash_exact(&mut reader, expected_payload_len, &mut hasher)?;
+            let mut footer = [0u8; V3_FOOTER_LEN];
+            reader.read_exact(&mut footer)?;
+            let stored_len = u64::from_le_bytes(footer[0..8].try_into().unwrap_or([0; 8]));
+            if stored_len != expected_payload_len {
+                return Err(StorageError::InvalidSnapshot("v3 length mismatch".into()));
+            }
+            hasher.update(&footer[0..8]);
+            let stored_crc = u32::from_le_bytes([footer[8], footer[9], footer[10], footer[11]]);
+            if stored_crc != hasher.finalize() {
+                return Err(StorageError::InvalidSnapshot("crc32c mismatch".into()));
+            }
+            Ok(VerifiedSnapshotFile {
+                path: path.to_path_buf(),
+                last_index,
+                last_term,
+                kind,
+                base_index,
+                payload_offset: V3_HEADER_LEN as u64,
+                payload_len: stored_len,
             })
         }
         other => Err(StorageError::InvalidSnapshot(format!(
             "unsupported version {other}"
         ))),
     }
+}
+
+fn stream_hash_exact<R: Read>(
+    reader: &mut R,
+    mut rem: u64,
+    hasher: &mut crc32fast::Hasher,
+) -> Result<()> {
+    let mut buf = [0u8; SNAP_CHUNK_BYTES];
+    while rem > 0 {
+        let want = (rem as usize).min(buf.len());
+        reader.read_exact(&mut buf[..want])?;
+        hasher.update(&buf[..want]);
+        rem -= want as u64;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -422,5 +717,55 @@ mod tests {
             ),
             "bit-rot in finalized delta snapshot must fail startup"
         );
+    }
+
+    #[test]
+    fn test_streaming_v3_snapshot_roundtrip_and_bitrot() {
+        let dir = tempdir().expect("tempdir");
+        let store = SnapshotStore::open(dir.path(), SyncMode::Fsync).expect("open");
+        let payload = vec![0x5Au8; 200 * 1024]; // 200 KiB > 64 KiB chunk size
+
+        let (path, ()) = store
+            .save_streaming_paced(
+                SnapshotKind::Full,
+                0,
+                100,
+                5,
+                DEFAULT_SNAP_RATE_BYTES_PER_SEC,
+                None,
+                |w| {
+                    for chunk in payload.chunks(13_337) {
+                        w.write_all(chunk)?;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("save v3 streaming");
+
+        let (base_f, deltas) = store
+            .open_latest_chain_streaming()
+            .expect("open streaming")
+            .expect("some");
+        assert!(deltas.is_empty());
+        assert_eq!(base_f.last_index, 100);
+        assert_eq!(base_f.last_term, 5);
+        assert_eq!(base_f.payload_len, payload.len() as u64);
+
+        let mut got = Vec::new();
+        base_f
+            .open_payload_reader()
+            .expect("reader")
+            .read_to_end(&mut got)
+            .expect("read");
+        assert_eq!(got, payload);
+
+        // Flip 1 bit -> must fail CRC32C check!
+        let mut raw = fs::read(&path).expect("read");
+        raw[100_000] ^= 0x08;
+        fs::write(&path, raw).expect("corrupt");
+        assert!(matches!(
+            store.open_latest_chain_streaming(),
+            Err(StorageError::InvalidSnapshot(_))
+        ));
     }
 }

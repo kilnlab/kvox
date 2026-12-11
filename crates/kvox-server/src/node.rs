@@ -1,36 +1,73 @@
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use kvox_consensus::{
-    decode_snapshot_envelope_v2, encode_snapshot_envelope_v2, Clock, ClusterConfig, ConfChange,
+    decode_snapshot_envelope_v2, encode_snapshot_envelope_v2, read_snapshot_envelope_v2_header,
+    write_snapshot_envelope_v2_header, ChunkInstallAction, Clock, ClusterConfig, ConfChange,
     ConsensusError, CurpFastAck, CurpProposeOutcome, EntryType, HardState, KeySpan,
-    LinearizableReadDecision, LogEntry, LogIndex, MemberInfo, NodeId, PersistBatch, ProposeId,
-    RaftConfig, RaftCore, RaftMessage, Role, SpecEntry, SystemClock,
+    LinearizableReadDecision, LogEntry, LogIndex, LogPayloadReader, MemberInfo, NodeId,
+    OutboundMessage, PersistBatch, ProposeId, RaftConfig, RaftCore, RaftMessage, Role, SpecEntry,
+    SystemClock,
 };
 use kvox_mvcc::{
     AlarmAction, AlarmType, CommandResult, KeyRange, MvccConfig, MvccError, MvccStore, RangeCmd,
     RangeOutput, StateMachineCommand, StoredKv, TxnCmd, TxnOutput,
 };
 use kvox_storage::{
-    ColdLogConfig, DiskColdLog, GroupCommitWal, IoPacer, Snapshot, SnapshotStore, WalConfig,
-    WalCurpSpec, WalEntry, WalHardState, WalMetrics, WalRecord,
+    current_rss_bytes, ColdLogConfig, DiskColdLog, GroupCommitWal, IoPacer, Snapshot, SnapshotKind,
+    SnapshotStore, WalConfig, WalCurpSpec, WalEntry, WalEntryReader, WalHardState, WalMetrics,
+    WalRecord,
 };
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::transport::{Channel, Endpoint};
 
-use crate::config::{PeerSpec, ServerConfig};
+use crate::config::{AutoCompactionRetention, PeerSpec, ServerConfig};
 use crate::lease::LeaseTracker;
 use crate::metrics::ServerMetrics;
 use crate::peer::PeerTransport;
+use crate::resource::{DiskSpaceGuard, InFlightByteLimiter};
 use crate::tls::{ReloadableTlsAcceptor, ReloadableTlsConnector};
 use crate::watch::WatchHub;
+
+const STREAM_SNAP_CHUNK_BYTES: usize = 128 * 1024;
+const INBOUND_CHAN_CAP: usize = 2048;
+const PROPOSAL_CHAN_CAP: usize = 4096;
+const READ_CHAN_CAP: usize = 4096;
+const CURP_CHAN_CAP: usize = 2048;
+const CLUSTER_OP_CHAN_CAP: usize = 256;
+const DEFRAG_CHAN_CAP: usize = 16;
+const PERSIST_CHAN_CAP: usize = 512;
+
+/// Bridges `kvox_storage::WalEntryReader` (positional `pread`) to `kvox_consensus::LogPayloadReader`,
+/// stripping the 1B/17B `encode_wal_entry` prefix so `RaftLog` can evict cold persisted payloads.
+struct WalLogPayloadReader {
+    inner: WalEntryReader,
+}
+
+impl LogPayloadReader for WalLogPayloadReader {
+    fn read_entry_data(&self, index: LogIndex) -> Option<Bytes> {
+        let raw = self.inner.read_entry_data(index)?;
+        Some(
+            decode_wal_entry(WalEntry {
+                index,
+                term: 0,
+                data: raw,
+            })
+            .data,
+        )
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum NodeError {
@@ -54,6 +91,9 @@ pub enum NodeError {
 
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+
+    #[error("resource exhausted: {0}")]
+    ResourceExhausted(String),
 }
 
 pub type NodeResult<T> = std::result::Result<T, NodeError>;
@@ -85,7 +125,7 @@ pub enum DirectProposalReply {
     Oneshot(oneshot::Sender<NodeResult<CommandResult>>),
     Callback {
         stream_id: u32,
-        tx: mpsc::UnboundedSender<(u32, u64, NodeResult<CommandResult>)>,
+        tx: mpsc::Sender<(u32, u64, NodeResult<CommandResult>)>,
     },
 }
 
@@ -96,7 +136,7 @@ impl DirectProposalReply {
                 let _ = tx.send(res);
             }
             Self::Callback { stream_id, tx } => {
-                let _ = tx.send((stream_id, term, res));
+                let _ = tx.try_send((stream_id, term, res));
             }
         }
     }
@@ -160,6 +200,10 @@ enum ClusterOpReq {
         target_id: NodeId,
         reply: oneshot::Sender<NodeResult<()>>,
     },
+    /// Automatic graceful leadership handoff on `SIGTERM`/`SIGINT` before node exit.
+    GracefulTransfer {
+        reply: oneshot::Sender<NodeResult<()>>,
+    },
 }
 
 enum PendingConfReply {
@@ -199,15 +243,18 @@ pub struct KvoxNode {
     pub metrics: Arc<ServerMetrics>,
     pub wal_metrics: Arc<WalMetrics>,
     pub shared: Arc<SharedRaftState>,
+    pub disk_guard: Arc<DiskSpaceGuard>,
+    pub inflight_limiter: Arc<InFlightByteLimiter>,
+    pub draining: AtomicBool,
     pub cluster_config: RwLock<ClusterConfig>,
     pub peer_tls_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
     pub peer_tls_connector: Option<Arc<ReloadableTlsConnector>>,
 
-    proposal_tx: mpsc::UnboundedSender<ProposalReq>,
-    read_tx: mpsc::UnboundedSender<ReadIndexReq>,
-    curp_tx: mpsc::UnboundedSender<CurpReq>,
-    cluster_op_tx: mpsc::UnboundedSender<ClusterOpReq>,
-    defrag_snap_tx: mpsc::UnboundedSender<oneshot::Sender<NodeResult<()>>>,
+    proposal_tx: mpsc::Sender<ProposalReq>,
+    read_tx: mpsc::Sender<ReadIndexReq>,
+    curp_tx: mpsc::Sender<CurpReq>,
+    cluster_op_tx: mpsc::Sender<ClusterOpReq>,
+    defrag_snap_tx: mpsc::Sender<oneshot::Sender<NodeResult<()>>>,
     applied_rx: watch::Receiver<LogIndex>,
     next_lease_id: AtomicI64,
     peer_channels: RwLock<FxHashMap<NodeId, Channel>>,
@@ -229,7 +276,12 @@ impl KvoxNode {
         let clock = Arc::new(SystemClock::new());
         let lease_tracker = Arc::new(LeaseTracker::new());
         let metrics = Arc::new(ServerMetrics::default());
-        let watch_hub = Arc::new(WatchHub::with_metrics(Arc::clone(&metrics)));
+        let watch_hub = Arc::new(WatchHub::with_metrics_and_limit(
+            Arc::clone(&metrics),
+            cfg.max_watchers_global,
+        ));
+
+        let disk_guard = Arc::new(DiskSpaceGuard::init(&cfg.data_dir, cfg.disk_min_free_bytes));
 
         let wal_dir = cfg.data_dir.join("wal");
         let snap_dir = cfg.data_dir.join("snap");
@@ -244,30 +296,61 @@ impl KvoxNode {
         cold_cfg.cache_bytes = cfg.cold_cache_bytes;
         cold_cfg.pacer = Some(Arc::clone(&pacer));
         let cold_log = Arc::new(DiskColdLog::open(cold_cfg)?);
-        let mvcc = Arc::new(MvccStore::with_cold_backend(
-            cold_log,
-            MvccConfig::default(),
-        ));
+
+        let mvcc_cfg = MvccConfig {
+            memory_budget_bytes: cfg.memory_budget_bytes,
+            max_range_response_bytes: cfg.max_range_response_bytes,
+            ..MvccConfig::default()
+        };
+        let mvcc = Arc::new(MvccStore::with_cold_backend(cold_log, mvcc_cfg));
+        let inflight_limiter = Arc::new(InFlightByteLimiter::new(mvcc.memory_budget_bytes()));
+        metrics
+            .memory_budget_bytes
+            .store(mvcc.memory_budget_bytes() as u64, Ordering::Relaxed);
+        metrics
+            .disk_min_free_bytes
+            .store(disk_guard.min_free_bytes(), Ordering::Relaxed);
 
         let snap_store = SnapshotStore::open(snap_dir, cfg.wal_sync_mode)?;
-        let snap_chain = snap_store.load_latest_chain()?;
+        let snap_chain = snap_store.open_latest_chain_streaming()?;
 
         let (wal, recovery) = GroupCommitWal::open(wal_cfg)?;
         let wal_metrics = wal.metrics();
+        let wal_entry_reader = wal.entry_reader();
 
+        // Streaming startup recovery: restore base snapshot directly from file in O(64 KiB) RAM!
         let mut initial_snapshot: Option<(LogIndex, u64, Bytes)> = None;
         let mut last_full_snap_index: LogIndex = 0;
         let mut deltas_since_full: usize = 0;
-        if let Some((base, deltas)) = snap_chain {
-            let (_pids, _cc, base_app) = decode_snapshot_envelope_v2(&base.data);
-            mvcc.restore_snapshot(&base_app)?;
-            last_full_snap_index = base.last_index;
-            deltas_since_full = deltas.len();
-            let mut latest_meta = (base.last_index, base.last_term, base.data);
-            for d in deltas {
-                let (_dpids, _dcc, d_app) = decode_snapshot_envelope_v2(&d.data);
+        if let Some((base_file, delta_files)) = snap_chain {
+            let mut br = base_file.open_payload_reader()?;
+            let (base_pids, base_cc, prefix) = read_snapshot_envelope_v2_header(&mut br)
+                .map_err(|e| NodeError::Storage(kvox_storage::StorageError::Io(e)))?;
+            let mut app_reader = Cursor::new(prefix).chain(br);
+            mvcc.restore_snapshot_reader(&mut app_reader)?;
+            last_full_snap_index = base_file.last_index;
+            deltas_since_full = delta_files.len();
+
+            // Keep ONLY compact consensus envelope header (CURP IDs + ClusterConfig, < 4 KiB)
+            // for `RaftCore` recovery — NEVER pin the full MVCC snapshot blob in RAM!
+            let mut latest_meta = (
+                base_file.last_index,
+                base_file.last_term,
+                encode_snapshot_envelope_v2(&base_pids, base_cc.as_ref(), &Bytes::new()),
+            );
+            for df in delta_files {
+                let mut raw = Vec::with_capacity(df.payload_len as usize);
+                df.open_payload_reader()?
+                    .read_to_end(&mut raw)
+                    .map_err(|e| NodeError::Storage(kvox_storage::StorageError::Io(e)))?;
+                let raw_b = Bytes::from(raw);
+                let (dpids, dcc, d_app) = decode_snapshot_envelope_v2(&raw_b);
                 mvcc.apply_local_delta(&d_app)?;
-                latest_meta = (d.last_index, d.last_term, d.data);
+                latest_meta = (
+                    df.last_index,
+                    df.last_term,
+                    encode_snapshot_envelope_v2(&dpids, dcc.as_ref(), &Bytes::new()),
+                );
             }
             lease_tracker.reset_all_from_store(&mvcc.list_leases());
             initial_snapshot = Some(latest_meta);
@@ -338,8 +421,11 @@ impl KvoxNode {
             recovered_curp,
             recovered_cluster,
         );
-        // Never retain raw snapshot blob in RAM; portable snapshots are generated on demand
-        // only when a lagging follower/learner requires InstallSnapshotReq.
+        core.set_log_payload_reader(Arc::new(WalLogPayloadReader {
+            inner: wal_entry_reader,
+        }));
+        // Never retain raw snapshot blob in RAM; portable snapshots are streamed on demand
+        // only when a lagging follower/learner requires InstallSnapshot.
         core.clear_cached_snapshot();
 
         let active_cluster_cfg = core.cluster_config().clone();
@@ -355,11 +441,12 @@ impl KvoxNode {
             .build()
             .map_err(|e| NodeError::Storage(kvox_storage::StorageError::Io(e)))?;
 
-        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_CHAN_CAP);
         let transport = {
             let _guard = raft_rt.enter();
             let mut t = PeerTransport::start(
                 cfg.node_id,
+                cfg.cluster_id,
                 cfg.listen_peer_addr,
                 &cfg.peers,
                 inbound_tx,
@@ -372,11 +459,11 @@ impl KvoxNode {
             t
         };
 
-        let (proposal_tx, proposal_rx) = mpsc::unbounded_channel();
-        let (read_tx, read_rx) = mpsc::unbounded_channel();
-        let (curp_tx, curp_rx) = mpsc::unbounded_channel();
-        let (cluster_op_tx, cluster_op_rx) = mpsc::unbounded_channel();
-        let (defrag_snap_tx, defrag_snap_rx) = mpsc::unbounded_channel();
+        let (proposal_tx, proposal_rx) = mpsc::channel(PROPOSAL_CHAN_CAP);
+        let (read_tx, read_rx) = mpsc::channel(READ_CHAN_CAP);
+        let (curp_tx, curp_rx) = mpsc::channel(CURP_CHAN_CAP);
+        let (cluster_op_tx, cluster_op_rx) = mpsc::channel(CLUSTER_OP_CHAN_CAP);
+        let (defrag_snap_tx, defrag_snap_rx) = mpsc::channel(DEFRAG_CHAN_CAP);
         let (applied_tx, applied_rx) = watch::channel(snap_idx);
 
         let shared = Arc::new(SharedRaftState {
@@ -405,6 +492,9 @@ impl KvoxNode {
             metrics: Arc::clone(&metrics),
             wal_metrics,
             shared: Arc::clone(&shared),
+            disk_guard: Arc::clone(&disk_guard),
+            inflight_limiter,
+            draining: AtomicBool::new(false),
             cluster_config: RwLock::new(active_cluster_cfg),
             peer_tls_acceptor,
             peer_tls_connector,
@@ -419,19 +509,19 @@ impl KvoxNode {
             raft_rt: parking_lot::Mutex::new(Some(raft_rt)),
         });
 
-        // Dedicated FIFO persistence-ack bridge thread (zero per-batch task spawns!).
-        let (persist_wait_tx, persist_wait_rx) = crossbeam_channel::unbounded::<(
+        // Dedicated FIFO bounded persistence-ack bridge thread (zero per-batch task spawns!).
+        let (persist_wait_tx, persist_wait_rx) = crossbeam_channel::bounded::<(
             u64,
             crossbeam_channel::Receiver<kvox_storage::Result<()>>,
-        )>();
-        let (persist_done_tx, persist_done_rx) = mpsc::unbounded_channel::<u64>();
+        )>(PERSIST_CHAN_CAP);
+        let (persist_done_tx, persist_done_rx) = mpsc::channel::<u64>(PERSIST_CHAN_CAP);
         let _ = thread::Builder::new()
             .name("kvox-wal-ack".into())
             .spawn(move || {
                 while let Ok((batch_id, ack_rx)) = persist_wait_rx.recv() {
                     match ack_rx.recv() {
                         Ok(Ok(())) => {
-                            if persist_done_tx.send(batch_id).is_err() {
+                            if persist_done_tx.blocking_send(batch_id).is_err() {
                                 break;
                             }
                         }
@@ -443,11 +533,12 @@ impl KvoxNode {
                 }
             });
 
-        let (snap_done_tx, snap_done_rx) = mpsc::unbounded_channel::<SnapDoneMsg>();
+        let (snap_done_tx, snap_done_rx) = mpsc::channel::<SnapDoneMsg>(16);
+        let (stream_send_done_tx, stream_send_done_rx) = mpsc::channel::<StreamSendDone>(16);
+        let (stream_recv_done_tx, stream_recv_done_rx) = mpsc::channel::<StreamRecvDone>(8);
 
         // Deterministic per-node snapshot stagger so 3 nodes NEVER flush snapshots simultaneously,
-        // starting within the first window `(slot + 1) / N` so no node ever exceeds `snapshot_entries`
-        // (keeping `RaftLog`'s `VecDeque` strictly below the next power-of-two allocation cliff!).
+        // starting within the first window `(slot + 1) / N` so no node ever exceeds `snapshot_entries`.
         let num_peers = cfg.peers.len().max(1) as u64;
         let stagger_slot = cfg.node_id.saturating_sub(1) % num_peers;
         let next_snapshot_at = if cfg.snapshot_entries > 0 {
@@ -456,6 +547,78 @@ impl KvoxNode {
         } else {
             u64::MAX
         };
+
+        // Background 500ms OS memory RSS & disk free-space (`statvfs`) self-protection monitor!
+        {
+            let mon_node = Arc::clone(&node);
+            let mut mon_sd = shutdown.clone();
+            raft_handle.spawn(async move {
+                let mut iv = tokio::time::interval(Duration::from_millis(500));
+                iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = mon_sd.changed() => {
+                            if *mon_sd.borrow() {
+                                break;
+                            }
+                        }
+                        _ = iv.tick() => {
+                            let rss = current_rss_bytes();
+                            mon_node.mvcc.update_process_rss(rss);
+                            let (disk_low, avail, _total) = mon_node.disk_guard.refresh();
+                            mon_node.metrics.process_rss_bytes.store(rss, Ordering::Relaxed);
+                            mon_node.metrics.disk_avail_bytes.store(avail, Ordering::Relaxed);
+                            mon_node.metrics.paged_index_blocks.store(
+                                mon_node.mvcc.paged_block_count() as u64,
+                                Ordering::Relaxed,
+                            );
+
+                            // Proactively flush cold keys to PagedIndex, trim caches, and return
+                            // freed allocator arenas to the OS BEFORE deciding on hard redline!
+                            let budget = mon_node.mvcc.memory_budget_bytes();
+                            if mon_node.mvcc.effective_pressure_bytes() >= budget.saturating_mul(70) / 100 {
+                                let mv = Arc::clone(&mon_node.mvcc);
+                                let agg = mon_node.mvcc.is_memory_redline();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = mv.relieve_memory_pressure(agg);
+                                    kvox_storage::trim_process_allocator();
+                                }).await;
+                                let post_rss = current_rss_bytes();
+                                mon_node.mvcc.update_process_rss(post_rss);
+                                mon_node.metrics.process_rss_bytes.store(post_rss, Ordering::Relaxed);
+                                mon_node.metrics.paged_index_blocks.store(
+                                    mon_node.mvcc.paged_block_count() as u64,
+                                    Ordering::Relaxed,
+                                );
+                            }
+
+                            // Fail-closed proactive NOSPACE activation if disk or RAM hits redline!
+                            if mon_node.is_leader()
+                                && !mon_node.mvcc.has_nospace_alarm()
+                                && (disk_low || mon_node.mvcc.is_memory_redline())
+                            {
+                                tracing::warn!(
+                                    node_id = mon_node.cfg.node_id,
+                                    disk_low,
+                                    disk_avail_bytes = avail,
+                                    disk_min_free = mon_node.disk_guard.min_free_bytes(),
+                                    rss_bytes = rss,
+                                    mem_budget = budget,
+                                    "resource redline reached; activating NOSPACE fail-closed alarm"
+                                );
+                                let _ = mon_node
+                                    .propose(StateMachineCommand::Alarm {
+                                        action: AlarmAction::Activate,
+                                        member_id: mon_node.cfg.node_id,
+                                        alarm: AlarmType::NoSpace,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         // Spawn background asynchronous WatchHub unsynced catch-up loop on the client runtime
         // (isolated from Raft consensus ticks) so slow watchers replay from MVCC/ColdLog
@@ -491,9 +654,11 @@ impl KvoxNode {
 
         // Spawn Raft consensus driver on the dedicated isolated Raft runtime.
         let driver_node = Arc::clone(&node);
+        let driver_rt_handle = raft_handle.clone();
         raft_handle.spawn(async move {
             let mut driver = RaftDriver {
                 node: driver_node,
+                rt_handle: driver_rt_handle,
                 core,
                 transport,
                 wal,
@@ -508,6 +673,11 @@ impl KvoxNode {
                 next_snapshot_at,
                 snapshot_in_progress: false,
                 snap_done_tx,
+                stream_send_done_tx,
+                stream_recv_done_tx,
+                stream_snap_senders: FxHashMap::default(),
+                next_stream_snap_id: 1,
+                incoming_stream_snap: None,
                 last_submitted_batch_id: 0,
                 last_persisted_batch_id: 0,
                 staged_proposals: Vec::with_capacity(512),
@@ -520,7 +690,10 @@ impl KvoxNode {
                 pending_curp_fast: FxHashMap::default(),
                 pending_curp_sync: FxHashMap::default(),
                 curp_committed_results: FxHashMap::default(),
-                curp_committed_order: std::collections::VecDeque::new(),
+                curp_committed_order: VecDeque::new(),
+                auto_compact_history: VecDeque::new(),
+                last_auto_compact_rev: 0,
+                last_wall_sample: (SystemTime::now(), Instant::now()),
                 was_leader: false,
             };
             driver
@@ -533,12 +706,68 @@ impl KvoxNode {
                     persist_done_rx,
                     snap_done_rx,
                     defrag_snap_rx,
+                    stream_send_done_rx,
+                    stream_recv_done_rx,
                     shutdown,
                 )
                 .await;
         });
 
         Ok(node)
+    }
+
+    #[inline]
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        !self.is_draining() && self.leader_id().is_some()
+    }
+
+    /// Automatic graceful shutdown preparation on `SIGTERM`/`SIGINT`:
+    /// 1. Marks node as draining (`/readyz` immediately returns `503`).
+    /// 2. If currently Leader in a multi-voter cluster, automatically picks the healthiest
+    ///    up-to-date voting follower and executes `MoveLeader` (waiting up to
+    ///    `graceful_transfer_timeout_ms`, default 2s).
+    pub async fn prepare_graceful_shutdown(&self) {
+        self.draining.store(true, Ordering::Release);
+        self.metrics.is_ready.store(0, Ordering::Release);
+
+        if !self.is_leader() || self.shared.voter_count.load(Ordering::Acquire) <= 1 {
+            return;
+        }
+        tracing::info!(
+            node_id = self.cfg.node_id,
+            "SIGTERM graceful shutdown: initiating automatic MoveLeader handoff"
+        );
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cluster_op_tx
+            .try_send(ClusterOpReq::GracefulTransfer { reply: tx })
+            .is_ok()
+        {
+            let timeout = Duration::from_millis(self.cfg.graceful_transfer_timeout_ms.max(200));
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(Ok(()))) => {
+                    tracing::info!(
+                        node_id = self.cfg.node_id,
+                        new_leader = ?self.leader_id(),
+                        "automatic MoveLeader handoff completed cleanly before exit"
+                    );
+                }
+                Ok(Ok(Err(e))) => {
+                    tracing::warn!(node_id = self.cfg.node_id, error = %e, "graceful MoveLeader returned error");
+                }
+                _ => {
+                    tracing::warn!(
+                        node_id = self.cfg.node_id,
+                        "graceful MoveLeader timed out; proceeding with drain"
+                    );
+                }
+            }
+        }
     }
 
     #[inline]
@@ -924,8 +1153,13 @@ impl KvoxNode {
                 .fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
             self.read_tx
-                .send(ReadIndexReq { reply: tx })
-                .map_err(|_| NodeError::Canceled)?;
+                .try_send(ReadIndexReq { reply: tx })
+                .map_err(|e| match e {
+                    mpsc::error::TrySendError::Full(_) => {
+                        NodeError::ResourceExhausted("read queue saturated".into())
+                    }
+                    mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
+                })?;
             rx.await.map_err(|_| NodeError::Canceled)??
         };
 
@@ -944,8 +1178,13 @@ impl KvoxNode {
             if !still_valid {
                 let (tx, rx) = oneshot::channel();
                 self.read_tx
-                    .send(ReadIndexReq { reply: tx })
-                    .map_err(|_| NodeError::Canceled)?;
+                    .try_send(ReadIndexReq { reply: tx })
+                    .map_err(|e| match e {
+                        mpsc::error::TrySendError::Full(_) => {
+                            NodeError::ResourceExhausted("read queue saturated".into())
+                        }
+                        mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
+                    })?;
                 let ri = rx.await.map_err(|_| NodeError::Canceled)??;
                 if self.shared.applied_index.load(Ordering::Acquire) < ri {
                     let mut watch_rx = self.applied_rx.clone();
@@ -955,6 +1194,19 @@ impl KvoxNode {
             }
         }
         Ok(out)
+    }
+
+    /// Executes one paginated page of a streaming `Kv.RangeStream` query (bypassing the
+    /// non-streaming `max_range_response_bytes` fuse because callers paginate in small pages).
+    pub async fn range_stream_page(
+        &self,
+        req: &RangeCmd,
+        serializable: bool,
+    ) -> NodeResult<RangeOutput> {
+        if !serializable {
+            self.linearizable_barrier().await?;
+        }
+        Ok(self.mvcc.range_with_byte_limit(req, 0)?)
     }
 
     /// Executes a read-only `Txn` via the 0-RTT LeaseRead / Batched ReadIndex linearizable
@@ -987,8 +1239,13 @@ impl KvoxNode {
                 .fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
             self.read_tx
-                .send(ReadIndexReq { reply: tx })
-                .map_err(|_| NodeError::Canceled)?;
+                .try_send(ReadIndexReq { reply: tx })
+                .map_err(|e| match e {
+                    mpsc::error::TrySendError::Full(_) => {
+                        NodeError::ResourceExhausted("read queue saturated".into())
+                    }
+                    mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
+                })?;
             rx.await.map_err(|_| NodeError::Canceled)??
         };
 
@@ -1001,10 +1258,14 @@ impl KvoxNode {
     }
 
     /// Lock-free fast check used on the direct HTTP/2 write path: returns `false` if NOSPACE
-    /// alarm is active or backend usage would exceed `--quota-backend-bytes`.
+    /// alarm is active, disk free space is below safe watermark, memory hit hard redline,
+    /// or backend usage would exceed `--quota-backend-bytes`.
     #[inline]
     pub fn write_quota_fast_ok(&self, estimated_cost: usize) -> bool {
-        if self.mvcc.has_nospace_alarm() {
+        if self.mvcc.has_nospace_alarm()
+            || self.disk_guard.is_low_space()
+            || self.mvcc.is_memory_redline()
+        {
             return false;
         }
         if let Some(quota) = self.cfg.effective_quota_bytes() {
@@ -1015,55 +1276,84 @@ impl KvoxNode {
         true
     }
 
-    /// Enforces `--quota-backend-bytes` and `NOSPACE` alarm semantics (matching etcd v3).
-    /// When the quota is exceeded, activates the replicated `NOSPACE` alarm and returns `NoSpace`.
+    /// Enforces `--quota-backend-bytes`, real disk free-space watermark (`statvfs`),
+    /// adaptive memory hard redline (85% budget), and `NOSPACE` alarm semantics.
+    /// When any resource ceiling is hit, activates the replicated `NOSPACE` alarm (allowing
+    /// `Range`/`Delete`/`Compact`/`Defragment` for self-healing) and returns `NoSpace`.
     pub async fn enforce_write_quota(&self, estimated_cost: usize) -> NodeResult<()> {
         if self.mvcc.has_nospace_alarm() {
             return Err(NodeError::Mvcc(MvccError::NoSpace));
         }
-        if let Some(quota) = self.cfg.effective_quota_bytes() {
-            if self.mvcc.approx_db_size() + estimated_cost as i64 >= quota {
-                let alarm_cmd = StateMachineCommand::Alarm {
-                    action: AlarmAction::Activate,
-                    member_id: self.cfg.node_id,
-                    alarm: AlarmType::NoSpace,
-                };
-                if self.is_leader() {
-                    let _ = self.propose(alarm_cmd).await;
-                }
-                return Err(NodeError::Mvcc(MvccError::NoSpace));
+        let quota_hit = self
+            .cfg
+            .effective_quota_bytes()
+            .is_some_and(|quota| self.mvcc.approx_db_size() + estimated_cost as i64 >= quota);
+        let disk_hit = self.disk_guard.is_low_space();
+        let mem_hit = self.mvcc.is_memory_redline();
+        if quota_hit || disk_hit || mem_hit {
+            let alarm_cmd = StateMachineCommand::Alarm {
+                action: AlarmAction::Activate,
+                member_id: self.cfg.node_id,
+                alarm: AlarmType::NoSpace,
+            };
+            if self.is_leader() {
+                let _ = self.propose(alarm_cmd).await;
             }
+            return Err(NodeError::Mvcc(MvccError::NoSpace));
         }
         Ok(())
     }
 
     /// Runs crash-atomic online backend defragmentation:
-    /// 1. Rewrites live cold records into fresh synced segments (old segments kept intact).
-    /// 2. Atomically commits a fresh post-defrag local full snapshot pointing ONLY to new segments.
-    /// 3. Immediately reclaims all obsolete pre-defrag cold segments via `set_pinned_snapshot_segs`.
-    /// 4. Auto-disarms `NOSPACE` if backend size drops below `--quota-backend-bytes`.
+    /// 1. Releases emergency disk reserve ballast so full-disk self-healing never deadlocks.
+    /// 2. Rewrites live cold records into fresh synced segments (old segments kept intact).
+    /// 3. Atomically commits a fresh post-defrag local V3 full snapshot pointing ONLY to new segments.
+    /// 4. Immediately reclaims obsolete cold segments, trims caches, refreshes RSS & disk space.
+    /// 5. Auto-disarms `NOSPACE` when quota, disk watermark, AND memory redline all recover.
     pub async fn defragment(&self) -> NodeResult<i64> {
-        let mvcc = Arc::clone(&self.mvcc);
-        tokio::task::spawn_blocking(move || mvcc.defragment_rewrite())
-            .await
-            .map_err(|_| NodeError::Canceled)??;
+        self.disk_guard.release_reserve_for_defrag();
 
-        // Commit a fresh full local snapshot atomically BEFORE old segments are deleted!
+        let mvcc = Arc::clone(&self.mvcc);
+        let rewrite_res = tokio::task::spawn_blocking(move || mvcc.defragment_rewrite())
+            .await
+            .map_err(|_| NodeError::Canceled)?;
+        if let Err(e) = rewrite_res {
+            self.disk_guard.finish_defrag();
+            return Err(NodeError::Mvcc(e));
+        }
+
+        // Commit a fresh full local V3 snapshot atomically BEFORE old segments are deleted!
         let (tx, rx) = oneshot::channel();
-        if self.defrag_snap_tx.send(tx).is_ok() {
+        if self.defrag_snap_tx.send(tx).await.is_ok() {
             let _ = rx.await;
         }
-        // Ensure GC ran even if applied_index == 0.
-        let _ = self.mvcc.gc_cold_segments();
+        // Ensure GC, aggressive memory relief, and OS allocator trimming run even if applied_index == 0.
+        let mvcc2 = Arc::clone(&self.mvcc);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = mvcc2.gc_cold_segments();
+            let _ = mvcc2.relieve_memory_pressure(true);
+            kvox_storage::trim_process_allocator();
+        })
+        .await;
+
+        self.disk_guard.finish_defrag();
+        let rss = current_rss_bytes();
+        self.mvcc.update_process_rss(rss);
+        self.metrics.process_rss_bytes.store(rss, Ordering::Relaxed);
+        self.metrics
+            .paged_index_blocks
+            .store(self.mvcc.paged_block_count() as u64, Ordering::Relaxed);
         let new_size = self.mvcc.approx_db_size();
 
-        // Auto-disarm NOSPACE alarm if defragmentation freed enough space below quota.
+        // Auto-disarm NOSPACE alarm if defragmentation recovered quota, disk space, and RAM!
         if self.mvcc.has_nospace_alarm() {
             let below_quota = self
                 .cfg
                 .effective_quota_bytes()
                 .is_none_or(|q| new_size < q);
-            if below_quota {
+            let disk_ok = !self.disk_guard.is_low_space();
+            let mem_ok = self.mvcc.is_memory_redline_recovered();
+            if below_quota && disk_ok && mem_ok {
                 let disarm_cmd = StateMachineCommand::Alarm {
                     action: AlarmAction::Deactivate,
                     member_id: 0,
@@ -1089,15 +1379,15 @@ impl KvoxNode {
     }
 
     /// Non-blocking zero-spawn submission directly from the HTTP/2 connection loop.
-    /// Returns `Err` if this node is not leader (caller falls back to forwarding).
+    /// Returns `Err` if this node is not leader or the bounded proposal queue is full.
     #[inline]
     pub fn try_propose_direct(
         &self,
         cmd: StateMachineCommand,
         stream_id: u32,
-        tx: mpsc::UnboundedSender<(u32, u64, NodeResult<CommandResult>)>,
+        tx: mpsc::Sender<(u32, u64, NodeResult<CommandResult>)>,
     ) -> Result<(), StateMachineCommand> {
-        if !self.is_leader() {
+        if !self.is_leader() || self.is_draining() {
             return Err(cmd);
         }
         let req = ProposalReq {
@@ -1105,10 +1395,12 @@ impl KvoxNode {
             propose_id: None,
             reply: DirectProposalReply::Callback { stream_id, tx },
         };
-        if let Err(mpsc::error::SendError(r)) = self.proposal_tx.send(req) {
-            return Err(r.cmd);
+        match self.proposal_tx.try_send(req) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(r)) | Err(mpsc::error::TrySendError::Closed(r)) => {
+                Err(r.cmd)
+            }
         }
-        Ok(())
     }
 
     /// Proposes a deterministic write command through pipelined Raft.
@@ -1120,12 +1412,17 @@ impl KvoxNode {
         }
         let (tx, rx) = oneshot::channel();
         self.proposal_tx
-            .send(ProposalReq {
+            .try_send(ProposalReq {
                 cmd,
                 propose_id: None,
                 reply: DirectProposalReply::Oneshot(tx),
             })
-            .map_err(|_| NodeError::Canceled)?;
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    NodeError::ResourceExhausted("raft proposal queue saturated".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
+            })?;
         rx.await.map_err(|_| NodeError::Canceled)?
     }
 
@@ -1138,17 +1435,22 @@ impl KvoxNode {
         let spans = ranges_to_spans(&cmd.key_ranges());
         let (tx, rx) = oneshot::channel();
         self.curp_tx
-            .send(CurpReq::Propose {
+            .try_send(CurpReq::Propose {
                 id,
                 cmd,
                 spans,
                 reply: tx,
             })
-            .map_err(|_| NodeError::Canceled)?;
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    NodeError::ResourceExhausted("curp proposal queue saturated".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
+            })?;
         rx.await.map_err(|_| NodeError::Canceled)?
     }
 
-    /// Ensures a linearizable read barrier on the leader (used by `Cluster.MemberList`).
+    /// Ensures a linearizable read barrier on the leader (used by `Cluster.MemberList` & `RangeStream`).
     pub async fn linearizable_barrier(&self) -> NodeResult<()> {
         if !self.is_leader() {
             return Err(NodeError::Consensus(ConsensusError::NotLeader {
@@ -1166,8 +1468,13 @@ impl KvoxNode {
         } else {
             let (tx, rx) = oneshot::channel();
             self.read_tx
-                .send(ReadIndexReq { reply: tx })
-                .map_err(|_| NodeError::Canceled)?;
+                .try_send(ReadIndexReq { reply: tx })
+                .map_err(|e| match e {
+                    mpsc::error::TrySendError::Full(_) => {
+                        NodeError::ResourceExhausted("read queue saturated".into())
+                    }
+                    mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
+                })?;
             rx.await.map_err(|_| NodeError::Canceled)??
         };
         if self.shared.applied_index.load(Ordering::Acquire) < required_index {
@@ -1184,28 +1491,28 @@ impl KvoxNode {
     ) -> NodeResult<(MemberInfo, Vec<MemberInfo>)> {
         let (tx, rx) = oneshot::channel();
         self.cluster_op_tx
-            .send(ClusterOpReq::MemberAdd {
+            .try_send(ClusterOpReq::MemberAdd {
                 peer_urls,
                 is_learner,
                 reply: tx,
             })
-            .map_err(|_| NodeError::Canceled)?;
+            .map_err(|_| NodeError::ResourceExhausted("cluster op queue full".into()))?;
         rx.await.map_err(|_| NodeError::Canceled)?
     }
 
     pub async fn member_remove(&self, id: NodeId) -> NodeResult<Vec<MemberInfo>> {
         let (tx, rx) = oneshot::channel();
         self.cluster_op_tx
-            .send(ClusterOpReq::MemberRemove { id, reply: tx })
-            .map_err(|_| NodeError::Canceled)?;
+            .try_send(ClusterOpReq::MemberRemove { id, reply: tx })
+            .map_err(|_| NodeError::ResourceExhausted("cluster op queue full".into()))?;
         rx.await.map_err(|_| NodeError::Canceled)?
     }
 
     pub async fn member_promote(&self, id: NodeId) -> NodeResult<Vec<MemberInfo>> {
         let (tx, rx) = oneshot::channel();
         self.cluster_op_tx
-            .send(ClusterOpReq::MemberPromote { id, reply: tx })
-            .map_err(|_| NodeError::Canceled)?;
+            .try_send(ClusterOpReq::MemberPromote { id, reply: tx })
+            .map_err(|_| NodeError::ResourceExhausted("cluster op queue full".into()))?;
         rx.await.map_err(|_| NodeError::Canceled)?
     }
 
@@ -1216,23 +1523,23 @@ impl KvoxNode {
     ) -> NodeResult<Vec<MemberInfo>> {
         let (tx, rx) = oneshot::channel();
         self.cluster_op_tx
-            .send(ClusterOpReq::MemberUpdate {
+            .try_send(ClusterOpReq::MemberUpdate {
                 id,
                 peer_urls,
                 reply: tx,
             })
-            .map_err(|_| NodeError::Canceled)?;
+            .map_err(|_| NodeError::ResourceExhausted("cluster op queue full".into()))?;
         rx.await.map_err(|_| NodeError::Canceled)?
     }
 
     pub async fn move_leader(&self, target_id: NodeId) -> NodeResult<()> {
         let (tx, rx) = oneshot::channel();
         self.cluster_op_tx
-            .send(ClusterOpReq::MoveLeader {
+            .try_send(ClusterOpReq::MoveLeader {
                 target_id,
                 reply: tx,
             })
-            .map_err(|_| NodeError::Canceled)?;
+            .map_err(|_| NodeError::ResourceExhausted("cluster op queue full".into()))?;
         rx.await.map_err(|_| NodeError::Canceled)?
     }
 
@@ -1240,8 +1547,8 @@ impl KvoxNode {
     pub async fn curp_wait_synced(&self, id: ProposeId) -> NodeResult<(u64, CommandResult)> {
         let (tx, rx) = oneshot::channel();
         self.curp_tx
-            .send(CurpReq::WaitSynced { id, reply: tx })
-            .map_err(|_| NodeError::Canceled)?;
+            .try_send(CurpReq::WaitSynced { id, reply: tx })
+            .map_err(|_| NodeError::ResourceExhausted("curp queue full".into()))?;
         rx.await.map_err(|_| NodeError::Canceled)?
     }
 }
@@ -1252,12 +1559,63 @@ struct SnapDoneMsg {
     snap_idx: LogIndex,
     is_full: bool,
     succeeded: bool,
-    referenced_segs: rustc_hash::FxHashSet<u32>,
+    referenced_segs: FxHashSet<u32>,
     notify: Option<oneshot::Sender<NodeResult<()>>>,
+}
+
+struct StreamChunkAck {
+    term: u64,
+    accepted: bool,
+    next_offset: u64,
+    done: bool,
+    match_index: LogIndex,
+    echo_send_ms: u64,
+}
+
+struct StreamSendDone {
+    peer_id: NodeId,
+    snapshot_id: u64,
+    term: u64,
+    success: bool,
+    match_index: LogIndex,
+    echo_send_ms: u64,
+}
+
+struct IncomingStreamSnap {
+    snapshot_id: u64,
+    leader_id: NodeId,
+    term: u64,
+    last_included_index: LogIndex,
+    last_included_term: u64,
+    send_ms: u64,
+    expected_offset: u64,
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Drop for IncomingStreamSnap {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct StreamRecvDone {
+    term: u64,
+    leader_id: NodeId,
+    snapshot_id: u64,
+    last_included_index: LogIndex,
+    last_included_term: u64,
+    snap_pids: Vec<ProposeId>,
+    snap_cc: Option<ClusterConfig>,
+    referenced_segs: FxHashSet<u32>,
+    send_ms: u64,
+    succeeded: bool,
 }
 
 struct RaftDriver {
     node: Arc<KvoxNode>,
+    rt_handle: tokio::runtime::Handle,
     core: RaftCore,
     transport: PeerTransport,
     wal: GroupCommitWal,
@@ -1272,7 +1630,12 @@ struct RaftDriver {
     deltas_since_full: usize,
     next_snapshot_at: LogIndex,
     snapshot_in_progress: bool,
-    snap_done_tx: mpsc::UnboundedSender<SnapDoneMsg>,
+    snap_done_tx: mpsc::Sender<SnapDoneMsg>,
+    stream_send_done_tx: mpsc::Sender<StreamSendDone>,
+    stream_recv_done_tx: mpsc::Sender<StreamRecvDone>,
+    stream_snap_senders: FxHashMap<u64, mpsc::Sender<StreamChunkAck>>,
+    next_stream_snap_id: u64,
+    incoming_stream_snap: Option<IncomingStreamSnap>,
     last_submitted_batch_id: u64,
     last_persisted_batch_id: u64,
     staged_proposals: Vec<ProposalReq>,
@@ -1298,7 +1661,12 @@ struct RaftDriver {
     >,
     pending_curp_sync: FxHashMap<ProposeId, Vec<CurpSyncWaiter>>,
     curp_committed_results: FxHashMap<ProposeId, (u64, CommandResult)>,
-    curp_committed_order: std::collections::VecDeque<ProposeId>,
+    curp_committed_order: VecDeque<ProposeId>,
+    /// Periodic auto-compaction `(timestamp, revision)` history samples (Leader only).
+    auto_compact_history: VecDeque<(Instant, i64)>,
+    last_auto_compact_rev: i64,
+    /// Wall-clock vs monotonic-clock pair for zero-config OS clock-jump detection.
+    last_wall_sample: (SystemTime, Instant),
     was_leader: bool,
 }
 
@@ -1306,14 +1674,16 @@ impl RaftDriver {
     #[allow(clippy::too_many_arguments)]
     async fn run(
         &mut self,
-        mut proposal_rx: mpsc::UnboundedReceiver<ProposalReq>,
-        mut read_rx: mpsc::UnboundedReceiver<ReadIndexReq>,
-        mut curp_rx: mpsc::UnboundedReceiver<CurpReq>,
-        mut cluster_op_rx: mpsc::UnboundedReceiver<ClusterOpReq>,
-        mut inbound_rx: mpsc::UnboundedReceiver<RaftMessage>,
-        mut persist_done_rx: mpsc::UnboundedReceiver<u64>,
-        mut snap_done_rx: mpsc::UnboundedReceiver<SnapDoneMsg>,
-        mut defrag_snap_rx: mpsc::UnboundedReceiver<oneshot::Sender<NodeResult<()>>>,
+        mut proposal_rx: mpsc::Receiver<ProposalReq>,
+        mut read_rx: mpsc::Receiver<ReadIndexReq>,
+        mut curp_rx: mpsc::Receiver<CurpReq>,
+        mut cluster_op_rx: mpsc::Receiver<ClusterOpReq>,
+        mut inbound_rx: mpsc::Receiver<RaftMessage>,
+        mut persist_done_rx: mpsc::Receiver<u64>,
+        mut snap_done_rx: mpsc::Receiver<SnapDoneMsg>,
+        mut defrag_snap_rx: mpsc::Receiver<oneshot::Sender<NodeResult<()>>>,
+        mut stream_send_done_rx: mpsc::Receiver<StreamSendDone>,
+        mut stream_recv_done_rx: mpsc::Receiver<StreamRecvDone>,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let mut tick_int = tokio::time::interval(Duration::from_millis(10));
@@ -1371,12 +1741,68 @@ impl RaftDriver {
 
                 Some(msg) = inbound_rx.recv() => {
                     let now = self.node.clock.now_ms();
-                    self.core.step(msg, now);
+                    self.handle_inbound_msg(msg, now);
                     for _ in 0..256 {
                         match inbound_rx.try_recv() {
-                            Ok(m) => self.core.step(m, now),
+                            Ok(m) => self.handle_inbound_msg(m, now),
                             Err(_) => break,
                         }
+                    }
+                    self.process_ready(now);
+                }
+
+                Some(sdone) = stream_send_done_rx.recv() => {
+                    self.stream_snap_senders.remove(&sdone.snapshot_id);
+                    let now = self.node.clock.now_ms();
+                    self.core.handle_streamed_snapshot_complete(
+                        sdone.peer_id,
+                        sdone.term,
+                        sdone.success,
+                        sdone.match_index,
+                        sdone.echo_send_ms,
+                        now,
+                    );
+                    self.process_ready(now);
+                }
+
+                Some(rdone) = stream_recv_done_rx.recv() => {
+                    let now = self.node.clock.now_ms();
+                    if rdone.succeeded {
+                        self.node.mvcc.set_pinned_snapshot_segs(rdone.referenced_segs);
+                        self.node
+                            .lease_tracker
+                            .reset_all_from_store(&self.node.mvcc.list_leases());
+                        self.applied_index = rdone.last_included_index;
+                        self.last_snapshot_index = rdone.last_included_index;
+                        self.last_full_snap_index = rdone.last_included_index;
+                        self.deltas_since_full = 0;
+                        let _ = self.applied_tx.send(rdone.last_included_index);
+                        let _ = self.wal.purge_before(rdone.last_included_index);
+                        self.core.complete_streamed_snapshot_install(
+                            rdone.term,
+                            rdone.leader_id,
+                            rdone.snapshot_id,
+                            rdone.last_included_index,
+                            rdone.last_included_term,
+                            rdone.snap_pids,
+                            rdone.snap_cc,
+                            rdone.send_ms,
+                            now,
+                        );
+                    } else {
+                        self.transport.send(OutboundMessage {
+                            to: rdone.leader_id,
+                            msg: RaftMessage::InstallSnapshotChunkResp {
+                                term: self.core.term(),
+                                from: self.node.cfg.node_id,
+                                snapshot_id: rdone.snapshot_id,
+                                accepted: false,
+                                next_offset: 0,
+                                done: true,
+                                match_index: 0,
+                                echo_send_ms: rdone.send_ms,
+                            },
+                        });
                     }
                     self.process_ready(now);
                 }
@@ -1435,6 +1861,9 @@ impl RaftDriver {
                     if done.succeeded {
                         self.node.mvcc.set_pinned_snapshot_segs(done.referenced_segs);
                         self.core.compact_log_only(done.snap_idx);
+                        if self.node.mvcc.is_soft_memory_pressure() {
+                            kvox_storage::trim_process_allocator();
+                        }
                         self.last_snapshot_index = done.snap_idx;
                         if done.is_full {
                             self.last_full_snap_index = done.snap_idx;
@@ -1468,14 +1897,25 @@ impl RaftDriver {
 
                 _ = tick_int.tick() => {
                     let now = self.node.clock.now_ms();
+                    self.check_wall_clock_health(now);
                     self.core.tick(now);
 
                     lease_tick_counter += 1;
                     if lease_tick_counter % 20 == 0 && self.core.is_leader() {
                         self.check_expired_leases(now);
                     }
+                    // Server-side auto-compaction check (every 100ms for responsive tests & low overhead).
+                    if lease_tick_counter % 10 == 0 && self.core.is_leader() {
+                        self.maybe_run_auto_compaction(now);
+                    }
+                    // Evict cold persisted+applied RaftLog payloads to WAL pread if log RAM grows large.
+                    if lease_tick_counter % 25 == 0 {
+                        let max_hot_log = (self.node.cfg.snapshot_bytes as usize / 2)
+                            .clamp(4 * 1024 * 1024, 32 * 1024 * 1024);
+                        self.core.evict_cold_log_payloads(self.applied_index, max_hot_log);
+                    }
                     // Periodically announce our human-readable name & client URL to the leader
-                    // when joining as a new learner/member until reflected in ClusterConfig.
+                    // when joining as a new learner/member or booting from `--initial-cluster`.
                     if lease_tick_counter % 10 == 0
                         && !self.core.is_leader()
                         && self.core.leader_id().is_some()
@@ -1488,10 +1928,423 @@ impl RaftDriver {
         }
     }
 
+    /// Detects OS Wall-Clock jumps relative to monotonic clock and immediately degrades
+    /// `LeaseRead` to Batched `ReadIndex` until clocks stabilize.
+    fn check_wall_clock_health(&mut self, now_ms: u64) {
+        let cur_wall = SystemTime::now();
+        let cur_mono = Instant::now();
+        let (prev_wall, prev_mono) = self.last_wall_sample;
+        let mono_ms = cur_mono.saturating_duration_since(prev_mono).as_millis() as i64;
+        let wall_ms = match cur_wall.duration_since(prev_wall) {
+            Ok(d) => d.as_millis() as i64,
+            Err(e) => -(e.duration().as_millis() as i64),
+        };
+        self.last_wall_sample = (cur_wall, cur_mono);
+        // Flag wall-clock jump backwards > 50ms OR skew vs monotonic > 150ms in a single 10ms tick.
+        if wall_ms < -50 || (wall_ms - mono_ms).abs() > 150 {
+            tracing::warn!(
+                wall_ms,
+                mono_ms,
+                "wall clock jump detected; degrading LeaseRead to Batched ReadIndex"
+            );
+            self.core.report_clock_anomaly(now_ms);
+        }
+    }
+
+    /// Leader-driven server-side MVCC auto-compaction (`periodic` or `revision` mode).
+    fn maybe_run_auto_compaction(&mut self, now_ms: u64) {
+        let Some(retention) = self.node.cfg.auto_compaction else {
+            return;
+        };
+        let cur_rev = self.node.mvcc.current_revision();
+        let comp_rev = self.node.mvcc.compacted_revision();
+        let target_rev: Option<i64> = match retention {
+            AutoCompactionRetention::Revision(keep) => {
+                let target = cur_rev - keep;
+                if target > comp_rev && target > self.last_auto_compact_rev {
+                    Some(target)
+                } else {
+                    None
+                }
+            }
+            AutoCompactionRetention::Periodic(dur) => {
+                let now = Instant::now();
+                let sample_interval =
+                    (dur / 10).clamp(Duration::from_millis(100), Duration::from_secs(5));
+                let should_push = self
+                    .auto_compact_history
+                    .back()
+                    .is_none_or(|(t, _)| now.saturating_duration_since(*t) >= sample_interval);
+                if should_push {
+                    self.auto_compact_history.push_back((now, cur_rev));
+                    while self.auto_compact_history.len() > 2048 {
+                        self.auto_compact_history.pop_front();
+                    }
+                }
+                let mut candidate: Option<i64> = None;
+                while let Some(&(ts, rev)) = self.auto_compact_history.front() {
+                    if now.saturating_duration_since(ts) >= dur {
+                        candidate = Some(rev);
+                        self.auto_compact_history.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                candidate
+                    .filter(|&t| t > comp_rev && t > self.last_auto_compact_rev && t <= cur_rev)
+            }
+        };
+
+        if let Some(target) = target_rev {
+            let cmd = StateMachineCommand::Compact { revision: target };
+            if self
+                .core
+                .propose_batch(vec![(None, cmd.encode())], now_ms)
+                .is_ok()
+            {
+                self.last_auto_compact_rev = target;
+                self.node
+                    .metrics
+                    .auto_compactions_total
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    target_rev = target,
+                    cur_rev,
+                    "auto-compaction proposed Compact via Raft"
+                );
+            }
+        }
+    }
+
+    fn handle_inbound_msg(&mut self, msg: RaftMessage, now_ms: u64) {
+        match msg {
+            RaftMessage::InstallSnapshotChunkReq {
+                term,
+                leader_id,
+                snapshot_id,
+                last_included_index,
+                last_included_term,
+                offset,
+                data,
+                done,
+                send_ms,
+            } => {
+                self.handle_incoming_snapshot_chunk(
+                    term,
+                    leader_id,
+                    snapshot_id,
+                    last_included_index,
+                    last_included_term,
+                    offset,
+                    data,
+                    done,
+                    send_ms,
+                    now_ms,
+                );
+            }
+            RaftMessage::InstallSnapshotChunkResp {
+                term,
+                from,
+                snapshot_id,
+                accepted,
+                next_offset,
+                done,
+                match_index,
+                echo_send_ms,
+            } => {
+                if let Some(tx) = self.stream_snap_senders.get(&snapshot_id) {
+                    let _ = tx.try_send(StreamChunkAck {
+                        term,
+                        accepted,
+                        next_offset,
+                        done,
+                        match_index,
+                        echo_send_ms,
+                    });
+                } else if done {
+                    self.core.handle_streamed_snapshot_complete(
+                        from,
+                        term,
+                        accepted,
+                        match_index,
+                        echo_send_ms,
+                        now_ms,
+                    );
+                }
+            }
+            other => self.core.step(other, now_ms),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_incoming_snapshot_chunk(
+        &mut self,
+        term: u64,
+        leader_id: NodeId,
+        snapshot_id: u64,
+        last_included_index: LogIndex,
+        last_included_term: u64,
+        offset: u64,
+        data: Bytes,
+        done: bool,
+        send_ms: u64,
+        now_ms: u64,
+    ) {
+        let self_id = self.node.cfg.node_id;
+        match self
+            .core
+            .validate_snapshot_chunk_term(term, leader_id, last_included_index, now_ms)
+        {
+            ChunkInstallAction::RejectStaleTerm(cur_term) => {
+                self.transport.send(OutboundMessage {
+                    to: leader_id,
+                    msg: RaftMessage::InstallSnapshotChunkResp {
+                        term: cur_term,
+                        from: self_id,
+                        snapshot_id,
+                        accepted: false,
+                        next_offset: 0,
+                        done: true,
+                        match_index: 0,
+                        echo_send_ms: send_ms,
+                    },
+                });
+                return;
+            }
+            ChunkInstallAction::AlreadyCommitted(cidx) => {
+                self.transport.send(OutboundMessage {
+                    to: leader_id,
+                    msg: RaftMessage::InstallSnapshotChunkResp {
+                        term: self.core.term(),
+                        from: self_id,
+                        snapshot_id,
+                        accepted: true,
+                        next_offset: 0,
+                        done: true,
+                        match_index: cidx,
+                        echo_send_ms: send_ms,
+                    },
+                });
+                return;
+            }
+            ChunkInstallAction::Accept => {}
+        }
+
+        let need_new = match &self.incoming_stream_snap {
+            Some(cur) => cur.snapshot_id != snapshot_id || offset == 0,
+            None => true,
+        };
+        if need_new {
+            if offset != 0 {
+                self.transport.send(OutboundMessage {
+                    to: leader_id,
+                    msg: RaftMessage::InstallSnapshotChunkResp {
+                        term: self.core.term(),
+                        from: self_id,
+                        snapshot_id,
+                        accepted: false,
+                        next_offset: 0,
+                        done: false,
+                        match_index: 0,
+                        echo_send_ms: send_ms,
+                    },
+                });
+                return;
+            }
+            // Drop any previous partial staging file before creating the new one.
+            self.incoming_stream_snap = None;
+            let snap_dir = self.node.cfg.data_dir.join("snap");
+            let _ = fs::create_dir_all(&snap_dir);
+            let path = snap_dir.join(format!(".recv-{snapshot_id}.tmp"));
+            let file = match OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::error!(snapshot_id, error = %e, "failed to create streaming snapshot staging file");
+                    self.transport.send(OutboundMessage {
+                        to: leader_id,
+                        msg: RaftMessage::InstallSnapshotChunkResp {
+                            term: self.core.term(),
+                            from: self_id,
+                            snapshot_id,
+                            accepted: false,
+                            next_offset: 0,
+                            done: true,
+                            match_index: 0,
+                            echo_send_ms: send_ms,
+                        },
+                    });
+                    return;
+                }
+            };
+            self.incoming_stream_snap = Some(IncomingStreamSnap {
+                snapshot_id,
+                leader_id,
+                term,
+                last_included_index,
+                last_included_term,
+                send_ms,
+                expected_offset: 0,
+                path,
+                file: Some(file),
+            });
+        }
+
+        let Some(state) = self.incoming_stream_snap.as_mut() else {
+            return;
+        };
+        if offset != state.expected_offset {
+            self.transport.send(OutboundMessage {
+                to: leader_id,
+                msg: RaftMessage::InstallSnapshotChunkResp {
+                    term: self.core.term(),
+                    from: self_id,
+                    snapshot_id,
+                    accepted: false,
+                    next_offset: state.expected_offset,
+                    done: false,
+                    match_index: 0,
+                    echo_send_ms: send_ms,
+                },
+            });
+            return;
+        }
+        if let Some(ref mut f) = state.file {
+            if let Err(e) = f.write_all(&data) {
+                tracing::error!(snapshot_id, error = %e, "failed writing streaming snapshot chunk");
+                self.incoming_stream_snap = None;
+                self.transport.send(OutboundMessage {
+                    to: leader_id,
+                    msg: RaftMessage::InstallSnapshotChunkResp {
+                        term: self.core.term(),
+                        from: self_id,
+                        snapshot_id,
+                        accepted: false,
+                        next_offset: 0,
+                        done: true,
+                        match_index: 0,
+                        echo_send_ms: send_ms,
+                    },
+                });
+                return;
+            }
+        }
+        state.expected_offset = state.expected_offset.saturating_add(data.len() as u64);
+        let next_off = state.expected_offset;
+
+        if !done {
+            self.transport.send(OutboundMessage {
+                to: leader_id,
+                msg: RaftMessage::InstallSnapshotChunkResp {
+                    term: self.core.term(),
+                    from: self_id,
+                    snapshot_id,
+                    accepted: true,
+                    next_offset: next_off,
+                    done: false,
+                    match_index: 0,
+                    echo_send_ms: send_ms,
+                },
+            });
+            return;
+        }
+
+        // Final chunk arrived: close writer and stream-restore in blocking pool (O(64 KiB) RAM)!
+        let Some(mut finished) = self.incoming_stream_snap.take() else {
+            return;
+        };
+        if let Some(mut f) = finished.file.take() {
+            let _ = f.flush();
+        }
+        let path = finished.path.clone();
+        // Prevent Drop from deleting `path` before blocking task reads it; task will unlink it.
+        finished.path = PathBuf::new();
+        let mvcc = Arc::clone(&self.node.mvcc);
+        let snap_store = self.snap_store.clone();
+        let pacer = Arc::clone(&self.pacer);
+        let rate = self.node.cfg.snapshot_rate_bytes_per_sec;
+        let done_tx = self.stream_recv_done_tx.clone();
+        let f_term = finished.term;
+        let f_leader = finished.leader_id;
+        let f_snap_id = finished.snapshot_id;
+        let f_idx = finished.last_included_index;
+        let f_sterm = finished.last_included_term;
+        let f_send_ms = finished.send_ms;
+
+        tokio::task::spawn_blocking(move || {
+            let res: std::io::Result<(Vec<ProposeId>, Option<ClusterConfig>, FxHashSet<u32>)> =
+                (|| {
+                    let f = File::open(&path)?;
+                    let mut br = BufReader::with_capacity(64 * 1024, f);
+                    let (snap_pids, snap_cc, prefix) = read_snapshot_envelope_v2_header(&mut br)?;
+                    let mut app_reader = Cursor::new(prefix).chain(br);
+                    mvcc.restore_snapshot_reader(&mut app_reader)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    let (_path, segs) = snap_store
+                        .save_streaming_paced(
+                            SnapshotKind::Full,
+                            0,
+                            f_idx,
+                            f_sterm,
+                            rate,
+                            Some(&pacer),
+                            |w| {
+                                write_snapshot_envelope_v2_header(&snap_pids, snap_cc.as_ref(), w)
+                                    .map_err(kvox_storage::StorageError::Io)?;
+                                let (_rev, ref_segs) = mvcc.stream_local_full(w).map_err(|e| {
+                                    kvox_storage::StorageError::Io(std::io::Error::other(
+                                        e.to_string(),
+                                    ))
+                                })?;
+                                Ok(ref_segs)
+                            },
+                        )
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    Ok((snap_pids, snap_cc, segs))
+                })();
+            let _ = fs::remove_file(&path);
+            match res {
+                Ok((snap_pids, snap_cc, referenced_segs)) => {
+                    let _ = done_tx.blocking_send(StreamRecvDone {
+                        term: f_term,
+                        leader_id: f_leader,
+                        snapshot_id: f_snap_id,
+                        last_included_index: f_idx,
+                        last_included_term: f_sterm,
+                        snap_pids,
+                        snap_cc,
+                        referenced_segs,
+                        send_ms: f_send_ms,
+                        succeeded: true,
+                    });
+                }
+                Err(e) => {
+                    tracing::error!(f_idx, error = %e, "streaming InstallSnapshot restore failed");
+                    let _ = done_tx.blocking_send(StreamRecvDone {
+                        term: f_term,
+                        leader_id: f_leader,
+                        snapshot_id: f_snap_id,
+                        last_included_index: f_idx,
+                        last_included_term: f_sterm,
+                        snap_pids: Vec::new(),
+                        snap_cc: None,
+                        referenced_segs: FxHashSet::default(),
+                        send_ms: f_send_ms,
+                        succeeded: false,
+                    });
+                }
+            }
+        });
+    }
+
     fn stage_and_maybe_flush(
         &mut self,
         first: ProposalReq,
-        rx: &mut mpsc::UnboundedReceiver<ProposalReq>,
+        rx: &mut mpsc::Receiver<ProposalReq>,
         now_ms: u64,
     ) {
         self.staged_proposals.push(first);
@@ -1840,6 +2693,32 @@ impl RaftDriver {
                     }
                 }
             }
+            ClusterOpReq::GracefulTransfer { reply } => {
+                if !self.core.is_leader() || self.core.cluster_config().voter_count() <= 1 {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
+                let Some(target_id) = self.core.best_transfer_target(now_ms) else {
+                    let _ = reply.send(Err(NodeError::NoLeader));
+                    return;
+                };
+                match self.core.transfer_leadership(target_id, now_ms) {
+                    Ok(()) => {
+                        self.node
+                            .shared
+                            .lease_valid_until_ms
+                            .store(0, Ordering::Release);
+                        if let Some((_, _, prev)) = self.pending_move_leader.take() {
+                            let _ = prev.send(Err(NodeError::Canceled));
+                        }
+                        self.pending_move_leader =
+                            Some((target_id, tokio::time::Instant::now(), reply));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(NodeError::Consensus(e)));
+                    }
+                }
+            }
         }
     }
 
@@ -1886,20 +2765,34 @@ impl RaftDriver {
     }
 
     fn process_ready(&mut self, now_ms: u64) {
-        // Lazily synthesize a self-contained portable snapshot ONLY if a lagging follower/learner
-        // falls behind our compacted Raft log and needs InstallSnapshotReq.
-        if !self.core.peers_needing_snapshot().is_empty() {
-            let snap_idx = self.applied_index;
-            let snap_term = self.core.term_at(snap_idx).unwrap_or(self.core.term());
-            let curp_ids = self.core.committed_curp_snapshot_ids();
-            let portable_app = self.node.mvcc.snapshot_bytes();
-            let enveloped = encode_snapshot_envelope_v2(
-                &curp_ids,
-                Some(self.core.cluster_config()),
-                &portable_app,
-            );
-            self.core.set_snapshot_blob(snap_idx, snap_term, enveloped);
-            self.core.send_pending_snapshots(now_ms);
+        // Stream portable snapshots lazily ONLY to lagging followers/learners behind our
+        // compacted Raft log (using true O(128 KiB) chunked streaming for v0.6.0+ peers,
+        // or single-frame fallback for legacy v0.5.0 peers).
+        let lagging_peers = self.core.peers_needing_snapshot();
+        if !lagging_peers.is_empty() {
+            let mut need_legacy = false;
+            for peer in lagging_peers {
+                if self.transport.peer_supports_stream_snapshot(peer) {
+                    if let Some(peer_q) = self.transport.peer_queue(peer) {
+                        self.spawn_streaming_snapshot_sender(peer, peer_q, now_ms);
+                        continue;
+                    }
+                }
+                need_legacy = true;
+            }
+            if need_legacy {
+                let snap_idx = self.applied_index;
+                let snap_term = self.core.term_at(snap_idx).unwrap_or(self.core.term());
+                let curp_ids = self.core.collect_curp_ids_for_snapshot(snap_idx, snap_term);
+                let portable_app = self.node.mvcc.snapshot_bytes();
+                let enveloped = encode_snapshot_envelope_v2(
+                    &curp_ids,
+                    Some(self.core.cluster_config()),
+                    &portable_app,
+                );
+                self.core.set_snapshot_blob(snap_idx, snap_term, enveloped);
+                self.core.send_pending_snapshots(now_ms);
+            }
         } else if !self.core.has_inflight_snapshots() {
             self.core.clear_cached_snapshot();
         }
@@ -2207,14 +3100,187 @@ impl RaftDriver {
 
         self.sync_shared_state();
 
-        // 8. Staggered non-blocking incremental background snapshot & WAL segment reclamation!
+        // 8. Immediate cold RaftLog payload eviction to WAL pread whenever in-memory log bytes
+        // exceed half the byte-snapshot threshold (eliminating 250ms burst accumulation!).
+        if self.node.cfg.snapshot_bytes > 0 {
+            let max_hot_log = (self.node.cfg.snapshot_bytes as usize / 2)
+                .clamp(4 * 1024 * 1024, 32 * 1024 * 1024);
+            if self.core.log_in_memory_bytes() > max_hot_log {
+                let freed = self
+                    .core
+                    .evict_cold_log_payloads(self.applied_index, max_hot_log);
+                if freed > 0 && self.node.mvcc.is_soft_memory_pressure() {
+                    kvox_storage::trim_process_allocator();
+                }
+            }
+        }
+
+        // 9. Dual-threshold staggered non-blocking background snapshot & WAL reclamation:
+        // triggers on EITHER `entries >= snapshot_entries` OR `raft_log_bytes >= snapshot_bytes`
+        // (eliminating large-value RaftLog OOM!).
+        let hit_entry_thresh =
+            self.node.cfg.snapshot_entries > 0 && self.applied_index >= self.next_snapshot_at;
+        let hit_byte_thresh = self.node.cfg.snapshot_bytes > 0
+            && self.core.log_total_bytes() as u64 >= self.node.cfg.snapshot_bytes;
         if !self.snapshot_in_progress
-            && self.node.cfg.snapshot_entries > 0
-            && self.applied_index >= self.next_snapshot_at
             && self.applied_index > self.last_snapshot_index
+            && (hit_entry_thresh || hit_byte_thresh)
         {
             self.take_local_snapshot(false, None);
         }
+    }
+
+    fn spawn_streaming_snapshot_sender(
+        &mut self,
+        peer_id: NodeId,
+        peer_queue: Arc<crate::peer::PeerOutQueue>,
+        send_ms: u64,
+    ) {
+        self.core.mark_snapshot_inflight(peer_id, true);
+        let snapshot_id = self.next_stream_snap_id;
+        self.next_stream_snap_id = self.next_stream_snap_id.wrapping_add(1).max(1);
+        let (ack_tx, mut ack_rx) = mpsc::channel::<StreamChunkAck>(16);
+        self.stream_snap_senders.insert(snapshot_id, ack_tx);
+
+        let term = self.core.term();
+        let leader_id = self.node.cfg.node_id;
+        let snap_idx = self.applied_index;
+        let snap_term = self.core.term_at(snap_idx).unwrap_or(term);
+        let curp_ids = self.core.collect_curp_ids_for_snapshot(snap_idx, snap_term);
+        let cc = self.core.cluster_config().clone();
+        let mvcc = Arc::clone(&self.node.mvcc);
+        // Pin exact MVCC point-in-time SYNCHRONOUSLY at `snap_idx` BEFORE subsequent entries apply!
+        let pit = mvcc.begin_snapshot(false, false);
+        let snap_dir = self.node.cfg.data_dir.join("snap");
+        let done_tx = self.stream_send_done_tx.clone();
+
+        self.rt_handle.spawn(async move {
+            let tmp_path = snap_dir.join(format!(".send-{peer_id}-{snapshot_id}.tmp"));
+            let path_for_write = tmp_path.clone();
+
+            // 1. Stream RCS2 header + pinned MVCS portable payload into staging file (O(64 KiB) RAM).
+            let write_res: std::io::Result<u64> = tokio::task::spawn_blocking(move || {
+                let _ = fs::create_dir_all(&snap_dir);
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&path_for_write)?;
+                {
+                    let mut bw = BufWriter::with_capacity(64 * 1024, &mut f);
+                    write_snapshot_envelope_v2_header(&curp_ids, Some(&cc), &mut bw)?;
+                    mvcc.stream_portable_snapshot_pinned(pit, &mut bw)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    bw.flush()?;
+                }
+                f.seek(SeekFrom::End(0))
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+
+            let total_len = match write_res {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!(peer_id, snapshot_id, error = %e, "failed staging streaming snapshot");
+                    let _ = fs::remove_file(&tmp_path);
+                    let _ = done_tx
+                        .send(StreamSendDone {
+                            peer_id,
+                            snapshot_id,
+                            term,
+                            success: false,
+                            match_index: 0,
+                            echo_send_ms: send_ms,
+                        })
+                        .await;
+                    return;
+                }
+            };
+
+            // 2. Stream 128 KiB chunks with stop-and-wait flow control over bounded peer queue!
+            let mut file = match File::open(&tmp_path) {
+                Ok(f) => f,
+                Err(_) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    let _ = done_tx
+                        .send(StreamSendDone {
+                            peer_id,
+                            snapshot_id,
+                            term,
+                            success: false,
+                            match_index: 0,
+                            echo_send_ms: send_ms,
+                        })
+                        .await;
+                    return;
+                }
+            };
+
+            let mut offset = 0u64;
+            let mut buf = vec![0u8; STREAM_SNAP_CHUNK_BYTES];
+            let mut final_res = StreamSendDone {
+                peer_id,
+                snapshot_id,
+                term,
+                success: false,
+                match_index: 0,
+                echo_send_ms: send_ms,
+            };
+
+            loop {
+                if file.seek(SeekFrom::Start(offset)).is_err() {
+                    break;
+                }
+                let want = ((total_len.saturating_sub(offset)) as usize).min(buf.len());
+                if want > 0 && file.read_exact(&mut buf[..want]).is_err() {
+                    break;
+                }
+                let next_off = offset + want as u64;
+                let done = next_off >= total_len;
+                peer_queue.push(RaftMessage::InstallSnapshotChunkReq {
+                    term,
+                    leader_id,
+                    snapshot_id,
+                    last_included_index: snap_idx,
+                    last_included_term: snap_term,
+                    offset,
+                    data: Bytes::copy_from_slice(&buf[..want]),
+                    done,
+                    send_ms,
+                });
+
+                let timeout = if done {
+                    Duration::from_secs(30)
+                } else {
+                    Duration::from_secs(5)
+                };
+                match tokio::time::timeout(timeout, ack_rx.recv()).await {
+                    Ok(Some(ack)) => {
+                        if ack.term > term {
+                            final_res.term = ack.term;
+                            break;
+                        }
+                        if ack.done {
+                            final_res.term = ack.term;
+                            final_res.success = ack.accepted;
+                            final_res.match_index = ack.match_index;
+                            final_res.echo_send_ms = ack.echo_send_ms;
+                            break;
+                        }
+                        if ack.accepted {
+                            offset = ack.next_offset;
+                        } else {
+                            offset = ack.next_offset.min(total_len);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            let _ = done_tx.send(final_res).await;
+        });
     }
 
     /// Computes the exact speculative 1-RTT result on the single-threaded RaftDriver
@@ -2432,6 +3498,19 @@ impl RaftDriver {
             .store(self.core.spec_pool_len(), Ordering::Release);
 
         // Mirror gauges into Prometheus metrics.
+        let now_ms = self.node.clock.now_ms();
+        self.node.metrics.is_ready.store(
+            u64::from(!self.node.is_draining() && self.core.leader_id().is_some()),
+            Ordering::Release,
+        );
+        self.node.metrics.lease_read_degraded.store(
+            u64::from(self.core.is_lease_degraded(now_ms)),
+            Ordering::Relaxed,
+        );
+        self.node
+            .metrics
+            .lease_read_degradations_total
+            .store(self.core.lease_degradations_total(), Ordering::Relaxed);
         self.node.metrics.raft_term.store(term, Ordering::Relaxed);
         self.node
             .metrics
@@ -2491,7 +3570,7 @@ impl RaftDriver {
         self.snapshot_in_progress = true;
         let snap_idx = self.applied_index;
         let snap_term = self.core.term_at(snap_idx).unwrap_or(self.core.term());
-        let curp_ids = self.core.committed_curp_snapshot_ids();
+        let curp_ids = self.core.collect_curp_ids_for_snapshot(snap_idx, snap_term);
         let snap_cluster_cfg = self.core.cluster_config().clone();
         let is_full = force_full
             || self.last_full_snap_index == 0
@@ -2500,29 +3579,78 @@ impl RaftDriver {
         let base_idx = self.last_full_snap_index;
         let rate = self.node.cfg.snapshot_rate_bytes_per_sec;
         let mvcc = Arc::clone(&self.node.mvcc);
+        // Pin exact MVCC point-in-time SYNCHRONOUSLY at `snap_idx` BEFORE subsequent entries apply!
+        let pit = mvcc.begin_snapshot(is_full, !is_full);
         let store = self.snap_store.clone();
         let wal = self.wal.clone();
         let pacer = Arc::clone(&self.pacer);
         let done_tx = self.snap_done_tx.clone();
 
         tokio::task::spawn_blocking(move || {
-            let captured = if is_full {
-                mvcc.snapshot_local_full()
-            } else {
-                mvcc.snapshot_local_delta()
-            };
-            let captured = match captured {
+            if is_full {
+                // True O(64 KiB) streaming local V3 full snapshot (`MVC3`) straight to disk!
+                let mut pit_opt = Some(pit);
+                let save_res = store.save_streaming_paced(
+                    SnapshotKind::Full,
+                    0,
+                    snap_idx,
+                    snap_term,
+                    rate,
+                    Some(&pacer),
+                    |w| {
+                        write_snapshot_envelope_v2_header(&curp_ids, Some(&snap_cluster_cfg), w)
+                            .map_err(kvox_storage::StorageError::Io)?;
+                        let p = pit_opt.take().ok_or_else(|| {
+                            kvox_storage::StorageError::Io(std::io::Error::other(
+                                "snapshot pin consumed twice",
+                            ))
+                        })?;
+                        let (_rev, segs) = mvcc.stream_local_full_pinned(p, w).map_err(|e| {
+                            kvox_storage::StorageError::Io(std::io::Error::other(e.to_string()))
+                        })?;
+                        Ok(segs)
+                    },
+                );
+                let referenced_segs = match save_res {
+                    Ok((_path, segs)) => segs,
+                    Err(e) => {
+                        tracing::warn!(snap_idx, error = %e, "background streaming local snapshot save failed");
+                        if let Some(tx) = notify {
+                            let _ = tx.send(Err(NodeError::Storage(e)));
+                        }
+                        let _ = done_tx.blocking_send(SnapDoneMsg {
+                            snap_idx,
+                            is_full: true,
+                            succeeded: false,
+                            referenced_segs: FxHashSet::default(),
+                            notify: None,
+                        });
+                        return;
+                    }
+                };
+                let _ = wal.purge_before(snap_idx);
+                let _ = done_tx.blocking_send(SnapDoneMsg {
+                    snap_idx,
+                    is_full: true,
+                    succeeded: true,
+                    referenced_segs,
+                    notify,
+                });
+                return;
+            }
+
+            let captured = match mvcc.snapshot_local_delta_pinned(pit) {
                 Ok(c) => c,
                 Err(e) => {
-                    tracing::warn!(snap_idx, error = %e, "background local snapshot capture failed");
+                    tracing::warn!(snap_idx, error = %e, "background local delta snapshot capture failed");
                     if let Some(tx) = notify {
                         let _ = tx.send(Err(NodeError::Mvcc(e)));
                     }
-                    let _ = done_tx.send(SnapDoneMsg {
+                    let _ = done_tx.blocking_send(SnapDoneMsg {
                         snap_idx,
-                        is_full,
+                        is_full: false,
                         succeeded: false,
-                        referenced_segs: rustc_hash::FxHashSet::default(),
+                        referenced_segs: FxHashSet::default(),
                         notify: None,
                     });
                     return;
@@ -2530,29 +3658,25 @@ impl RaftDriver {
             };
             let enveloped =
                 encode_snapshot_envelope_v2(&curp_ids, Some(&snap_cluster_cfg), &captured.data);
-            let snap = if is_full {
-                Snapshot::full(snap_idx, snap_term, enveloped)
-            } else {
-                Snapshot::delta(snap_idx, snap_term, base_idx, enveloped)
-            };
+            let snap = Snapshot::delta(snap_idx, snap_term, base_idx, enveloped);
             if let Err(e) = store.save_paced(&snap, rate, Some(&pacer)) {
-                tracing::warn!(snap_idx, error = %e, "background paced snapshot save failed");
+                tracing::warn!(snap_idx, error = %e, "background paced delta snapshot save failed");
                 if let Some(tx) = notify {
                     let _ = tx.send(Err(NodeError::Storage(e)));
                 }
-                let _ = done_tx.send(SnapDoneMsg {
+                let _ = done_tx.blocking_send(SnapDoneMsg {
                     snap_idx,
-                    is_full,
+                    is_full: false,
                     succeeded: false,
-                    referenced_segs: rustc_hash::FxHashSet::default(),
+                    referenced_segs: FxHashSet::default(),
                     notify: None,
                 });
                 return;
             }
             let _ = wal.purge_before(snap_idx);
-            let _ = done_tx.send(SnapDoneMsg {
+            let _ = done_tx.blocking_send(SnapDoneMsg {
                 snap_idx,
-                is_full,
+                is_full: false,
                 succeeded: true,
                 referenced_segs: captured.referenced_cold_segs,
                 notify,

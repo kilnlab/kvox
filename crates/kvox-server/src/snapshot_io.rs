@@ -3,21 +3,36 @@
 //! and `kvoxutl snapshot status` / `kvoxutl snapshot restore`.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use kvox_consensus::{encode_snapshot_envelope_v2, ClusterConfig, MemberInfo};
+use kvox_consensus::{write_snapshot_envelope_v2_header, ClusterConfig, MemberInfo};
 use kvox_mvcc::{MvccConfig, MvccStore, RangeCmd};
+use kvox_proto::etcdserverpb;
 use kvox_storage::{
-    ColdBackend, ColdLogConfig, DiskColdLog, Snapshot, SnapshotStore, SyncMode, Wal, WalConfig,
+    ColdBackend, ColdLogConfig, DiskColdLog, SnapshotKind, SnapshotStore, SyncMode, Wal, WalConfig,
     WalHardState, WalRecord,
 };
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+use tonic::Status;
 
 use crate::config::PeerSpec;
+use crate::grpc::ETCD_COMPAT_VERSION;
 use crate::node::KvoxNode;
+
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFileCleanup(PathBuf);
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 /// Offline snapshot container magic (`KSDB` = kvox snapshot database).
 pub const OFFLINE_SNAP_MAGIC: [u8; 4] = *b"KSDB";
@@ -51,6 +66,163 @@ pub struct OfflineSnapshotInfo {
     pub payload_len: u64,
     pub total_size: u64,
     pub sha256_hex: String,
+}
+
+/// True end-to-end O(64 KiB) streaming offline snapshot exporter for `Maintenance.Snapshot`.
+///
+/// Streams `MvccStore::stream_portable_snapshot` (`MVCS`) into a temporary staging file inside
+/// `<data_dir>/snap/`, patches the 64-byte `KSDB` v1 header + 512-byte alignment padding, and
+/// streams 32 KiB chunks over a bounded `tx` channel while incrementally hashing SHA-256 —
+/// eliminating any 2x–3x RSS spike even on multi-GiB databases.
+pub fn stream_offline_snapshot(
+    node: Arc<KvoxNode>,
+    tx: mpsc::Sender<Result<etcdserverpb::SnapshotResponse, Status>>,
+) {
+    let snap_dir = node.cfg.data_dir.join("snap");
+    let _ = fs::create_dir_all(&snap_dir);
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = snap_dir.join(format!(".export-{}-{seq}.tmp", std::process::id()));
+    let _cleanup = TempFileCleanup(tmp_path.clone());
+
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&tmp_path)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = tx.blocking_send(Err(Status::internal(format!(
+                "failed to create snapshot staging file: {e}"
+            ))));
+            return;
+        }
+    };
+
+    let raft_index = node.applied_index();
+    let raft_term = node.current_term();
+
+    // 1. Reserve 64-byte KSDB header and stream portable MVCS payload with 64 KiB buffer.
+    let meta = {
+        let mut bw = BufWriter::with_capacity(64 * 1024, &mut file);
+        if let Err(e) = bw.write_all(&[0u8; OFFLINE_SNAP_HEADER_LEN]) {
+            let _ = tx.blocking_send(Err(Status::internal(format!(
+                "snapshot staging header write failed: {e}"
+            ))));
+            return;
+        }
+        let m = match node.mvcc.stream_portable_snapshot(&mut bw) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(Status::internal(format!(
+                    "streaming snapshot capture failed: {e}"
+                ))));
+                return;
+            }
+        };
+        if let Err(e) = bw.flush() {
+            let _ = tx.blocking_send(Err(Status::internal(format!(
+                "snapshot staging flush failed: {e}"
+            ))));
+            return;
+        }
+        m
+    };
+
+    let raw_len = match file.seek(SeekFrom::End(0)) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = tx.blocking_send(Err(Status::internal(format!("snapshot seek failed: {e}"))));
+            return;
+        }
+    };
+    let payload_len = raw_len.saturating_sub(OFFLINE_SNAP_HEADER_LEN as u64);
+    let align = OFFLINE_SNAP_ALIGN as u64;
+    let aligned_len = raw_len.div_ceil(align).max(1) * align;
+    let pad = (aligned_len - raw_len) as usize;
+    if pad > 0 {
+        let zeros = [0u8; OFFLINE_SNAP_ALIGN];
+        if let Err(e) = file.write_all(&zeros[..pad]) {
+            let _ = tx.blocking_send(Err(Status::internal(format!(
+                "snapshot padding write failed: {e}"
+            ))));
+            return;
+        }
+    }
+
+    // 2. Patch the real 64-byte KSDB v1 header at offset 0.
+    let mut hdr = BytesMut::with_capacity(OFFLINE_SNAP_HEADER_LEN);
+    hdr.put_slice(&OFFLINE_SNAP_MAGIC);
+    hdr.put_u32_le(OFFLINE_SNAP_VERSION);
+    hdr.put_i64_le(meta.revision);
+    hdr.put_i64_le(meta.compact_revision);
+    hdr.put_u64_le(raft_index);
+    hdr.put_u64_le(raft_term);
+    hdr.put_u32_le(meta.kv_hash);
+    hdr.put_u32_le(0);
+    hdr.put_u64_le(meta.key_count);
+    hdr.put_u64_le(payload_len);
+    debug_assert_eq!(hdr.len(), OFFLINE_SNAP_HEADER_LEN);
+
+    if let Err(e) = file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| file.write_all(&hdr))
+    {
+        let _ = tx.blocking_send(Err(Status::internal(format!(
+            "snapshot header patch failed: {e}"
+        ))));
+        return;
+    }
+    if let Err(e) = file.seek(SeekFrom::Start(0)) {
+        let _ = tx.blocking_send(Err(Status::internal(format!(
+            "snapshot rewind failed: {e}"
+        ))));
+        return;
+    }
+
+    // 3. Stream 32 KiB chunks with backpressure while computing trailing SHA-256 incrementally!
+    let header = etcdserverpb::ResponseHeader {
+        cluster_id: node.cfg.cluster_id,
+        member_id: node.cfg.node_id,
+        revision: meta.revision,
+        raft_term,
+    };
+    let mut hasher = Sha256::new();
+    let mut sent = 0u64;
+    let mut chunk_buf = vec![0u8; OFFLINE_SNAP_STREAM_CHUNK];
+
+    while sent < aligned_len {
+        let want = ((aligned_len - sent) as usize).min(chunk_buf.len());
+        if let Err(e) = file.read_exact(&mut chunk_buf[..want]) {
+            let _ = tx.blocking_send(Err(Status::internal(format!(
+                "snapshot staging read failed: {e}"
+            ))));
+            return;
+        }
+        hasher.update(&chunk_buf[..want]);
+        let is_first = sent == 0;
+        sent += want as u64;
+        let remaining = aligned_len - sent;
+        let resp = etcdserverpb::SnapshotResponse {
+            header: if is_first { Some(header) } else { None },
+            remaining_bytes: remaining,
+            blob: Bytes::copy_from_slice(&chunk_buf[..want]),
+            version: ETCD_COMPAT_VERSION.into(),
+        };
+        if tx.blocking_send(Ok(resp)).is_err() {
+            return;
+        }
+    }
+
+    // 4. Final 32-byte SHA-256 checksum chunk (etcdctl snapshot save contract).
+    let digest = hasher.finalize();
+    let _ = tx.blocking_send(Ok(etcdserverpb::SnapshotResponse {
+        header: None,
+        remaining_bytes: 0,
+        blob: Bytes::copy_from_slice(digest.as_slice()),
+        version: ETCD_COMPAT_VERSION.into(),
+    }));
 }
 
 /// Captures a consistent, portable, SHA-256-protected offline snapshot from a live `KvoxNode`.
@@ -240,17 +412,114 @@ pub fn parse_and_verify_offline_snapshot(
     Ok((info, &body[OFFLINE_SNAP_HEADER_LEN..payload_end]))
 }
 
-/// Reads and verifies an offline snapshot file on disk (used by `kvoxutl snapshot status`).
+/// Reads and verifies an offline snapshot file on disk in O(64 KiB) RAM
+/// (used by `kvoxutl snapshot status` and `restore_offline_snapshot`).
 pub fn inspect_offline_snapshot(path: &Path) -> Result<OfflineSnapshotInfo, String> {
-    let raw =
-        fs::read(path).map_err(|e| format!("failed to read snapshot '{}': {e}", path.display()))?;
-    let (info, _payload) = parse_and_verify_offline_snapshot(&raw)?;
-    Ok(info)
+    let mut f = File::open(path)
+        .map_err(|e| format!("failed to open snapshot '{}': {e}", path.display()))?;
+    let total_size = f
+        .metadata()
+        .map_err(|e| format!("failed to stat snapshot '{}': {e}", path.display()))?
+        .len();
+    if total_size < (OFFLINE_SNAP_ALIGN + 32) as u64 {
+        return Err(format!(
+            "snapshot file too small ({total_size} bytes; expected >= {})",
+            OFFLINE_SNAP_ALIGN + 32
+        ));
+    }
+    if (total_size % OFFLINE_SNAP_ALIGN as u64) != 32 {
+        return Err(format!(
+            "snapshot file length {total_size} does not end with 512-byte-aligned body + 32-byte SHA-256 checksum"
+        ));
+    }
+
+    let body_len = total_size - 32;
+    let mut hdr = [0u8; OFFLINE_SNAP_HEADER_LEN];
+    f.read_exact(&mut hdr)
+        .map_err(|e| format!("failed to read snapshot header: {e}"))?;
+
+    if hdr[0..4] != OFFLINE_SNAP_MAGIC {
+        return Err(format!(
+            "invalid snapshot magic {:?}; expected {:?}",
+            &hdr[0..4],
+            OFFLINE_SNAP_MAGIC
+        ));
+    }
+    let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    if version != OFFLINE_SNAP_VERSION {
+        return Err(format!(
+            "unsupported snapshot container version {version} (expected {OFFLINE_SNAP_VERSION})"
+        ));
+    }
+    let revision = i64::from_le_bytes(hdr[8..16].try_into().unwrap_or([0; 8]));
+    let compact_revision = i64::from_le_bytes(hdr[16..24].try_into().unwrap_or([0; 8]));
+    let raft_index = u64::from_le_bytes(hdr[24..32].try_into().unwrap_or([0; 8]));
+    let raft_term = u64::from_le_bytes(hdr[32..40].try_into().unwrap_or([0; 8]));
+    let kv_hash = u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]);
+    let key_count = u64::from_le_bytes(hdr[48..56].try_into().unwrap_or([0; 8]));
+    let payload_len = u64::from_le_bytes(hdr[56..64].try_into().unwrap_or([0; 8]));
+
+    let payload_end = (OFFLINE_SNAP_HEADER_LEN as u64)
+        .checked_add(payload_len)
+        .ok_or_else(|| "snapshot payload_len overflow".to_string())?;
+    if payload_end > body_len {
+        return Err(format!(
+            "snapshot payload_len {payload_len} exceeds body size {}",
+            body_len - OFFLINE_SNAP_HEADER_LEN as u64
+        ));
+    }
+
+    // Stream-verify SHA-256 and zero padding in 64 KiB chunks.
+    let mut hasher = Sha256::new();
+    hasher.update(hdr);
+    let mut pos = OFFLINE_SNAP_HEADER_LEN as u64;
+    let mut buf = [0u8; 64 * 1024];
+    while pos < body_len {
+        let want = ((body_len - pos) as usize).min(buf.len());
+        f.read_exact(&mut buf[..want])
+            .map_err(|e| format!("failed to read snapshot body: {e}"))?;
+        hasher.update(&buf[..want]);
+        // Check alignment padding tail is strictly zero.
+        let chunk_end = pos + want as u64;
+        if chunk_end > payload_end {
+            let pad_start = payload_end.saturating_sub(pos) as usize;
+            if buf[pad_start..want].iter().any(|&b| b != 0) {
+                return Err("non-zero bytes found in snapshot alignment padding".to_string());
+            }
+        }
+        pos = chunk_end;
+    }
+
+    let mut expected_sha = [0u8; 32];
+    f.read_exact(&mut expected_sha)
+        .map_err(|e| format!("failed to read snapshot trailing sha256: {e}"))?;
+    let actual_sha = hasher.finalize();
+    if actual_sha.as_slice() != expected_sha {
+        return Err(format!(
+            "snapshot SHA-256 checksum mismatch (expected {}, got {})",
+            hex_encode(&expected_sha),
+            hex_encode(actual_sha.as_slice())
+        ));
+    }
+
+    Ok(OfflineSnapshotInfo {
+        version,
+        revision,
+        compact_revision,
+        raft_index,
+        raft_term,
+        kv_hash,
+        key_count,
+        payload_len,
+        total_size,
+        sha256_hex: hex_encode(actual_sha.as_slice()),
+    })
 }
 
 /// Restores a verified offline snapshot into a fresh node `data_dir` initialized for a
-/// brand-new Raft cluster topology (`wal/`, `snap/`, `cold/`), preserving all KV entries,
-/// uncompacted history, leases, alarms, and exact `revision` / `compact_revision`.
+/// brand-new Raft cluster topology (`wal/`, `snap/`, `cold/`) in O(64 KiB) streaming RAM,
+/// preserving all KV entries, uncompacted history, leases, alarms, Auth/RBAC, and exact
+/// `revision` / `compact_revision`.
 #[allow(clippy::too_many_arguments)]
 pub fn restore_offline_snapshot(
     snap_path: &Path,
@@ -283,9 +552,8 @@ pub fn restore_offline_snapshot(
         }
     }
 
-    let raw = fs::read(snap_path)
-        .map_err(|e| format!("failed to read snapshot '{}': {e}", snap_path.display()))?;
-    let (info, mvcp_payload) = parse_and_verify_offline_snapshot(&raw)?;
+    // 0. Stream-verify integrity & extract metadata in O(64 KiB) RAM.
+    let info = inspect_offline_snapshot(snap_path)?;
 
     let p_scheme = if peer_tls { "https" } else { "http" };
     let c_scheme = if client_tls { "https" } else { "http" };
@@ -313,27 +581,36 @@ pub fn restore_offline_snapshot(
     let snap_dir = data_dir.join("snap");
     let cold_dir = data_dir.join("cold");
 
-    // 1. Restore portable MVCC state into fresh DiskColdLog + MvccStore.
+    // 1. Stream-restore portable MVCC payload directly from file into fresh DiskColdLog + MvccStore.
     let cold_cfg = ColdLogConfig::new(cold_dir, sync_mode);
     let cold_log = Arc::new(
         DiskColdLog::open(cold_cfg).map_err(|e| format!("failed to initialize cold log: {e}"))?,
     );
     let mvcc = MvccStore::with_cold_backend(cold_log.clone(), MvccConfig::default());
-    mvcc.restore_snapshot(mvcp_payload)
+    let mut snap_file = File::open(snap_path)
+        .map_err(|e| format!("failed to reopen snapshot '{}': {e}", snap_path.display()))?;
+    snap_file
+        .seek(SeekFrom::Start(OFFLINE_SNAP_HEADER_LEN as u64))
+        .map_err(|e| format!("failed to seek snapshot payload: {e}"))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, snap_file.take(info.payload_len));
+    mvcc.restore_snapshot_reader(&mut reader)
         .map_err(|e| format!("failed to restore MVCC state from snapshot: {e}"))?;
     cold_log
         .sync()
         .map_err(|e| format!("failed to sync restored cold log: {e}"))?;
 
-    // 2. Persist local full snapshot at (last_index = 1, last_term = 1) with new ClusterConfig.
-    let local_full = mvcc
-        .snapshot_local_full()
-        .map_err(|e| format!("failed to capture restored local snapshot: {e}"))?;
-    let enveloped = encode_snapshot_envelope_v2(&[], Some(&cluster_cfg), &local_full.data);
+    // 2. Stream-persist local V3 full snapshot (`MVC3`) at (last_index = 1, last_term = 1).
     let snap_store = SnapshotStore::open(snap_dir, sync_mode)
         .map_err(|e| format!("failed to open snapshot store: {e}"))?;
     snap_store
-        .save(&Snapshot::full(1, 1, enveloped))
+        .save_streaming_paced(SnapshotKind::Full, 0, 1, 1, 0, None, |w| {
+            write_snapshot_envelope_v2_header(&[], Some(&cluster_cfg), w)
+                .map_err(kvox_storage::StorageError::Io)?;
+            mvcc.stream_local_full(w).map_err(|e| {
+                kvox_storage::StorageError::Io(std::io::Error::other(e.to_string()))
+            })?;
+            Ok(())
+        })
         .map_err(|e| format!("failed to persist restored local snapshot: {e}"))?;
 
     // 3. Initialize WAL with HardState(term=1) and committed ClusterConfig at index 1.

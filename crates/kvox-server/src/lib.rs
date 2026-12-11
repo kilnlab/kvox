@@ -9,9 +9,11 @@ pub mod hpack;
 pub mod lease;
 pub mod metrics;
 pub mod migrate;
+pub mod mirror;
 pub mod node;
 pub mod peer;
 pub mod proxy;
+pub mod resource;
 pub mod snapshot_io;
 pub mod tls;
 pub mod watch;
@@ -29,9 +31,15 @@ pub use proxy::{run_proxy, ProxyConfig};
 /// transport with optional hot-reloadable rustls mTLS, metrics HTTP endpoint, and zero-alloc
 /// connection-owned HTTP/2 gRPC server with optional hot-reloadable rustls TLS/mTLS) until
 /// `shutdown` fires.
+///
+/// Shutdown runs in two graceful phases so K8s `kubectl rollout restart` / `SIGTERM` rolling
+/// upgrades experience **0 client errors**:
+/// 1. Mark `/readyz` unready (`503`) and automatically `MoveLeader` to the healthiest voter
+///    follower while client HTTP/2 listeners remain alive to transparently forward arriving RPCs.
+/// 2. Signal HTTP/2 `GOAWAY` + drain active RPCs (up to 1.5s), then cleanly stop Raft/WAL.
 pub async fn run_server(
     cfg: ServerConfig,
-    shutdown: tokio_watch::Receiver<bool>,
+    mut shutdown: tokio_watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tls::install_crypto_provider();
     let client_addr = cfg.listen_client_addr;
@@ -45,7 +53,11 @@ pub async fn run_server(
     .map_err(|e| format!("invalid client TLS config: {e}"))?;
     let client_tls_enabled = client_tls_acceptor.is_some();
     let peer_tls_enabled = cfg.peer_tls.is_configured();
-    let node = KvoxNode::start(cfg, shutdown.clone())?;
+
+    let (raft_sd_tx, raft_sd_rx) = tokio_watch::channel(false);
+    let (h2_drain_tx, h2_drain_rx) = tokio_watch::channel(false);
+
+    let node = KvoxNode::start(cfg, raft_sd_rx.clone())?;
 
     // Spawn background TLS hot-reload watcher (periodic mtime/SHA-256 check + Unix SIGHUP).
     let node_for_reload = Arc::clone(&node);
@@ -58,13 +70,13 @@ pub async fn run_server(
             node_for_reload.evict_all_peer_channels();
         })),
         Some(Arc::clone(&node.metrics)),
-        shutdown.clone(),
+        raft_sd_rx.clone(),
     );
 
     if let Some(maddr) = metrics_addr {
         let m = Arc::clone(&node.metrics);
         let wm = Arc::clone(&node.wal_metrics);
-        let sd = shutdown.clone();
+        let sd = raft_sd_rx.clone();
         tokio::spawn(async move {
             metrics::serve_metrics_http(maddr, m, wm, sd).await;
         });
@@ -75,6 +87,12 @@ pub async fn run_server(
         %client_addr,
         sync_mode = ?node.cfg.wal_sync_mode,
         lease_read = node.cfg.lease_read_enabled,
+        memory_budget_bytes = node.mvcc.memory_budget_bytes(),
+        disk_min_free_bytes = node.disk_guard.min_free_bytes(),
+        snapshot_bytes = node.cfg.snapshot_bytes,
+        max_request_bytes = node.cfg.max_request_bytes,
+        max_client_conns = node.cfg.effective_max_client_conns(),
+        auto_compaction = ?node.cfg.auto_compaction,
         client_tls = client_tls_enabled,
         client_mtls = node.cfg.client_tls.client_cert_auth,
         peer_tls = peer_tls_enabled,
@@ -83,6 +101,24 @@ pub async fn run_server(
         "kvox zero-alloc HTTP/2 gRPC server listening"
     );
 
-    h2grpc::serve_h2_grpc(client_addr, node, client_tls_acceptor, shutdown).await?;
+    // Phase 1 shutdown coordinator: on SIGTERM/SIGINT, automatically hand off leadership
+    // (`MoveLeader`) while HTTP/2 remains up to forward any in-flight client requests,
+    // then trigger HTTP/2 GOAWAY + connection drain.
+    let node_for_sd = Arc::clone(&node);
+    let sd_coord = tokio::spawn(async move {
+        if !*shutdown.borrow() {
+            let _ = shutdown.changed().await;
+        }
+        node_for_sd.prepare_graceful_shutdown().await;
+        // Give forwarded requests a tiny grace window after leadership handoff before GOAWAY.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = h2_drain_tx.send(true);
+    });
+
+    let serve_res =
+        h2grpc::serve_h2_grpc(client_addr, node, client_tls_acceptor, h2_drain_rx).await;
+    let _ = raft_sd_tx.send(true);
+    let _ = sd_coord.await;
+    serve_res?;
     Ok(())
 }

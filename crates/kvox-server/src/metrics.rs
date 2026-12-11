@@ -88,6 +88,17 @@ pub struct ServerMetrics {
     pub watch_events_sent_total: AtomicU64,
     pub watch_slow_recoveries_total: AtomicU64,
     pub tls_reloads_total: AtomicU64,
+    pub process_rss_bytes: AtomicU64,
+    pub memory_budget_bytes: AtomicU64,
+    pub disk_avail_bytes: AtomicU64,
+    pub disk_min_free_bytes: AtomicU64,
+    pub paged_index_blocks: AtomicU64,
+    pub lease_read_degraded: AtomicU64,
+    pub lease_read_degradations_total: AtomicU64,
+    pub auto_compactions_total: AtomicU64,
+    pub connections_rejected_total: AtomicU64,
+    pub inflight_rejected_total: AtomicU64,
+    pub is_ready: AtomicU64,
     pub range_latency: AtomicLatencyHistogram,
     pub put_latency: AtomicLatencyHistogram,
     pub txn_latency: AtomicLatencyHistogram,
@@ -158,7 +169,27 @@ impl ServerMetrics {
              # TYPE kvox_watch_slow_recoveries_total counter\n\
              kvox_watch_slow_recoveries_total {}\n\
              # TYPE kvox_tls_reloads_total counter\n\
-             kvox_tls_reloads_total {}\n",
+             kvox_tls_reloads_total {}\n\
+             # TYPE kvox_process_rss_bytes gauge\n\
+             kvox_process_rss_bytes {}\n\
+             # TYPE kvox_memory_budget_bytes gauge\n\
+             kvox_memory_budget_bytes {}\n\
+             # TYPE kvox_disk_avail_bytes gauge\n\
+             kvox_disk_avail_bytes {}\n\
+             # TYPE kvox_disk_min_free_bytes gauge\n\
+             kvox_disk_min_free_bytes {}\n\
+             # TYPE kvox_paged_index_blocks gauge\n\
+             kvox_paged_index_blocks {}\n\
+             # TYPE kvox_lease_read_degraded gauge\n\
+             kvox_lease_read_degraded {}\n\
+             # TYPE kvox_lease_read_degradations_total counter\n\
+             kvox_lease_read_degradations_total {}\n\
+             # TYPE kvox_auto_compactions_total counter\n\
+             kvox_auto_compactions_total {}\n\
+             # TYPE kvox_connections_rejected_total counter\n\
+             kvox_connections_rejected_total {}\n\
+             # TYPE kvox_inflight_rejected_total counter\n\
+             kvox_inflight_rejected_total {}\n",
             self.kv_range_total.load(Ordering::Relaxed),
             self.kv_put_total.load(Ordering::Relaxed),
             self.kv_delete_total.load(Ordering::Relaxed),
@@ -188,6 +219,16 @@ impl ServerMetrics {
             self.watch_events_sent_total.load(Ordering::Relaxed),
             self.watch_slow_recoveries_total.load(Ordering::Relaxed),
             self.tls_reloads_total.load(Ordering::Relaxed),
+            self.process_rss_bytes.load(Ordering::Relaxed),
+            self.memory_budget_bytes.load(Ordering::Relaxed),
+            self.disk_avail_bytes.load(Ordering::Relaxed),
+            self.disk_min_free_bytes.load(Ordering::Relaxed),
+            self.paged_index_blocks.load(Ordering::Relaxed),
+            self.lease_read_degraded.load(Ordering::Relaxed),
+            self.lease_read_degradations_total.load(Ordering::Relaxed),
+            self.auto_compactions_total.load(Ordering::Relaxed),
+            self.connections_rejected_total.load(Ordering::Relaxed),
+            self.inflight_rejected_total.load(Ordering::Relaxed),
         );
 
         // WAL fsync duration Prometheus histogram
@@ -266,8 +307,29 @@ pub async fn serve_metrics_http(
                         _ => return,
                     };
                     let req = String::from_utf8_lossy(&buf[..n]);
+                    let ready = m.is_ready.load(Ordering::Acquire) != 0;
                     let (status, content_type, body) = if req.starts_with("GET /health") {
-                        ("200 OK", "application/json", "{\"health\":\"true\"}\n".to_string())
+                        if ready {
+                            ("200 OK", "application/json", "{\"health\":\"true\"}\n".to_string())
+                        } else {
+                            (
+                                "503 Service Unavailable",
+                                "application/json",
+                                "{\"health\":\"false\"}\n".to_string(),
+                            )
+                        }
+                    } else if req.starts_with("GET /livez") {
+                        ("200 OK", "text/plain", "ok\n".to_string())
+                    } else if req.starts_with("GET /readyz") {
+                        if ready {
+                            ("200 OK", "text/plain", "ok\n".to_string())
+                        } else {
+                            (
+                                "503 Service Unavailable",
+                                "text/plain",
+                                "not ready\n".to_string(),
+                            )
+                        }
                     } else if req.starts_with("GET /metrics") {
                         ("200 OK", "text/plain; version=0.0.4", m.render_prometheus(&wm))
                     } else {

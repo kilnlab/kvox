@@ -1,7 +1,7 @@
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures::Stream;
 use kvox_consensus::{ConsensusError, MemberInfo, ProposeId};
@@ -29,7 +29,7 @@ use rand::RngCore;
 use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::StreamExt;
+use tokio_stream::{StreamExt, StreamMap};
 use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -75,6 +75,9 @@ pub fn map_node_err(err: NodeError) -> Status {
         NodeError::Mvcc(MvccError::NoSpace) => {
             Status::resource_exhausted("etcdserver: mvcc: database space exceeded")
         }
+        NodeError::Mvcc(MvccError::ResponseTooLarge(limit)) => Status::resource_exhausted(format!(
+            "etcdserver: mvcc: range response exceeded safe limit ({limit} bytes); use --limit pagination or RangeStream"
+        )),
         NodeError::Mvcc(MvccError::LeaseNotFound(_)) => {
             Status::not_found("etcdserver: requested lease not found")
         }
@@ -134,6 +137,9 @@ pub fn map_node_err(err: NodeError) -> Status {
         }
         NodeError::NoLeader => Status::unavailable("etcdserver: no leader"),
         NodeError::InvalidArgument(msg) => Status::invalid_argument(msg),
+        NodeError::ResourceExhausted(msg) => {
+            Status::resource_exhausted(format!("etcdserver: {msg}"))
+        }
         NodeError::Consensus(ConsensusError::MemberAlreadyExists(_)) => {
             Status::failed_precondition("etcdserver: member ID already exist")
         }
@@ -166,6 +172,9 @@ pub fn map_node_err(err: NodeError) -> Status {
         NodeError::Consensus(ConsensusError::NotSupportedForLearner) => {
             Status::failed_precondition("etcdserver: rpc not supported for learner")
         }
+        NodeError::Consensus(ConsensusError::TransferInProgress) => {
+            Status::unavailable("etcdserver: leader transfer in progress")
+        }
         NodeError::Consensus(_) | NodeError::Canceled => {
             Status::unavailable("etcdserver: leader changed")
         }
@@ -195,6 +204,82 @@ impl GrpcService {
 
     fn map_err(err: NodeError) -> Status {
         map_node_err(err)
+    }
+
+    #[inline]
+    fn is_pre_append_handoff_err(err: &NodeError) -> bool {
+        matches!(
+            err,
+            NodeError::NoLeader
+                | NodeError::Forward(_)
+                | NodeError::Consensus(
+                    ConsensusError::NotLeader { .. }
+                        | ConsensusError::TransferInProgress
+                        | ConsensusError::LeaderNotReady
+                )
+        )
+    }
+
+    #[inline]
+    fn is_read_retryable_err(err: &NodeError) -> bool {
+        Self::is_pre_append_handoff_err(err) || matches!(err, NodeError::Canceled)
+    }
+
+    #[inline]
+    fn is_transient_forward_status(status: &Status) -> bool {
+        if status.code() == tonic::Code::Cancelled && status.message() == "operation was canceled" {
+            // `hyper::Error(Kind::Canceled)` emitted locally BEFORE wire dispatch when the
+            // target peer emits a graceful gRFC A9 HTTP/2 GOAWAY during rolling restart.
+            return true;
+        }
+        if status.code() != tonic::Code::Unavailable {
+            return false;
+        }
+        let m = status.message();
+        m.contains("no leader")
+            || m.contains("leader changed")
+            || m.contains("transfer")
+            || m.contains("not leader")
+            || m.contains("transport error")
+            || m.contains("tcp connect error")
+            || m.contains("connection")
+            || m.contains("GOAWAY")
+            || m.contains("h2 protocol")
+            || m.contains("broken pipe")
+            || m.contains("reset")
+            || m.contains("closed")
+    }
+
+    /// Waits briefly for leadership handoff (`MoveLeader`) to converge to a remote leader
+    /// when this node is not leader or is actively draining for graceful shutdown.
+    async fn resolve_remote_leader_channel(
+        &self,
+        attempt: usize,
+    ) -> Result<Option<(u64, tonic::transport::Channel)>, Status> {
+        let lid = self.node.leader_id();
+        if lid == Some(self.node.cfg.node_id) {
+            if !self.node.is_draining() && self.node.is_leader() {
+                return Ok(None);
+            }
+            if self.node.shared.voter_count.load(Ordering::Acquire) <= 1 {
+                return Err(Status::unavailable("etcdserver: server is shutting down"));
+            }
+            tokio::time::sleep(Duration::from_millis((20 + attempt as u64 * 10).min(80))).await;
+            return Ok(None);
+        }
+        let Some(target) = lid else {
+            tokio::time::sleep(Duration::from_millis((25 + attempt as u64 * 10).min(80))).await;
+            return Ok(None);
+        };
+        match self.node.leader_channel().await {
+            Ok(ch) => Ok(Some((target, ch))),
+            Err(e) if Self::is_pre_append_handoff_err(&e) => {
+                self.node.evict_peer_channel(target);
+                tokio::time::sleep(Duration::from_millis((25 + attempt as u64 * 10).min(80))).await;
+                Ok(None)
+            }
+            Err(e) => Err(Self::map_err(e)),
+        }
     }
 
     #[inline]
@@ -360,43 +445,169 @@ impl Kv for GrpcService {
         let serializable = req.serializable;
         let keys_only = req.keys_only;
 
-        if !serializable && !self.node.is_leader() {
-            let lid = self.node.leader_id();
-            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = Self::forward_kv_client(ch);
-            let res = client.range(self.forward_req(req, &token)).await;
-            if res.is_err() {
-                if let Some(id) = lid {
-                    self.node.evict_peer_channel(id);
+        const MAX_HANDOFF_ATTEMPTS: usize = 30;
+        for attempt in 0..MAX_HANDOFF_ATTEMPTS {
+            if !serializable && (!self.node.is_leader() || self.node.is_draining()) {
+                let Some((lid, ch)) = self.resolve_remote_leader_channel(attempt).await? else {
+                    continue;
+                };
+                let mut client = Self::forward_kv_client(ch);
+                match client.range(self.forward_req(req.clone(), &token)).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(st) => {
+                        self.node.evict_peer_channel(lid);
+                        if Self::is_transient_forward_status(&st)
+                            && attempt + 1 < MAX_HANDOFF_ATTEMPTS
+                        {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                        return Err(st);
+                    }
                 }
             }
-            return res;
-        }
 
-        let t0 = Instant::now();
-        let cmd = RangeCmd::from_proto(req);
-        let out = self
-            .node
-            .range(&cmd, serializable)
-            .await
-            .map_err(Self::map_err)?;
-        self.node
-            .metrics
-            .range_latency
-            .observe_ns(t0.elapsed().as_nanos() as u64);
-        Ok(Response::new(self.convert_range(out, keys_only)))
+            let t0 = Instant::now();
+            let cmd = RangeCmd::from_proto(req.clone());
+            match self.node.range(&cmd, serializable).await {
+                Ok(out) => {
+                    self.node
+                        .metrics
+                        .range_latency
+                        .observe_ns(t0.elapsed().as_nanos() as u64);
+                    return Ok(Response::new(self.convert_range(out, keys_only)));
+                }
+                Err(e)
+                    if !serializable
+                        && Self::is_read_retryable_err(&e)
+                        && attempt + 1 < MAX_HANDOFF_ATTEMPTS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(Self::map_err(e)),
+            }
+        }
+        Err(Status::unavailable("etcdserver: no leader"))
     }
 
     async fn range_stream(
         &self,
         request: Request<etcdserverpb::RangeRequest>,
     ) -> Result<Response<Self::RangeStreamStream>, Status> {
-        let resp = self.range(request).await?.into_inner();
-        let item = etcdserverpb::RangeStreamResponse {
-            range_response: Some(resp),
-        };
-        let stream = tokio_stream::once(Ok(item));
-        Ok(Response::new(Box::pin(stream)))
+        let token = self.extract_creds(&request);
+        let req = request.into_inner();
+        if self.node.is_auth_enabled() {
+            self.node
+                .check_kv_permission(&token, &req.key, &req.range_end, false)
+                .map_err(Self::map_err)?;
+        }
+        let serializable = req.serializable;
+        let keys_only = req.keys_only;
+
+        if !serializable && (!self.node.is_leader() || self.node.is_draining()) {
+            let lid = self.node.leader_id();
+            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
+            let mut client = Self::forward_kv_client(ch);
+            let res = client.range_stream(self.forward_req(req, &token)).await;
+            match res {
+                Ok(resp) => {
+                    let inner = resp.into_inner();
+                    return Ok(Response::new(Box::pin(inner)));
+                }
+                Err(st) => {
+                    if let Some(id) = lid {
+                        self.node.evict_peer_channel(id);
+                    }
+                    return Err(st);
+                }
+            }
+        }
+
+        // Single-key, count_only, or custom non-ascending sort -> serve via one page.
+        if req.range_end.is_empty() || req.count_only || req.sort_order != 0 || req.sort_target != 0
+        {
+            let cmd = RangeCmd::from_proto(req);
+            let out = self
+                .node
+                .range_stream_page(&cmd, serializable)
+                .await
+                .map_err(Self::map_err)?;
+            let resp = self.convert_range(out, keys_only);
+            let item = etcdserverpb::RangeStreamResponse {
+                range_response: Some(resp),
+            };
+            return Ok(Response::new(Box::pin(tokio_stream::once(Ok(item)))));
+        }
+
+        // Paginated streaming range at a single consistent snapshot revision so callers can
+        // stream arbitrarily large datasets in bounded memory without tripping the non-streaming fuse.
+        let svc = self.clone();
+        let (tx, rx) = mpsc::channel::<Result<etcdserverpb::RangeStreamResponse, Status>>(4);
+        tokio::spawn(async move {
+            const PAGE_SIZE: i64 = 512;
+            let user_limit = req.limit;
+            let mut remaining = if user_limit > 0 { user_limit } else { i64::MAX };
+            let mut cursor = req.key.clone();
+            let range_end = req.range_end.clone();
+            let mut pin_rev = req.revision;
+            let mut first_page = true;
+
+            loop {
+                let page_limit = remaining.min(PAGE_SIZE);
+                let mut page_req = req.clone();
+                page_req.key = cursor.clone();
+                page_req.range_end = range_end.clone();
+                page_req.limit = page_limit;
+                page_req.revision = pin_rev;
+                let cmd = RangeCmd::from_proto(page_req);
+
+                let out = match svc
+                    .node
+                    .range_stream_page(&cmd, serializable || !first_page)
+                    .await
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = tx.send(Err(Self::map_err(e))).await;
+                        return;
+                    }
+                };
+                if first_page && pin_rev <= 0 {
+                    pin_rev = out.revision;
+                }
+                first_page = false;
+
+                let last_key = out.kvs.last().map(|kv| kv.key.clone());
+                let fetched = out.kvs.len() as i64;
+                let has_more = out.more && fetched > 0;
+                remaining = remaining.saturating_sub(fetched);
+                let done = !has_more || remaining == 0;
+
+                let mut resp = svc.convert_range(out, keys_only);
+                resp.more = !done;
+                if tx
+                    .send(Ok(etcdserverpb::RangeStreamResponse {
+                        range_response: Some(resp),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                if done {
+                    return;
+                }
+                let Some(lk) = last_key else {
+                    return;
+                };
+                let mut next_key = Vec::with_capacity(lk.len() + 1);
+                next_key.extend_from_slice(&lk);
+                next_key.push(0);
+                cursor = bytes::Bytes::from(next_key);
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
     async fn put(
@@ -410,38 +621,59 @@ impl Kv for GrpcService {
                 .check_kv_permission(&token, &req.key, &[], true)
                 .map_err(Self::map_err)?;
         }
-        if !self.node.is_leader() {
-            let lid = self.node.leader_id();
-            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = Self::forward_kv_client(ch);
-            let res = client.put(self.forward_req(req, &token)).await;
-            if res.is_err() {
-                if let Some(id) = lid {
-                    self.node.evict_peer_channel(id);
+
+        const MAX_HANDOFF_ATTEMPTS: usize = 30;
+        for attempt in 0..MAX_HANDOFF_ATTEMPTS {
+            if !self.node.is_leader() || self.node.is_draining() {
+                let Some((lid, ch)) = self.resolve_remote_leader_channel(attempt).await? else {
+                    continue;
+                };
+                let mut client = Self::forward_kv_client(ch);
+                match client.put(self.forward_req(req.clone(), &token)).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(st) => {
+                        self.node.evict_peer_channel(lid);
+                        if Self::is_transient_forward_status(&st)
+                            && attempt + 1 < MAX_HANDOFF_ATTEMPTS
+                        {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            continue;
+                        }
+                        return Err(st);
+                    }
                 }
             }
-            return res;
+
+            let est_cost = 256 + req.key.len() + req.value.len();
+            self.node
+                .enforce_write_quota(est_cost)
+                .await
+                .map_err(Self::map_err)?;
+            self.node
+                .metrics
+                .kv_put_total
+                .fetch_add(1, Ordering::Relaxed);
+            let t0 = Instant::now();
+            let cmd = StateMachineCommand::Put(PutCmd::from_proto(req.clone()));
+            match self.node.propose(cmd).await {
+                Ok(CommandResult::Put(out)) => {
+                    self.node
+                        .metrics
+                        .put_latency
+                        .observe_ns(t0.elapsed().as_nanos() as u64);
+                    return Ok(Response::new(self.convert_put(out)));
+                }
+                Ok(_) => return Err(Status::internal("unexpected command result for Put")),
+                Err(e)
+                    if Self::is_pre_append_handoff_err(&e)
+                        && attempt + 1 < MAX_HANDOFF_ATTEMPTS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(Self::map_err(e)),
+            }
         }
-        let est_cost = 256 + req.key.len() + req.value.len();
-        self.node
-            .enforce_write_quota(est_cost)
-            .await
-            .map_err(Self::map_err)?;
-        self.node
-            .metrics
-            .kv_put_total
-            .fetch_add(1, Ordering::Relaxed);
-        let t0 = Instant::now();
-        let cmd = StateMachineCommand::Put(PutCmd::from_proto(req));
-        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
-        self.node
-            .metrics
-            .put_latency
-            .observe_ns(t0.elapsed().as_nanos() as u64);
-        match res {
-            CommandResult::Put(out) => Ok(Response::new(self.convert_put(out))),
-            _ => Err(Status::internal("unexpected command result for Put")),
-        }
+        Err(Status::unavailable("etcdserver: no leader"))
     }
 
     async fn delete_range(
@@ -455,30 +687,55 @@ impl Kv for GrpcService {
                 .check_kv_permission(&token, &req.key, &req.range_end, true)
                 .map_err(Self::map_err)?;
         }
-        if !self.node.is_leader() {
-            let lid = self.node.leader_id();
-            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = Self::forward_kv_client(ch);
-            let res = client.delete_range(self.forward_req(req, &token)).await;
-            if res.is_err() {
-                if let Some(id) = lid {
-                    self.node.evict_peer_channel(id);
+
+        const MAX_HANDOFF_ATTEMPTS: usize = 30;
+        for attempt in 0..MAX_HANDOFF_ATTEMPTS {
+            if !self.node.is_leader() || self.node.is_draining() {
+                let Some((lid, ch)) = self.resolve_remote_leader_channel(attempt).await? else {
+                    continue;
+                };
+                let mut client = Self::forward_kv_client(ch);
+                match client
+                    .delete_range(self.forward_req(req.clone(), &token))
+                    .await
+                {
+                    Ok(resp) => return Ok(resp),
+                    Err(st) => {
+                        self.node.evict_peer_channel(lid);
+                        if Self::is_transient_forward_status(&st)
+                            && attempt + 1 < MAX_HANDOFF_ATTEMPTS
+                        {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            continue;
+                        }
+                        return Err(st);
+                    }
                 }
             }
-            return res;
+            self.node
+                .metrics
+                .kv_delete_total
+                .fetch_add(1, Ordering::Relaxed);
+            let cmd = StateMachineCommand::DeleteRange(DeleteRangeCmd::from_proto(req.clone()));
+            match self.node.propose(cmd).await {
+                Ok(CommandResult::DeleteRange(out)) => {
+                    return Ok(Response::new(self.convert_delete(out)));
+                }
+                Ok(_) => {
+                    return Err(Status::internal(
+                        "unexpected command result for DeleteRange",
+                    ));
+                }
+                Err(e)
+                    if Self::is_pre_append_handoff_err(&e)
+                        && attempt + 1 < MAX_HANDOFF_ATTEMPTS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(Self::map_err(e)),
+            }
         }
-        self.node
-            .metrics
-            .kv_delete_total
-            .fetch_add(1, Ordering::Relaxed);
-        let cmd = StateMachineCommand::DeleteRange(DeleteRangeCmd::from_proto(req));
-        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
-        match res {
-            CommandResult::DeleteRange(out) => Ok(Response::new(self.convert_delete(out))),
-            _ => Err(Status::internal(
-                "unexpected command result for DeleteRange",
-            )),
-        }
+        Err(Status::unavailable("etcdserver: no leader"))
     }
 
     async fn txn(
@@ -488,60 +745,80 @@ impl Kv for GrpcService {
         let token = self.extract_creds(&request);
         let req = request.into_inner();
         let auth_enabled = self.node.is_auth_enabled();
-        if !self.node.is_leader() {
-            if auth_enabled {
-                let txn_check = TxnCmd::from_proto(req.clone());
-                self.node
-                    .check_txn_permission(&token, &txn_check)
-                    .map_err(Self::map_err)?;
-            }
-            let lid = self.node.leader_id();
-            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = Self::forward_kv_client(ch);
-            let res = client.txn(self.forward_req(req, &token)).await;
-            if res.is_err() {
-                if let Some(id) = lid {
-                    self.node.evict_peer_channel(id);
-                }
-            }
-            return res;
-        }
-        self.node
-            .metrics
-            .kv_txn_total
-            .fetch_add(1, Ordering::Relaxed);
-        let txn_cmd = TxnCmd::from_proto(req);
+        let txn_cmd = TxnCmd::from_proto(req.clone());
         if auth_enabled {
             self.node
                 .check_txn_permission(&token, &txn_cmd)
                 .map_err(Self::map_err)?;
         }
-        if txn_cmd.is_readonly() {
-            let out = self
-                .node
-                .eval_readonly_txn(&txn_cmd)
-                .await
-                .map_err(Self::map_err)?;
-            return Ok(Response::new(self.convert_txn(out)));
-        }
+        let is_readonly = txn_cmd.is_readonly();
         let est_cost = txn_cmd.estimated_write_bytes();
-        if est_cost > 0 {
+
+        const MAX_HANDOFF_ATTEMPTS: usize = 30;
+        for attempt in 0..MAX_HANDOFF_ATTEMPTS {
+            if !self.node.is_leader() || self.node.is_draining() {
+                let Some((lid, ch)) = self.resolve_remote_leader_channel(attempt).await? else {
+                    continue;
+                };
+                let mut client = Self::forward_kv_client(ch);
+                match client.txn(self.forward_req(req.clone(), &token)).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(st) => {
+                        self.node.evict_peer_channel(lid);
+                        if Self::is_transient_forward_status(&st)
+                            && attempt + 1 < MAX_HANDOFF_ATTEMPTS
+                        {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            continue;
+                        }
+                        return Err(st);
+                    }
+                }
+            }
             self.node
-                .enforce_write_quota(est_cost)
-                .await
-                .map_err(Self::map_err)?;
+                .metrics
+                .kv_txn_total
+                .fetch_add(1, Ordering::Relaxed);
+            if is_readonly {
+                match self.node.eval_readonly_txn(&txn_cmd).await {
+                    Ok(out) => return Ok(Response::new(self.convert_txn(out))),
+                    Err(e)
+                        if Self::is_read_retryable_err(&e)
+                            && attempt + 1 < MAX_HANDOFF_ATTEMPTS =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(Self::map_err(e)),
+                }
+            }
+            if est_cost > 0 {
+                self.node
+                    .enforce_write_quota(est_cost)
+                    .await
+                    .map_err(Self::map_err)?;
+            }
+            let t0 = Instant::now();
+            let cmd = StateMachineCommand::Txn(txn_cmd.clone());
+            match self.node.propose(cmd).await {
+                Ok(CommandResult::Txn(out)) => {
+                    self.node
+                        .metrics
+                        .txn_latency
+                        .observe_ns(t0.elapsed().as_nanos() as u64);
+                    return Ok(Response::new(self.convert_txn(out)));
+                }
+                Ok(_) => return Err(Status::internal("unexpected command result for Txn")),
+                Err(e)
+                    if Self::is_pre_append_handoff_err(&e)
+                        && attempt + 1 < MAX_HANDOFF_ATTEMPTS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(Self::map_err(e)),
+            }
         }
-        let t0 = Instant::now();
-        let cmd = StateMachineCommand::Txn(txn_cmd);
-        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
-        self.node
-            .metrics
-            .txn_latency
-            .observe_ns(t0.elapsed().as_nanos() as u64);
-        match res {
-            CommandResult::Txn(out) => Ok(Response::new(self.convert_txn(out))),
-            _ => Err(Status::internal("unexpected command result for Txn")),
-        }
+        Err(Status::unavailable("etcdserver: no leader"))
     }
 
     async fn compact(
@@ -555,38 +832,55 @@ impl Kv for GrpcService {
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
-        if !self.node.is_leader() {
-            let lid = self.node.leader_id();
-            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = Self::forward_kv_client(ch);
-            let res = client.compact(self.forward_req(req, &token)).await;
-            if res.is_err() {
-                if let Some(id) = lid {
-                    self.node.evict_peer_channel(id);
+        const MAX_HANDOFF_ATTEMPTS: usize = 30;
+        for attempt in 0..MAX_HANDOFF_ATTEMPTS {
+            if !self.node.is_leader() || self.node.is_draining() {
+                let Some((lid, ch)) = self.resolve_remote_leader_channel(attempt).await? else {
+                    continue;
+                };
+                let mut client = Self::forward_kv_client(ch);
+                match client.compact(self.forward_req(req, &token)).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(st) => {
+                        self.node.evict_peer_channel(lid);
+                        if Self::is_transient_forward_status(&st)
+                            && attempt + 1 < MAX_HANDOFF_ATTEMPTS
+                        {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            continue;
+                        }
+                        return Err(st);
+                    }
                 }
             }
-            return res;
-        }
-        self.node
-            .metrics
-            .kv_compact_total
-            .fetch_add(1, Ordering::Relaxed);
-        let physical = req.physical;
-        let cmd = StateMachineCommand::Compact {
-            revision: req.revision,
-        };
-        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
-        if physical {
-            let _ = self.node.mvcc.gc_cold_segments();
-        }
-        match res {
-            CommandResult::Compact { revision } => {
-                Ok(Response::new(etcdserverpb::CompactionResponse {
-                    header: Some(self.header(revision)),
-                }))
+            self.node
+                .metrics
+                .kv_compact_total
+                .fetch_add(1, Ordering::Relaxed);
+            let physical = req.physical;
+            let cmd = StateMachineCommand::Compact {
+                revision: req.revision,
+            };
+            match self.node.propose(cmd).await {
+                Ok(CommandResult::Compact { revision }) => {
+                    if physical {
+                        let _ = self.node.mvcc.gc_cold_segments();
+                    }
+                    return Ok(Response::new(etcdserverpb::CompactionResponse {
+                        header: Some(self.header(revision)),
+                    }));
+                }
+                Ok(_) => return Err(Status::internal("unexpected command result for Compact")),
+                Err(e)
+                    if Self::is_pre_append_handoff_err(&e)
+                        && attempt + 1 < MAX_HANDOFF_ATTEMPTS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(Self::map_err(e)),
             }
-            _ => Err(Status::internal("unexpected command result for Compact")),
         }
+        Err(Status::unavailable("etcdserver: no leader"))
     }
 }
 
@@ -604,156 +898,188 @@ impl Watch for GrpcService {
         let svc = self.clone();
 
         tokio::spawn(async move {
-            // Map watch_id -> (Arc<Watcher>, abort task handle)
-            let mut active: FxHashMap<i64, (Arc<Watcher>, tokio::task::JoinHandle<()>)> =
-                FxHashMap::default();
+            // Single multiplexed event pump for all Watchers on this stream (zero per-Watcher tasks!).
+            let mut active: FxHashMap<i64, (Arc<Watcher>, i64)> = FxHashMap::default();
+            let mut rx_map: StreamMap<i64, ReceiverStream<etcdserverpb::WatchResponse>> =
+                StreamMap::new();
+            let max_per_stream = svc.node.cfg.max_watchers_per_stream.max(1);
 
-            while let Some(item) = inbound.next().await {
-                let req = match item {
-                    Ok(r) => r,
-                    Err(_) => break,
-                };
-                match req.request_union {
-                    Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(create)) => {
-                        let range = KeyRange::from_etcd(create.key, create.range_end);
-                        let mut filters = 0u8;
-                        for f in &create.filters {
-                            if *f == etcdserverpb::watch_create_request::FilterType::Noput as i32 {
-                                filters |= FILTER_NO_PUT;
-                            } else if *f
-                                == etcdserverpb::watch_create_request::FilterType::Nodelete as i32
-                            {
-                                filters |= FILTER_NO_DELETE;
-                            }
-                        }
-
-                        let (w_tx, mut w_rx) = mpsc::channel::<etcdserverpb::WatchResponse>(
-                            svc.node.watch_hub.channel_capacity(),
-                        );
-                        match svc.node.watch_hub.register_with_mvcc(
-                            &svc.node.mvcc,
-                            create.watch_id,
-                            range,
-                            create.start_revision,
-                            filters,
-                            create.prev_kv,
-                            create.progress_notify,
-                            w_tx,
-                        ) {
-                            RegisterOutcome::Compacted {
-                                watch_id,
-                                current_rev,
-                                compact_rev,
-                            } => {
-                                let _ = out_tx
-                                    .send(Ok(etcdserverpb::WatchResponse {
-                                        header: Some(svc.header(current_rev)),
-                                        watch_id,
-                                        created: true,
-                                        ..Default::default()
-                                    }))
-                                    .await;
-                                let _ = out_tx
-                                    .send(Ok(etcdserverpb::WatchResponse {
-                                        header: Some(svc.header(current_rev)),
-                                        watch_id,
-                                        canceled: true,
-                                        compact_revision: compact_rev,
-                                        cancel_reason: "mvcc: required revision has been compacted"
-                                            .into(),
-                                        ..Default::default()
-                                    }))
-                                    .await;
-                                continue;
-                            }
-                            RegisterOutcome::Registered {
-                                watcher,
-                                created_rev,
-                            } => {
-                                let watch_id = watcher.watch_id;
-                                let _ = out_tx
-                                    .send(Ok(etcdserverpb::WatchResponse {
-                                        header: Some(svc.header(created_rev)),
-                                        watch_id,
-                                        created: true,
-                                        ..Default::default()
-                                    }))
-                                    .await;
-
-                                let fwd_out = out_tx.clone();
-                                let fwd_hub = Arc::clone(&svc.node.watch_hub);
-                                let fwd_watcher = Arc::clone(&watcher);
-                                let start_floor = if create.start_revision > 0 {
-                                    create.start_revision - 1
-                                } else {
-                                    created_rev
-                                };
-                                let handle = tokio::spawn(async move {
-                                    let mut last_rev = start_floor;
-                                    while let Some(resp) = w_rx.recv().await {
-                                        if fwd_watcher.is_unsynced() {
-                                            fwd_hub.notify_unsynced();
-                                        }
-                                        if resp.canceled {
-                                            let _ = fwd_out.send(Ok(resp)).await;
-                                            break;
-                                        }
-                                        let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
-                                        if ev_rev <= last_rev {
-                                            continue;
-                                        }
-                                        last_rev = ev_rev;
-                                        if fwd_out.send(Ok(resp)).await.is_err() {
-                                            break;
-                                        }
+            loop {
+                tokio::select! {
+                    maybe_in = inbound.next() => {
+                        let Some(item) = maybe_in else { break };
+                        let req = match item {
+                            Ok(r) => r,
+                            Err(_) => break,
+                        };
+                        match req.request_union {
+                            Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(create)) => {
+                                if active.len() >= max_per_stream {
+                                    let cur_rev = svc.node.mvcc.current_revision();
+                                    let _ = out_tx
+                                        .send(Ok(etcdserverpb::WatchResponse {
+                                            header: Some(svc.header(cur_rev)),
+                                            watch_id: -1,
+                                            canceled: true,
+                                            cancel_reason: "etcdserver: per-stream watcher quota exceeded".into(),
+                                            ..Default::default()
+                                        }))
+                                        .await;
+                                    continue;
+                                }
+                                let range = KeyRange::from_etcd(create.key, create.range_end);
+                                let mut filters = 0u8;
+                                for f in &create.filters {
+                                    if *f == etcdserverpb::watch_create_request::FilterType::Noput as i32 {
+                                        filters |= FILTER_NO_PUT;
+                                    } else if *f
+                                        == etcdserverpb::watch_create_request::FilterType::Nodelete as i32
+                                    {
+                                        filters |= FILTER_NO_DELETE;
                                     }
-                                });
-                                active.insert(watch_id, (watcher, handle));
+                                }
+
+                                let (w_tx, w_rx) = mpsc::channel::<etcdserverpb::WatchResponse>(
+                                    svc.node.watch_hub.channel_capacity(),
+                                );
+                                match svc.node.watch_hub.register_with_mvcc(
+                                    &svc.node.mvcc,
+                                    create.watch_id,
+                                    range,
+                                    create.start_revision,
+                                    filters,
+                                    create.prev_kv,
+                                    create.progress_notify,
+                                    w_tx,
+                                ) {
+                                    RegisterOutcome::QuotaExceeded => {
+                                        let cur_rev = svc.node.mvcc.current_revision();
+                                        let _ = out_tx
+                                            .send(Ok(etcdserverpb::WatchResponse {
+                                                header: Some(svc.header(cur_rev)),
+                                                watch_id: -1,
+                                                canceled: true,
+                                                cancel_reason: "etcdserver: global watcher quota exceeded".into(),
+                                                ..Default::default()
+                                            }))
+                                            .await;
+                                    }
+                                    RegisterOutcome::Compacted {
+                                        watch_id,
+                                        current_rev,
+                                        compact_rev,
+                                    } => {
+                                        let _ = out_tx
+                                            .send(Ok(etcdserverpb::WatchResponse {
+                                                header: Some(svc.header(current_rev)),
+                                                watch_id,
+                                                created: true,
+                                                ..Default::default()
+                                            }))
+                                            .await;
+                                        let _ = out_tx
+                                            .send(Ok(etcdserverpb::WatchResponse {
+                                                header: Some(svc.header(current_rev)),
+                                                watch_id,
+                                                canceled: true,
+                                                compact_revision: compact_rev,
+                                                cancel_reason: "mvcc: required revision has been compacted"
+                                                    .into(),
+                                                ..Default::default()
+                                            }))
+                                            .await;
+                                    }
+                                    RegisterOutcome::Registered {
+                                        watcher,
+                                        created_rev,
+                                    } => {
+                                        let watch_id = watcher.watch_id;
+                                        let _ = out_tx
+                                            .send(Ok(etcdserverpb::WatchResponse {
+                                                header: Some(svc.header(created_rev)),
+                                                watch_id,
+                                                created: true,
+                                                ..Default::default()
+                                            }))
+                                            .await;
+                                        let start_floor = if create.start_revision > 0 {
+                                            create.start_revision - 1
+                                        } else {
+                                            created_rev
+                                        };
+                                        active.insert(watch_id, (watcher, start_floor));
+                                        rx_map.insert(watch_id, ReceiverStream::new(w_rx));
+                                    }
+                                }
                             }
+                            Some(etcdserverpb::watch_request::RequestUnion::CancelRequest(cancel)) => {
+                                if let Some((w, _)) = active.remove(&cancel.watch_id) {
+                                    svc.node.watch_hub.unregister(&w);
+                                }
+                                rx_map.remove(&cancel.watch_id);
+                                let cur_rev = svc.node.mvcc.current_revision();
+                                let _ = out_tx
+                                    .send(Ok(etcdserverpb::WatchResponse {
+                                        header: Some(svc.header(cur_rev)),
+                                        watch_id: cancel.watch_id,
+                                        created: false,
+                                        canceled: true,
+                                        compact_revision: 0,
+                                        cancel_reason: String::new(),
+                                        fragment: false,
+                                        events: Vec::new(),
+                                    }))
+                                    .await;
+                            }
+                            Some(etcdserverpb::watch_request::RequestUnion::ProgressRequest(_)) => {
+                                let cur_rev = svc.node.mvcc.current_revision();
+                                let _ = out_tx
+                                    .send(Ok(etcdserverpb::WatchResponse {
+                                        header: Some(svc.header(cur_rev)),
+                                        watch_id: -1,
+                                        created: false,
+                                        canceled: false,
+                                        compact_revision: 0,
+                                        cancel_reason: String::new(),
+                                        fragment: false,
+                                        events: Vec::new(),
+                                    }))
+                                    .await;
+                            }
+                            None => {}
                         }
                     }
-                    Some(etcdserverpb::watch_request::RequestUnion::CancelRequest(cancel)) => {
-                        if let Some((w, handle)) = active.remove(&cancel.watch_id) {
-                            svc.node.watch_hub.unregister(&w);
-                            handle.abort();
+
+                    Some((wid, resp)) = rx_map.next(), if !rx_map.is_empty() => {
+                        let Some((watcher, last_rev)) = active.get_mut(&wid) else {
+                            continue;
+                        };
+                        if watcher.is_unsynced() {
+                            svc.node.watch_hub.notify_unsynced();
                         }
-                        let cur_rev = svc.node.mvcc.current_revision();
-                        let _ = out_tx
-                            .send(Ok(etcdserverpb::WatchResponse {
-                                header: Some(svc.header(cur_rev)),
-                                watch_id: cancel.watch_id,
-                                created: false,
-                                canceled: true,
-                                compact_revision: 0,
-                                cancel_reason: String::new(),
-                                fragment: false,
-                                events: Vec::new(),
-                            }))
-                            .await;
+                        if resp.canceled {
+                            let _ = out_tx.send(Ok(resp)).await;
+                            if let Some((w, _)) = active.remove(&wid) {
+                                svc.node.watch_hub.unregister(&w);
+                            }
+                            rx_map.remove(&wid);
+                            continue;
+                        }
+                        let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
+                        if ev_rev <= *last_rev {
+                            continue;
+                        }
+                        *last_rev = ev_rev;
+                        if out_tx.send(Ok(resp)).await.is_err() {
+                            break;
+                        }
                     }
-                    Some(etcdserverpb::watch_request::RequestUnion::ProgressRequest(_)) => {
-                        let cur_rev = svc.node.mvcc.current_revision();
-                        let _ = out_tx
-                            .send(Ok(etcdserverpb::WatchResponse {
-                                header: Some(svc.header(cur_rev)),
-                                watch_id: -1,
-                                created: false,
-                                canceled: false,
-                                compact_revision: 0,
-                                cancel_reason: String::new(),
-                                fragment: false,
-                                events: Vec::new(),
-                            }))
-                            .await;
-                    }
-                    None => {}
                 }
             }
 
             // Cleanup all watchers registered on this stream upon client disconnect.
-            for (_id, (w, handle)) in active {
+            for (_id, (w, _)) in active {
                 svc.node.watch_hub.unregister(&w);
-                handle.abort();
             }
         });
 
@@ -777,32 +1103,56 @@ impl Lease for GrpcService {
                 .map_err(Self::map_err)?;
         }
         let mut req = request.into_inner();
-        if !self.node.is_leader() {
-            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = Self::forward_lease_client(ch);
-            return client.lease_grant(self.forward_req(req, &token)).await;
-        }
-        self.node
-            .enforce_write_quota(64)
-            .await
-            .map_err(Self::map_err)?;
-        if req.id == 0 {
-            req.id = self.node.alloc_lease_id();
-        }
-        let ttl = req.ttl.max(1);
-        let cmd = StateMachineCommand::LeaseGrant { id: req.id, ttl };
-        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
-        match res {
-            CommandResult::LeaseGrant { id, ttl, revision } => {
-                Ok(Response::new(etcdserverpb::LeaseGrantResponse {
-                    header: Some(self.header(revision)),
-                    id,
-                    ttl,
-                    error: String::new(),
-                }))
+        const MAX_HANDOFF_ATTEMPTS: usize = 30;
+        for attempt in 0..MAX_HANDOFF_ATTEMPTS {
+            if !self.node.is_leader() || self.node.is_draining() {
+                let Some((lid, ch)) = self.resolve_remote_leader_channel(attempt).await? else {
+                    continue;
+                };
+                let mut client = Self::forward_lease_client(ch);
+                match client.lease_grant(self.forward_req(req, &token)).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(st) => {
+                        self.node.evict_peer_channel(lid);
+                        if Self::is_transient_forward_status(&st)
+                            && attempt + 1 < MAX_HANDOFF_ATTEMPTS
+                        {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            continue;
+                        }
+                        return Err(st);
+                    }
+                }
             }
-            _ => Err(Status::internal("unexpected result for LeaseGrant")),
+            self.node
+                .enforce_write_quota(64)
+                .await
+                .map_err(Self::map_err)?;
+            if req.id == 0 {
+                req.id = self.node.alloc_lease_id();
+            }
+            let ttl = req.ttl.max(1);
+            let cmd = StateMachineCommand::LeaseGrant { id: req.id, ttl };
+            match self.node.propose(cmd).await {
+                Ok(CommandResult::LeaseGrant { id, ttl, revision }) => {
+                    return Ok(Response::new(etcdserverpb::LeaseGrantResponse {
+                        header: Some(self.header(revision)),
+                        id,
+                        ttl,
+                        error: String::new(),
+                    }));
+                }
+                Ok(_) => return Err(Status::internal("unexpected result for LeaseGrant")),
+                Err(e)
+                    if Self::is_pre_append_handoff_err(&e)
+                        && attempt + 1 < MAX_HANDOFF_ATTEMPTS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(Self::map_err(e)),
+            }
         }
+        Err(Status::unavailable("etcdserver: no leader"))
     }
 
     async fn lease_revoke(
@@ -816,21 +1166,45 @@ impl Lease for GrpcService {
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
-        if !self.node.is_leader() {
-            let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
-            let mut client = Self::forward_lease_client(ch);
-            return client.lease_revoke(self.forward_req(req, &token)).await;
-        }
-        let cmd = StateMachineCommand::LeaseRevoke { id: req.id };
-        let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
-        match res {
-            CommandResult::LeaseRevoke { revision } => {
-                Ok(Response::new(etcdserverpb::LeaseRevokeResponse {
-                    header: Some(self.header(revision)),
-                }))
+        const MAX_HANDOFF_ATTEMPTS: usize = 30;
+        for attempt in 0..MAX_HANDOFF_ATTEMPTS {
+            if !self.node.is_leader() || self.node.is_draining() {
+                let Some((lid, ch)) = self.resolve_remote_leader_channel(attempt).await? else {
+                    continue;
+                };
+                let mut client = Self::forward_lease_client(ch);
+                match client.lease_revoke(self.forward_req(req, &token)).await {
+                    Ok(resp) => return Ok(resp),
+                    Err(st) => {
+                        self.node.evict_peer_channel(lid);
+                        if Self::is_transient_forward_status(&st)
+                            && attempt + 1 < MAX_HANDOFF_ATTEMPTS
+                        {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            continue;
+                        }
+                        return Err(st);
+                    }
+                }
             }
-            _ => Err(Status::internal("unexpected result for LeaseRevoke")),
+            let cmd = StateMachineCommand::LeaseRevoke { id: req.id };
+            match self.node.propose(cmd).await {
+                Ok(CommandResult::LeaseRevoke { revision }) => {
+                    return Ok(Response::new(etcdserverpb::LeaseRevokeResponse {
+                        header: Some(self.header(revision)),
+                    }));
+                }
+                Ok(_) => return Err(Status::internal("unexpected result for LeaseRevoke")),
+                Err(e)
+                    if Self::is_pre_append_handoff_err(&e)
+                        && attempt + 1 < MAX_HANDOFF_ATTEMPTS =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => return Err(Self::map_err(e)),
+            }
         }
+        Err(Status::unavailable("etcdserver: no leader"))
     }
 
     async fn lease_keep_alive(
@@ -1128,37 +1502,11 @@ impl Maintenance for GrpcService {
                 .map_err(Self::map_err)?;
         }
         let node = Arc::clone(&self.node);
-        let snap =
-            tokio::task::spawn_blocking(move || crate::snapshot_io::build_offline_snapshot(&node))
-                .await
-                .map_err(|e| Status::internal(format!("snapshot capture task failed: {e}")))?;
-
-        let header = self.header(snap.revision);
-        let total = snap.body.len();
-        let mut chunks: Vec<Result<etcdserverpb::SnapshotResponse, Status>> =
-            Vec::with_capacity(total.div_ceil(crate::snapshot_io::OFFLINE_SNAP_STREAM_CHUNK) + 1);
-
-        let mut offset = 0usize;
-        while offset < total {
-            let end = (offset + crate::snapshot_io::OFFLINE_SNAP_STREAM_CHUNK).min(total);
-            let remaining = (total - end) as u64;
-            chunks.push(Ok(etcdserverpb::SnapshotResponse {
-                header: if offset == 0 { Some(header) } else { None },
-                remaining_bytes: remaining,
-                blob: snap.body.slice(offset..end),
-                version: ETCD_COMPAT_VERSION.into(),
-            }));
-            offset = end;
-        }
-        // Final 32-byte SHA-256 checksum chunk (matches `etcdctl snapshot save` protocol).
-        chunks.push(Ok(etcdserverpb::SnapshotResponse {
-            header: None,
-            remaining_bytes: 0,
-            blob: bytes::Bytes::copy_from_slice(&snap.sha256),
-            version: ETCD_COMPAT_VERSION.into(),
-        }));
-
-        Ok(Response::new(Box::pin(tokio_stream::iter(chunks))))
+        let (tx, rx) = mpsc::channel::<Result<etcdserverpb::SnapshotResponse, Status>>(4);
+        tokio::task::spawn_blocking(move || {
+            crate::snapshot_io::stream_offline_snapshot(node, tx);
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
     async fn move_leader(

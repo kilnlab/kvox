@@ -108,6 +108,7 @@ pub enum RegisterOutcome {
         current_rev: i64,
         compact_rev: i64,
     },
+    QuotaExceeded,
 }
 
 // ============================================================================
@@ -647,6 +648,7 @@ pub struct WatchHub {
     slow_recoveries: AtomicU64,
     unsynced_notify: Notify,
     channel_capacity: usize,
+    max_watchers: usize,
     metrics: Option<Arc<ServerMetrics>>,
 }
 
@@ -665,6 +667,12 @@ impl WatchHub {
         Self::with_options(DEFAULT_WATCH_CHANNEL_CAPACITY, Some(metrics))
     }
 
+    pub fn with_metrics_and_limit(metrics: Arc<ServerMetrics>, max_watchers: usize) -> Self {
+        let mut hub = Self::with_options(DEFAULT_WATCH_CHANNEL_CAPACITY, Some(metrics));
+        hub.max_watchers = max_watchers.max(1);
+        hub
+    }
+
     pub fn with_options(channel_capacity: usize, metrics: Option<Arc<ServerMetrics>>) -> Self {
         Self {
             next_uid: AtomicU64::new(1),
@@ -678,6 +686,7 @@ impl WatchHub {
             slow_recoveries: AtomicU64::new(0),
             unsynced_notify: Notify::new(),
             channel_capacity: channel_capacity.max(1),
+            max_watchers: crate::config::DEFAULT_MAX_WATCHERS_GLOBAL,
             metrics,
         }
     }
@@ -764,6 +773,9 @@ impl WatchHub {
         progress_notify: bool,
         tx: mpsc::Sender<WatchResponse>,
     ) -> RegisterOutcome {
+        if self.total_watchers.load(Ordering::Acquire) as usize >= self.max_watchers {
+            return RegisterOutcome::QuotaExceeded;
+        }
         let watch_id = self.alloc_watch_id(requested_id);
         let uid = self.next_uid.fetch_add(1, Ordering::Relaxed);
 

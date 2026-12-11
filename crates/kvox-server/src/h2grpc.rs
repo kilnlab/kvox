@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,11 +28,12 @@ use kvox_proto::etcdserverpb::lease_client::LeaseClient;
 use kvox_proto::etcdserverpb::lease_server::Lease;
 use kvox_proto::etcdserverpb::maintenance_server::Maintenance;
 use prost::Message;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch as tokio_watch, OwnedSemaphorePermit, Semaphore};
-use tokio_stream::StreamExt;
+use tokio::sync::{mpsc, watch as tokio_watch, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{StreamExt, StreamMap};
 use tonic::metadata::MetadataValue;
 use tonic::{Request, Status};
 
@@ -68,9 +69,39 @@ pub(crate) const CONN_WINDOW_INC: u32 = 32 * 1024 * 1024; // 32 MiB connection w
 const WATCH_FRAGMENT_BYTES: usize = 1_500_000; // Split large watch responses when `fragment = true`
 pub(crate) const WATCH_STREAM_MAX_INFLIGHT: usize = 32; // Bounded per-stream H2 flow-control backpressure
 pub(crate) const MAX_FORWARD_MSG_BYTES: usize = 64 * 1024 * 1024;
+/// Hard per-connection outbound buffer cap (32 MiB): slow clients stalled beyond this
+/// threshold receive `GOAWAY(ENHANCE_YOUR_CALM)` and are disconnected to protect server RAM.
+pub(crate) const MAX_CONN_PENDING_OUT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_STREAMS_PER_CONN: usize = 2048;
+const CONN_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_200);
+const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_millis(1_500);
 
-/// Serves gRPC over HTTP/2 (plus HTTP/1.1 `/health`, `/version`, `/metrics`) on `listen_addr`,
-/// optionally wrapped in hot-reloadable pure-Rust `rustls` TLS / mTLS with ALPN `["h2", "http/1.1"]`.
+struct ActiveConnGuard {
+    active: Arc<AtomicUsize>,
+    zero_notify: Arc<Notify>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.zero_notify.notify_waiters();
+        }
+    }
+}
+
+struct InflightCounterGuard(Arc<AtomicUsize>);
+impl Drop for InflightCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Serves gRPC over HTTP/2 (plus HTTP/1.1 `/health`, `/livez`, `/readyz`, `/version`, `/metrics`)
+/// on `listen_addr`, optionally wrapped in hot-reloadable pure-Rust `rustls` TLS / mTLS with
+/// ALPN `["h2", "http/1.1"]`, enforcing `RLIMIT_NOFILE`-adaptive connection limits and graceful
+/// HTTP/2 `GOAWAY` stream draining on shutdown.
 pub async fn serve_h2_grpc(
     listen_addr: SocketAddr,
     node: Arc<KvoxNode>,
@@ -79,6 +110,10 @@ pub async fn serve_h2_grpc(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(listen_addr).await?;
     let svc = GrpcService::new(Arc::clone(&node));
+    let conn_limit = node.cfg.effective_max_client_conns().max(8);
+    let conn_sem = Arc::new(Semaphore::new(conn_limit));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let zero_notify = Arc::new(Notify::new());
 
     loop {
         tokio::select! {
@@ -95,12 +130,27 @@ pub async fn serve_h2_grpc(
                         continue;
                     }
                 };
+                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    node.metrics
+                        .connections_rejected_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(%remote, conn_limit, "client connection rejected: max_client_conns reached");
+                    drop(stream);
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
+                active_conns.fetch_add(1, Ordering::AcqRel);
+                let guard = ActiveConnGuard {
+                    active: Arc::clone(&active_conns),
+                    zero_notify: Arc::clone(&zero_notify),
+                    _permit: permit,
+                };
                 let n = Arc::clone(&node);
                 let s = svc.clone();
                 let sd = shutdown.clone();
                 let acc = tls_acceptor.as_ref().map(|r| r.current());
                 tokio::spawn(async move {
+                    let _guard = guard;
                     if let Some(acceptor) = acc {
                         match acceptor.accept(stream).await {
                             Ok(tls_stream) => {
@@ -134,6 +184,18 @@ pub async fn serve_h2_grpc(
             }
         }
     }
+
+    // Wait briefly for existing HTTP/2 connections to emit GOAWAY and drain in-flight RPCs.
+    let deadline = tokio::time::Instant::now() + GRACEFUL_CLOSE_TIMEOUT;
+    while active_conns.load(Ordering::Acquire) > 0 {
+        let notified = zero_notify.notified();
+        if active_conns.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -162,6 +224,19 @@ pub(crate) enum ConnOut {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoAwayPhase {
+    Active,
+    /// Phase 1 (gRFC A9): sent `GOAWAY(0x7fff_ffff, NO_ERROR)` + `PING`; still executing
+    /// any in-flight `HEADERS` already on the wire until `PING ACK` arrives (or 100ms timeout).
+    PrePing,
+    /// Phase 2 (gRFC A9): sent final `GOAWAY(last_stream_id, NO_ERROR)`; rejecting any late
+    /// `HEADERS` with `RST_STREAM(REFUSED_STREAM)` and draining all remaining in-flight RPCs.
+    Draining,
+}
+
+const DRAIN_PING_OPAQUE: [u8; 8] = *b"KVOXDRN1";
+
 struct ActiveStream {
     method: RpcMethod,
     auth_token: Option<Arc<str>>,
@@ -171,6 +246,9 @@ struct ActiveStream {
     /// Present for bidirectional streaming RPCs (`Watch`, `LeaseKeepAlive`).
     stream_in_tx: Option<mpsc::Sender<Bytes>>,
     recv_unacked: u32,
+    /// Global in-flight byte permits acquired incrementally while buffering multi-frame DATA
+    /// (boxed cold field so single-frame hot RPCs keep `ActiveStream` tiny with 0 heap alloc).
+    in_permits: Option<Box<(usize, Vec<OwnedSemaphorePermit>)>>,
 }
 
 struct PendingOutItem {
@@ -194,6 +272,7 @@ pub(crate) struct H2FlowState {
     pub(crate) peer_max_frame_size: usize,
     stream_windows: FxHashMap<u32, i64>,
     pending: VecDeque<PendingOutItem>,
+    pending_bytes: usize,
 }
 
 impl H2FlowState {
@@ -204,7 +283,13 @@ impl H2FlowState {
             peer_max_frame_size: 16_384,
             stream_windows: FxHashMap::default(),
             pending: VecDeque::new(),
+            pending_bytes: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.pending_bytes
     }
 
     #[inline]
@@ -261,7 +346,16 @@ impl H2FlowState {
 
     pub(crate) fn on_stream_reset(&mut self, stream_id: u32) {
         self.stream_windows.remove(&stream_id);
-        self.pending.retain(|p| p.stream_id != stream_id);
+        let mut removed = 0usize;
+        self.pending.retain(|p| {
+            if p.stream_id == stream_id {
+                removed = removed.saturating_add(p.remaining.len());
+                false
+            } else {
+                true
+            }
+        });
+        self.pending_bytes = self.pending_bytes.saturating_sub(removed);
     }
 
     #[inline]
@@ -306,9 +400,11 @@ impl H2FlowState {
         framed.put_u8(0);
         framed.put_u32(proto_bytes.len() as u32);
         framed.put_slice(proto_bytes);
+        let remaining = framed.freeze();
+        self.pending_bytes = self.pending_bytes.saturating_add(remaining.len());
         self.pending.push_back(PendingOutItem {
             stream_id,
-            remaining: framed.freeze(),
+            remaining,
             trailers,
             _permit: permit,
         });
@@ -360,6 +456,7 @@ impl H2FlowState {
                     break;
                 }
                 let chunk = item.remaining.split_to(to_send);
+                self.pending_bytes = self.pending_bytes.saturating_sub(to_send);
                 write_frame_header(dst, chunk.len(), FRAME_DATA, 0, item.stream_id);
                 dst.put_slice(&chunk);
                 self.peer_conn_window -= to_send as i64;
@@ -412,6 +509,9 @@ pub(crate) async fn flush_write_buf<S: AsyncWrite + Unpin>(
         }
     }
     tcp.flush().await?;
+    if write_buf.is_empty() && write_buf.capacity() > 1024 * 1024 {
+        *write_buf = BytesMut::with_capacity(64 * 1024);
+    }
     Ok(())
 }
 
@@ -442,7 +542,7 @@ async fn handle_http1_request<S: AsyncRead + AsyncWrite + Unpin>(
 
     let (status, content_type, body) = match path_clean {
         "/health" => {
-            if node.leader_id().is_some() {
+            if node.is_ready() {
                 (
                     "200 OK",
                     "application/json",
@@ -452,11 +552,22 @@ async fn handle_http1_request<S: AsyncRead + AsyncWrite + Unpin>(
                 (
                     "503 Service Unavailable",
                     "application/json",
-                    "{\"health\":\"false\",\"reason\":\"no leader\"}\n".to_string(),
+                    "{\"health\":\"false\",\"reason\":\"not ready\"}\n".to_string(),
                 )
             }
         }
-        "/livez" | "/readyz" => ("200 OK", "text/plain", "ok\n".to_string()),
+        "/livez" => ("200 OK", "text/plain", "ok\n".to_string()),
+        "/readyz" => {
+            if node.is_ready() {
+                ("200 OK", "text/plain", "ok\n".to_string())
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "text/plain",
+                    "not ready\n".to_string(),
+                )
+            }
+        }
         "/version" => (
             "200 OK",
             "application/json",
@@ -507,12 +618,20 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut write_buf = BytesMut::with_capacity(128 * 1024);
     let mut hpack = HpackDecoder::new(4096);
     let mut streams: FxHashMap<u32, ActiveStream> = FxHashMap::default();
+    let mut rejected_streams: FxHashSet<u32> = FxHashSet::default();
     let mut flow = H2FlowState::new();
     let mut conn_recv_unacked: u32 = 0;
+    let mut last_stream_id: u32 = 0;
+    let mut inflight_direct: usize = 0;
+    let inflight_unary = Arc::new(AtomicUsize::new(0));
+    let mut goaway_phase = GoAwayPhase::Active;
+    let mut ping_deadline: Option<tokio::time::Instant> = None;
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let max_request_bytes = node.cfg.max_request_bytes.max(16 * 1024);
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ConnOut>();
+    let (out_tx, mut out_rx) = mpsc::channel::<ConnOut>(1024);
     let (direct_tx, mut direct_rx) =
-        mpsc::unbounded_channel::<(u32, u64, crate::node::NodeResult<CommandResult>)>();
+        mpsc::channel::<(u32, u64, crate::node::NodeResult<CommandResult>)>(2048);
 
     // 2. Send Server SETTINGS + initial Connection WINDOW_UPDATE.
     write_server_settings(&mut write_buf);
@@ -526,18 +645,58 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     // 3. Main connection loop: batch reads & writes on ONE task with ZERO mutexes!
     loop {
+        if goaway_phase == GoAwayPhase::Draining
+            && inflight_direct == 0
+            && inflight_unary.load(Ordering::Acquire) == 0
+            && streams.values().all(|s| s.method.is_streaming())
+            && !flow.has_pending()
+        {
+            break;
+        }
+        let ping_sleep = async {
+            match ping_deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let drain_sleep = async {
+            match drain_deadline {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             biased;
 
-            _ = shutdown.changed() => {
+            _ = shutdown.changed(), if goaway_phase == GoAwayPhase::Active => {
                 if *shutdown.borrow() {
-                    write_goaway(&mut write_buf, 0, 0);
-                    let _ = tcp.write_all(&write_buf).await;
-                    break;
+                    // gRFC A9 Phase 1: send GOAWAY(2^31 - 1, NO_ERROR) + PING so clients stop
+                    // creating new streams without canceling streams already on the wire!
+                    goaway_phase = GoAwayPhase::PrePing;
+                    ping_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+                    drain_deadline = Some(tokio::time::Instant::now() + CONN_DRAIN_TIMEOUT);
+                    write_goaway(&mut write_buf, 0x7fff_ffff, 0);
+                    write_frame_header(&mut write_buf, 8, FRAME_PING, 0, 0);
+                    write_buf.put_slice(&DRAIN_PING_OPAQUE);
+                    let _ = flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await;
                 }
             }
 
+            _ = ping_sleep, if goaway_phase == GoAwayPhase::PrePing => {
+                goaway_phase = GoAwayPhase::Draining;
+                ping_deadline = None;
+                streams.retain(|_, s| !s.method.is_streaming());
+                write_goaway(&mut write_buf, last_stream_id, 0);
+                let _ = flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await;
+            }
+
+            _ = drain_sleep, if goaway_phase != GoAwayPhase::Active => {
+                break;
+            }
+
             Some((sid, term, res)) = direct_rx.recv() => {
+                inflight_direct = inflight_direct.saturating_sub(1);
                 encode_direct_cmd_result(
                     sid,
                     cluster_id,
@@ -550,15 +709,18 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // Greedily coalesce ALL completed Put/Txn replies from the committed wave into ONE write_all!
                 for _ in 0..1024 {
                     match direct_rx.try_recv() {
-                        Ok((sid2, term2, res2)) => encode_direct_cmd_result(
-                            sid2,
-                            cluster_id,
-                            member_id,
-                            term2,
-                            res2,
-                            &mut flow,
-                            &mut write_buf,
-                        ),
+                        Ok((sid2, term2, res2)) => {
+                            inflight_direct = inflight_direct.saturating_sub(1);
+                            encode_direct_cmd_result(
+                                sid2,
+                                cluster_id,
+                                member_id,
+                                term2,
+                                res2,
+                                &mut flow,
+                                &mut write_buf,
+                            );
+                        }
                         Err(_) => break,
                     }
                     if write_buf.len() >= 256 * 1024 {
@@ -567,6 +729,16 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 if !write_buf.is_empty() || flow.has_sendable_pending() {
                     flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
+                }
+                if flow.pending_bytes() > MAX_CONN_PENDING_OUT_BYTES {
+                    tracing::warn!(
+                        pending_bytes = flow.pending_bytes(),
+                        "closing slow HTTP/2 client exceeding outbound buffer cap"
+                    );
+                    write_goaway(&mut write_buf, last_stream_id, 0x0b);
+                    let _ = tcp.write_all(&write_buf).await;
+                    let _ = tcp.flush().await;
+                    return Ok(());
                 }
             }
 
@@ -583,6 +755,16 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 if !write_buf.is_empty() || flow.has_sendable_pending() {
                     flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
+                }
+                if flow.pending_bytes() > MAX_CONN_PENDING_OUT_BYTES {
+                    tracing::warn!(
+                        pending_bytes = flow.pending_bytes(),
+                        "closing slow HTTP/2 client exceeding outbound buffer cap"
+                    );
+                    write_goaway(&mut write_buf, last_stream_id, 0x0b);
+                    let _ = tcp.write_all(&write_buf).await;
+                    let _ = tcp.flush().await;
+                    return Ok(());
                 }
             }
 
@@ -638,6 +820,19 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             write_buf.put_slice(&payload);
                         }
 
+                        FRAME_PING if (flags & FLAG_ACK) != 0 && payload.len() == 8 => {
+                            if goaway_phase == GoAwayPhase::PrePing
+                                && payload.as_ref() == DRAIN_PING_OPAQUE
+                            {
+                                // gRFC A9 Phase 2: client acknowledged GOAWAY(2^31-1); lock in
+                                // final `last_stream_id` and drain all remaining in-flight streams.
+                                goaway_phase = GoAwayPhase::Draining;
+                                ping_deadline = None;
+                                streams.retain(|_, s| !s.method.is_streaming());
+                                write_goaway(&mut write_buf, last_stream_id, 0);
+                            }
+                        }
+
                         FRAME_WINDOW_UPDATE if payload.len() == 4 => {
                             let inc = u32::from_be_bytes([
                                 payload[0] & 0x7f,
@@ -659,13 +854,42 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
                         FRAME_RST_STREAM => {
                             streams.remove(&stream_id);
+                            rejected_streams.remove(&stream_id);
                             flow.on_stream_reset(stream_id);
                         }
 
                         FRAME_HEADERS => {
+                            if goaway_phase == GoAwayPhase::Draining {
+                                // REFUSED_STREAM (0x7) tells gRPC clients stream was never processed
+                                // and may be safely retried on a healthy node!
+                                write_frame_header(&mut write_buf, 4, FRAME_RST_STREAM, 0, stream_id);
+                                write_buf.put_u32(0x07);
+                                continue;
+                            }
+                            if stream_id > last_stream_id {
+                                last_stream_id = stream_id;
+                            }
                             let frag = strip_header_padding_and_priority(&payload, flags)?;
+                            if frag.len() > MAX_HEADER_BLOCK_BYTES {
+                                write_goaway(&mut write_buf, last_stream_id, 0x0b);
+                                let _ = tcp.write_all(&write_buf).await;
+                                return Ok(());
+                            }
                             let end_headers = (flags & FLAG_END_HEADERS) != 0;
                             let end_stream = (flags & FLAG_END_STREAM) != 0;
+
+                            if streams.len() >= MAX_CONCURRENT_STREAMS_PER_CONN {
+                                write_unary_error(
+                                    &mut write_buf,
+                                    stream_id,
+                                    8,
+                                    "etcdserver: too many concurrent streams",
+                                );
+                                if !end_stream {
+                                    rejected_streams.insert(stream_id);
+                                }
+                                continue;
+                            }
 
                             if end_headers {
                                 let (method, auth_token) = hpack
@@ -703,8 +927,11 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         auth_token,
                                         peer_cn.clone(),
                                         Bytes::new(),
+                                        None,
+                                        &node,
                                         &svc,
                                         &out_tx,
+                                        &inflight_unary,
                                         &mut write_buf,
                                     );
                                 } else {
@@ -718,6 +945,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             data_buf: BytesMut::new(),
                                             stream_in_tx: None,
                                             recv_unacked: 0,
+                                            in_permits: None,
                                         },
                                     );
                                 }
@@ -734,6 +962,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         data_buf: BytesMut::new(),
                                         stream_in_tx: None,
                                         recv_unacked: 0,
+                                        in_permits: None,
                                     },
                                 );
                             }
@@ -742,6 +971,11 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         FRAME_CONTINUATION => {
                             let end_headers = (flags & FLAG_END_HEADERS) != 0;
                             if let Some(st) = streams.get_mut(&stream_id) {
+                                if st.header_buf.len() + payload.len() > MAX_HEADER_BLOCK_BYTES {
+                                    write_goaway(&mut write_buf, last_stream_id, 0x0b);
+                                    let _ = tcp.write_all(&write_buf).await;
+                                    return Ok(());
+                                }
                                 st.header_buf.extend_from_slice(&payload);
                                 if end_headers {
                                     let (method, auth_token) = hpack
@@ -783,8 +1017,31 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             let data_slice = strip_data_padding(&payload, flags)?;
                             let end_stream = (flags & FLAG_END_STREAM) != 0;
 
+                            if !rejected_streams.is_empty()
+                                && rejected_streams.contains(&stream_id)
+                            {
+                                if end_stream {
+                                    rejected_streams.remove(&stream_id);
+                                }
+                                continue;
+                            }
+
                             if let Some(mut st) = streams.remove(&stream_id) {
                                 if st.method.is_streaming() {
+                                    if st.data_buf.len() + data_slice.len() > max_request_bytes + 5
+                                    {
+                                        st.stream_in_tx = None;
+                                        write_unary_error(
+                                            &mut write_buf,
+                                            stream_id,
+                                            8,
+                                            "etcdserver: request is too large",
+                                        );
+                                        if !end_stream {
+                                            rejected_streams.insert(stream_id);
+                                        }
+                                        continue;
+                                    }
                                     st.data_buf.extend_from_slice(data_slice);
                                     st.recv_unacked = st.recv_unacked.saturating_add(raw_len);
                                     if st.recv_unacked >= 2 * 1024 * 1024 {
@@ -798,6 +1055,19 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             st.data_buf[3],
                                             st.data_buf[4],
                                         ]) as usize;
+                                        if msg_len > max_request_bytes {
+                                            st.stream_in_tx = None;
+                                            write_unary_error(
+                                                &mut write_buf,
+                                                stream_id,
+                                                8,
+                                                "etcdserver: request is too large",
+                                            );
+                                            if !end_stream {
+                                                rejected_streams.insert(stream_id);
+                                            }
+                                            break;
+                                        }
                                         if st.data_buf.len() < 5 + msg_len {
                                             break;
                                         }
@@ -807,17 +1077,33 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             let _ = tx.try_send(msg);
                                         }
                                     }
+                                    if rejected_streams.contains(&stream_id) {
+                                        continue;
+                                    }
                                     if end_stream {
                                         st.stream_in_tx = None;
                                     } else {
                                         streams.insert(stream_id, st);
                                     }
                                 } else if end_stream {
+                                    // Enforce --max-request-bytes before buffering/decoding!
+                                    let total_payload = st.data_buf.len() + data_slice.len();
+                                    if total_payload > max_request_bytes + 5 {
+                                        write_unary_error(
+                                            &mut write_buf,
+                                            stream_id,
+                                            8,
+                                            "etcdserver: request is too large",
+                                        );
+                                        continue;
+                                    }
                                     // HOT PATH: Single-DATA-frame unary RPC (99.99% of Range & Put)!
                                     if st.data_buf.is_empty() {
                                         let proto_slice = extract_grpc_payload_slice(data_slice);
                                         // ZERO-ALLOC INLINE FAST PATH for KV/Range (single AtomicBool gate when Auth disabled)!
-                                        if st.method == RpcMethod::KvRange && !node.is_auth_enabled()
+                                        if st.method == RpcMethod::KvRange
+                                            && !node.is_auth_enabled()
+                                            && !node.is_draining()
                                         {
                                             if let Some(body) = proto_slice {
                                                 if try_handle_inline_range(
@@ -833,22 +1119,27 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                                 }
                                             }
                                         }
-                                        // ZERO-SPAWN DIRECT SUBMISSION for mutating KV/Put and KV/Txn on Leader!
+                                        // ZERO-SPAWN DIRECT SUBMISSION for small mutating KV/Put and KV/Txn on Leader!
+                                        // Payloads > 8 KiB take `dispatch_unary` so `InFlightByteLimiter` gates huge-packet storms.
                                         if !node.is_auth_enabled()
+                                            && !node.is_draining()
                                             && (st.method == RpcMethod::KvPut
                                                 || st.method == RpcMethod::KvTxn)
                                             && node.is_leader()
                                         {
                                             if let Some(body) = proto_slice {
-                                                let body_b = Bytes::copy_from_slice(body);
-                                                if try_submit_direct_write(
-                                                    stream_id,
-                                                    st.method,
-                                                    &body_b,
-                                                    &node,
-                                                    &direct_tx,
-                                                ) {
-                                                    continue;
+                                                if body.len() <= 8192 {
+                                                    let body_b = Bytes::copy_from_slice(body);
+                                                    if try_submit_direct_write(
+                                                        stream_id,
+                                                        st.method,
+                                                        &body_b,
+                                                        &node,
+                                                        &direct_tx,
+                                                    ) {
+                                                        inflight_direct += 1;
+                                                        continue;
+                                                    }
                                                 }
                                             }
                                         }
@@ -861,8 +1152,11 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             st.auth_token,
                                             peer_cn.clone(),
                                             body_bytes,
+                                            st.in_permits,
+                                            &node,
                                             &svc,
                                             &out_tx,
+                                            &inflight_unary,
                                             &mut write_buf,
                                         );
                                     } else {
@@ -874,14 +1168,59 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             st.auth_token,
                                             peer_cn.clone(),
                                             body_bytes,
+                                            st.in_permits,
+                                            &node,
                                             &svc,
                                             &out_tx,
+                                            &inflight_unary,
                                             &mut write_buf,
                                         );
                                     }
                                 } else {
                                     // Multi-DATA unary request (e.g. >4 MiB K8s object Put!):
-                                    // replenish per-stream recv window so large requests never stall!
+                                    // Reject immediately if accumulated size exceeds `--max-request-bytes`.
+                                    let new_len = st.data_buf.len() + data_slice.len();
+                                    if new_len > max_request_bytes + 5 {
+                                        write_unary_error(
+                                            &mut write_buf,
+                                            stream_id,
+                                            8,
+                                            "etcdserver: request is too large",
+                                        );
+                                        rejected_streams.insert(stream_id);
+                                        continue;
+                                    }
+                                    // Enforce global InFlightByteLimiter BEFORE buffering multi-frame
+                                    // chunks so concurrent trickling large streams cannot cause OOM!
+                                    let cur_permitted =
+                                        st.in_permits.as_ref().map_or(0, |b| b.0);
+                                    if new_len > cur_permitted {
+                                        let need = new_len - cur_permitted;
+                                        let grant = need.max(64 * 1024);
+                                        match node.inflight_limiter.try_acquire(grant) {
+                                            Some(p) => {
+                                                let slot = st
+                                                    .in_permits
+                                                    .get_or_insert_with(|| Box::new((0, Vec::new())));
+                                                slot.1.push(p);
+                                                slot.0 += grant;
+                                            }
+                                            None => {
+                                                node.metrics
+                                                    .inflight_rejected_total
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                write_unary_error(
+                                                    &mut write_buf,
+                                                    stream_id,
+                                                    8,
+                                                    "etcdserver: in-flight request memory budget exceeded",
+                                                );
+                                                rejected_streams.insert(stream_id);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    // Replenish per-stream recv window so valid large requests never stall!
                                     st.data_buf.extend_from_slice(data_slice);
                                     st.recv_unacked = st.recv_unacked.saturating_add(raw_len);
                                     if st.recv_unacked >= 2 * 1024 * 1024 {
@@ -897,8 +1236,13 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
 
+                if read_buf.is_empty() && read_buf.capacity() > 1024 * 1024 {
+                    read_buf = BytesMut::with_capacity(64 * 1024);
+                }
+
                 // Drain any immediately ready async/direct responses before single batched write!
                 while let Ok((sid2, term2, res2)) = direct_rx.try_recv() {
+                    inflight_direct = inflight_direct.saturating_sub(1);
                     encode_direct_cmd_result(
                         sid2,
                         cluster_id,
@@ -926,6 +1270,16 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // (plus chunked drain of any large multi-MiB flow-controlled pending frames).
                 if !write_buf.is_empty() || flow.has_sendable_pending() {
                     flush_write_buf(&mut tcp, &mut write_buf, &mut flow).await?;
+                }
+                if flow.pending_bytes() > MAX_CONN_PENDING_OUT_BYTES {
+                    tracing::warn!(
+                        pending_bytes = flow.pending_bytes(),
+                        "closing slow HTTP/2 client exceeding outbound buffer cap"
+                    );
+                    write_goaway(&mut write_buf, last_stream_id, 0x0b);
+                    let _ = tcp.write_all(&write_buf).await;
+                    let _ = tcp.flush().await;
+                    return Ok(());
                 }
             }
         }
@@ -1141,18 +1495,45 @@ fn dispatch_unary(
     auth_token: Option<Arc<str>>,
     peer_cn: Option<Arc<str>>,
     body: Bytes,
+    pre_permits: Option<Box<(usize, Vec<OwnedSemaphorePermit>)>>,
+    node: &Arc<KvoxNode>,
     svc: &GrpcService,
-    out_tx: &mpsc::UnboundedSender<ConnOut>,
+    out_tx: &mpsc::Sender<ConnOut>,
+    inflight_unary: &Arc<AtomicUsize>,
     write_buf: &mut BytesMut,
 ) {
     if method == RpcMethod::Unknown {
         write_unary_error(write_buf, stream_id, 12, "unimplemented method");
         return;
     }
+    let (permitted_bytes, mut permits_vec) = match pre_permits {
+        Some(b) => (b.0, b.1),
+        None => (0, Vec::new()),
+    };
+    let need = body.len().max(1024).saturating_sub(permitted_bytes);
+    if need > 0 {
+        let Some(extra_permit) = node.inflight_limiter.try_acquire(need) else {
+            node.metrics
+                .inflight_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
+            write_unary_error(
+                write_buf,
+                stream_id,
+                8,
+                "etcdserver: in-flight request memory budget exceeded",
+            );
+            return;
+        };
+        permits_vec.push(extra_permit);
+    }
 
+    inflight_unary.fetch_add(1, Ordering::AcqRel);
+    let inflight_guard = InflightCounterGuard(Arc::clone(inflight_unary));
     let svc = svc.clone();
     let tx = out_tx.clone();
     tokio::spawn(async move {
+        let _byte_permits = permits_vec;
+        let _inflight_guard = inflight_guard;
         let tok = auth_token.as_deref();
         let cn = peer_cn.as_ref();
         let res: Result<Bytes, Status> = match method {
@@ -1481,17 +1862,21 @@ fn dispatch_unary(
 
         match res {
             Ok(proto_bytes) => {
-                let _ = tx.send(ConnOut::UnaryOk {
-                    stream_id,
-                    proto_bytes,
-                });
+                let _ = tx
+                    .send(ConnOut::UnaryOk {
+                        stream_id,
+                        proto_bytes,
+                    })
+                    .await;
             }
             Err(status) => {
-                let _ = tx.send(ConnOut::UnaryErr {
-                    stream_id,
-                    code: status.code() as u32,
-                    message: status.message().to_string(),
-                });
+                let _ = tx
+                    .send(ConnOut::UnaryErr {
+                        stream_id,
+                        code: status.code() as u32,
+                        message: status.message().to_string(),
+                    })
+                    .await;
             }
         }
     });
@@ -1520,7 +1905,7 @@ fn start_streaming_rpc(
     peer_cn: Option<Arc<str>>,
     node: &Arc<KvoxNode>,
     svc: &GrpcService,
-    out_tx: mpsc::UnboundedSender<ConnOut>,
+    out_tx: mpsc::Sender<ConnOut>,
 ) -> ActiveStream {
     let (in_tx, mut in_rx) = mpsc::channel::<Bytes>(256);
     let node = Arc::clone(node);
@@ -1531,7 +1916,13 @@ fn start_streaming_rpc(
             let tok = auth_token.clone();
             let cn = peer_cn.clone();
             tokio::spawn(async move {
-                let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
+                if out_tx
+                    .send(ConnOut::StreamHeaders { stream_id })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 run_watch_stream(stream_id, node, tok, cn, &mut in_rx, out_tx).await;
             });
         }
@@ -1539,7 +1930,13 @@ fn start_streaming_rpc(
             let tok = auth_token.clone();
             let cn = peer_cn.clone();
             tokio::spawn(async move {
-                let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
+                if out_tx
+                    .send(ConnOut::StreamHeaders { stream_id })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 run_lease_keepalive_stream(stream_id, node, tok, cn, &mut in_rx, out_tx).await;
             });
         }
@@ -1547,45 +1944,78 @@ fn start_streaming_rpc(
             let tok = auth_token.clone();
             let cn = peer_cn.clone();
             tokio::spawn(async move {
-                let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
+                if out_tx
+                    .send(ConnOut::StreamHeaders { stream_id })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 if let Some(body) = in_rx.recv().await {
                     match etcdserverpb::RangeRequest::decode(body) {
                         Ok(req) => match svc
-                            .range(make_tonic_req(req, tok.as_deref(), cn.as_ref()))
+                            .range_stream(make_tonic_req(req, tok.as_deref(), cn.as_ref()))
                             .await
                         {
                             Ok(resp) => {
-                                let sr = etcdserverpb::RangeStreamResponse {
-                                    range_response: Some(resp.into_inner()),
-                                };
-                                let mut buf = BytesMut::with_capacity(sr.encoded_len());
-                                if sr.encode(&mut buf).is_ok() {
-                                    let _ = out_tx.send(ConnOut::StreamData {
-                                        stream_id,
-                                        proto_bytes: buf.freeze(),
-                                        permit: None,
-                                    });
+                                let inflight = Arc::new(Semaphore::new(8));
+                                let mut stream = resp.into_inner();
+                                let mut end_status = (0u32, String::new());
+                                while let Some(item) = stream.next().await {
+                                    match item {
+                                        Ok(sr) => {
+                                            let Ok(permit) =
+                                                Arc::clone(&inflight).acquire_owned().await
+                                            else {
+                                                break;
+                                            };
+                                            let mut buf = BytesMut::with_capacity(sr.encoded_len());
+                                            if sr.encode(&mut buf).is_ok()
+                                                && out_tx
+                                                    .send(ConnOut::StreamData {
+                                                        stream_id,
+                                                        proto_bytes: buf.freeze(),
+                                                        permit: Some(permit),
+                                                    })
+                                                    .await
+                                                    .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                        Err(st) => {
+                                            end_status =
+                                                (st.code() as u32, st.message().to_string());
+                                            break;
+                                        }
+                                    }
                                 }
-                                let _ = out_tx.send(ConnOut::StreamEnd {
-                                    stream_id,
-                                    code: 0,
-                                    message: String::new(),
-                                });
+                                let _ = out_tx
+                                    .send(ConnOut::StreamEnd {
+                                        stream_id,
+                                        code: end_status.0,
+                                        message: end_status.1,
+                                    })
+                                    .await;
                             }
                             Err(st) => {
-                                let _ = out_tx.send(ConnOut::StreamEnd {
-                                    stream_id,
-                                    code: st.code() as u32,
-                                    message: st.message().to_string(),
-                                });
+                                let _ = out_tx
+                                    .send(ConnOut::StreamEnd {
+                                        stream_id,
+                                        code: st.code() as u32,
+                                        message: st.message().to_string(),
+                                    })
+                                    .await;
                             }
                         },
                         Err(e) => {
-                            let _ = out_tx.send(ConnOut::StreamEnd {
-                                stream_id,
-                                code: 3,
-                                message: e.to_string(),
-                            });
+                            let _ = out_tx
+                                .send(ConnOut::StreamEnd {
+                                    stream_id,
+                                    code: 3,
+                                    message: e.to_string(),
+                                })
+                                .await;
                         }
                     }
                 }
@@ -1597,83 +2027,70 @@ fn start_streaming_rpc(
             tokio::spawn(async move {
                 // Consume initial empty SnapshotRequest frame (if any).
                 let _ = in_rx.recv().await;
-                let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
+                if out_tx
+                    .send(ConnOut::StreamHeaders { stream_id })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
                 if node.is_auth_enabled() {
                     let creds = AuthCreds::from_optional(tok.as_deref(), cn.as_deref());
                     if let Err(e) = node.check_root_permission(&creds) {
                         let st = map_node_err(e);
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: st.code() as u32,
-                            message: st.message().to_string(),
-                        });
-                        return;
-                    }
-                }
-                let node_for_snap = Arc::clone(&node);
-                let snap = match tokio::task::spawn_blocking(move || {
-                    crate::snapshot_io::build_offline_snapshot(&node_for_snap)
-                })
-                .await
-                {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: 13,
-                            message: format!("snapshot capture failed: {e}"),
-                        });
-                        return;
-                    }
-                };
-
-                let total = snap.body.len();
-                let header = make_header(&node, snap.revision);
-                let mut offset = 0usize;
-                while offset < total {
-                    let end = (offset + crate::snapshot_io::OFFLINE_SNAP_STREAM_CHUNK).min(total);
-                    let remaining = (total - end) as u64;
-                    let resp = etcdserverpb::SnapshotResponse {
-                        header: if offset == 0 { Some(header) } else { None },
-                        remaining_bytes: remaining,
-                        blob: snap.body.slice(offset..end),
-                        version: ETCD_COMPAT_VERSION.into(),
-                    };
-                    let mut buf = BytesMut::with_capacity(resp.encoded_len());
-                    if resp.encode(&mut buf).is_ok()
-                        && out_tx
-                            .send(ConnOut::StreamData {
+                        let _ = out_tx
+                            .send(ConnOut::StreamEnd {
                                 stream_id,
-                                proto_bytes: buf.freeze(),
-                                permit: None,
+                                code: st.code() as u32,
+                                message: st.message().to_string(),
                             })
-                            .is_err()
-                    {
+                            .await;
                         return;
                     }
-                    offset = end;
                 }
-
-                // Trailing 32-byte SHA-256 digest chunk (etcdctl snapshot save contract).
-                let sha_resp = etcdserverpb::SnapshotResponse {
-                    header: None,
-                    remaining_bytes: 0,
-                    blob: Bytes::copy_from_slice(&snap.sha256),
-                    version: ETCD_COMPAT_VERSION.into(),
-                };
-                let mut buf = BytesMut::with_capacity(sha_resp.encoded_len());
-                if sha_resp.encode(&mut buf).is_ok() {
-                    let _ = out_tx.send(ConnOut::StreamData {
-                        stream_id,
-                        proto_bytes: buf.freeze(),
-                        permit: None,
-                    });
-                }
-                let _ = out_tx.send(ConnOut::StreamEnd {
-                    stream_id,
-                    code: 0,
-                    message: String::new(),
+                // True end-to-end O(64 KiB) streaming snapshot export with H2 flow-control pacing!
+                let (snap_tx, mut snap_rx) =
+                    mpsc::channel::<Result<etcdserverpb::SnapshotResponse, Status>>(4);
+                let node_for_snap = Arc::clone(&node);
+                tokio::task::spawn_blocking(move || {
+                    crate::snapshot_io::stream_offline_snapshot(node_for_snap, snap_tx);
                 });
+
+                let inflight = Arc::new(Semaphore::new(8));
+                let mut end_status = (0u32, String::new());
+                while let Some(item) = snap_rx.recv().await {
+                    match item {
+                        Ok(resp) => {
+                            let Ok(permit) = Arc::clone(&inflight).acquire_owned().await else {
+                                return;
+                            };
+                            let mut buf = BytesMut::with_capacity(resp.encoded_len());
+                            if resp.encode(&mut buf).is_ok()
+                                && out_tx
+                                    .send(ConnOut::StreamData {
+                                        stream_id,
+                                        proto_bytes: buf.freeze(),
+                                        permit: Some(permit),
+                                    })
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(st) => {
+                            end_status = (st.code() as u32, st.message().to_string());
+                            break;
+                        }
+                    }
+                }
+                let _ = out_tx
+                    .send(ConnOut::StreamEnd {
+                        stream_id,
+                        code: end_status.0,
+                        message: end_status.1,
+                    })
+                    .await;
             });
         }
         _ => {}
@@ -1687,12 +2104,13 @@ fn start_streaming_rpc(
         data_buf: BytesMut::new(),
         stream_in_tx: Some(in_tx),
         recv_unacked: 0,
+        in_permits: None,
     }
 }
 
 async fn send_watch_response_maybe_fragmented(
     stream_id: u32,
-    tx: &mpsc::UnboundedSender<ConnOut>,
+    tx: &mpsc::Sender<ConnOut>,
     inflight: &Arc<Semaphore>,
     resp: etcdserverpb::WatchResponse,
     fragment: bool,
@@ -1709,6 +2127,7 @@ async fn send_watch_response_maybe_fragmented(
                     proto_bytes: buf.freeze(),
                     permit: Some(permit),
                 })
+                .await
                 .is_ok();
         }
         return true;
@@ -1750,6 +2169,7 @@ async fn send_watch_response_maybe_fragmented(
                     proto_bytes: buf.freeze(),
                     permit: Some(permit),
                 })
+                .await
                 .is_err()
         {
             return false;
@@ -1758,237 +2178,371 @@ async fn send_watch_response_maybe_fragmented(
     true
 }
 
+struct ActiveStreamWatch {
+    watcher: Arc<Watcher>,
+    last_rev: i64,
+    progress_notify: bool,
+    fragment: bool,
+    sent_since_tick: bool,
+}
+
+/// Single multiplexed event pump per HTTP/2 Watch stream (ZERO per-Watcher `tokio::spawn`!).
+/// Eliminates task/stack explosion under thousands of leaked Watchers while enforcing
+/// per-stream and global watcher quotas and full RFC 7540 flow-control backpressure.
 async fn run_watch_stream(
     stream_id: u32,
     node: Arc<KvoxNode>,
     auth_token: Option<Arc<str>>,
     peer_cn: Option<Arc<str>>,
     in_rx: &mut mpsc::Receiver<Bytes>,
-    out_tx: mpsc::UnboundedSender<ConnOut>,
+    out_tx: mpsc::Sender<ConnOut>,
 ) {
-    let mut active: FxHashMap<i64, (Arc<Watcher>, tokio::task::JoinHandle<()>)> =
-        FxHashMap::default();
+    let mut active: FxHashMap<i64, ActiveStreamWatch> = FxHashMap::default();
+    let mut rx_map: StreamMap<i64, ReceiverStream<etcdserverpb::WatchResponse>> = StreamMap::new();
     let progress_secs = node.cfg.watch_progress_notify_interval_secs.max(1);
+    let max_per_stream = node.cfg.max_watchers_per_stream.max(1);
     let inflight = Arc::new(Semaphore::new(WATCH_STREAM_MAX_INFLIGHT));
+    let mut progress_ticker = tokio::time::interval(Duration::from_secs(progress_secs));
+    progress_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    progress_ticker.tick().await;
 
-    let send_resp = |tx: &mpsc::UnboundedSender<ConnOut>, resp: &etcdserverpb::WatchResponse| {
+    let mut progress_notify_count = 0usize;
+
+    async fn send_ctrl_resp(
+        stream_id: u32,
+        tx: &mpsc::Sender<ConnOut>,
+        resp: &etcdserverpb::WatchResponse,
+    ) -> bool {
         let mut buf = BytesMut::with_capacity(resp.encoded_len());
         if resp.encode(&mut buf).is_ok() {
-            let _ = tx.send(ConnOut::StreamData {
-                stream_id,
-                proto_bytes: buf.freeze(),
-                permit: None,
-            });
+            return tx
+                .send(ConnOut::StreamData {
+                    stream_id,
+                    proto_bytes: buf.freeze(),
+                    permit: None,
+                })
+                .await
+                .is_ok();
         }
-    };
+        true
+    }
 
-    while let Some(raw) = in_rx.recv().await {
-        let Ok(req) = etcdserverpb::WatchRequest::decode(raw) else {
-            break;
-        };
-        match req.request_union {
-            Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(create)) => {
-                if node.is_auth_enabled() {
-                    let creds = AuthCreds::from_optional(auth_token.as_deref(), peer_cn.as_deref());
-                    if let Err(e) =
-                        node.check_kv_permission(&creds, &create.key, &create.range_end, false)
-                    {
-                        let st = map_node_err(e);
-                        for (_, (w, handle)) in active {
-                            node.watch_hub.unregister(&w);
-                            handle.abort();
+    loop {
+        tokio::select! {
+            maybe_raw = in_rx.recv() => {
+                let Some(raw) = maybe_raw else { break };
+                let Ok(req) = etcdserverpb::WatchRequest::decode(raw) else {
+                    break;
+                };
+                match req.request_union {
+                    Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(create)) => {
+                        if node.is_auth_enabled() {
+                            let creds =
+                                AuthCreds::from_optional(auth_token.as_deref(), peer_cn.as_deref());
+                            if let Err(e) = node.check_kv_permission(
+                                &creds,
+                                &create.key,
+                                &create.range_end,
+                                false,
+                            ) {
+                                let st = map_node_err(e);
+                                for (_, entry) in active {
+                                    node.watch_hub.unregister(&entry.watcher);
+                                }
+                                let _ = out_tx
+                                    .send(ConnOut::StreamEnd {
+                                        stream_id,
+                                        code: st.code() as u32,
+                                        message: st.message().to_string(),
+                                    })
+                                    .await;
+                                return;
+                            }
                         }
-                        let _ = out_tx.send(ConnOut::StreamEnd {
-                            stream_id,
-                            code: st.code() as u32,
-                            message: st.message().to_string(),
-                        });
-                        return;
-                    }
-                }
-                let range = KeyRange::from_etcd(create.key, create.range_end);
-                let mut filters = 0u8;
-                for f in &create.filters {
-                    if *f == etcdserverpb::watch_create_request::FilterType::Noput as i32 {
-                        filters |= FILTER_NO_PUT;
-                    } else if *f == etcdserverpb::watch_create_request::FilterType::Nodelete as i32
-                    {
-                        filters |= FILTER_NO_DELETE;
-                    }
-                }
+                        if active.len() >= max_per_stream {
+                            let cur_rev = node.mvcc.current_revision();
+                            if !send_ctrl_resp(
+                                stream_id,
+                                &out_tx,
+                                &etcdserverpb::WatchResponse {
+                                    header: Some(make_header(&node, cur_rev)),
+                                    watch_id: -1,
+                                    canceled: true,
+                                    cancel_reason: "etcdserver: per-stream watcher quota exceeded"
+                                        .into(),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
 
-                let (w_tx, mut w_rx) =
-                    mpsc::channel::<etcdserverpb::WatchResponse>(node.watch_hub.channel_capacity());
-                match node.watch_hub.register_with_mvcc(
-                    &node.mvcc,
-                    create.watch_id,
-                    range,
-                    create.start_revision,
-                    filters,
-                    create.prev_kv,
-                    create.progress_notify,
-                    w_tx,
-                ) {
-                    RegisterOutcome::Compacted {
-                        watch_id,
-                        current_rev,
-                        compact_rev,
-                    } => {
-                        send_resp(
-                            &out_tx,
-                            &etcdserverpb::WatchResponse {
-                                header: Some(make_header(&node, current_rev)),
-                                watch_id,
-                                created: true,
-                                ..Default::default()
-                            },
-                        );
-                        send_resp(
-                            &out_tx,
-                            &etcdserverpb::WatchResponse {
-                                header: Some(make_header(&node, current_rev)),
-                                watch_id,
-                                canceled: true,
-                                compact_revision: compact_rev,
-                                cancel_reason: "mvcc: required revision has been compacted".into(),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    RegisterOutcome::Registered {
-                        watcher,
-                        created_rev,
-                    } => {
-                        let watch_id = watcher.watch_id;
-                        send_resp(
-                            &out_tx,
-                            &etcdserverpb::WatchResponse {
-                                header: Some(make_header(&node, created_rev)),
-                                watch_id,
-                                created: true,
-                                ..Default::default()
-                            },
-                        );
+                        let range = KeyRange::from_etcd(create.key, create.range_end);
+                        let mut filters = 0u8;
+                        for f in &create.filters {
+                            if *f == etcdserverpb::watch_create_request::FilterType::Noput as i32 {
+                                filters |= FILTER_NO_PUT;
+                            } else if *f
+                                == etcdserverpb::watch_create_request::FilterType::Nodelete as i32
+                            {
+                                filters |= FILTER_NO_DELETE;
+                            }
+                        }
 
-                        let fwd_tx = out_tx.clone();
-                        let fwd_node = Arc::clone(&node);
-                        let fwd_watcher = Arc::clone(&watcher);
-                        let fwd_inflight = Arc::clone(&inflight);
-                        let progress_notify = create.progress_notify;
-                        let fragment = create.fragment;
-                        let start_floor = if create.start_revision > 0 {
-                            create.start_revision - 1
-                        } else {
-                            created_rev
-                        };
-                        let handle = tokio::spawn(async move {
-                            let mut last_rev = start_floor;
-                            let mut sent_since_tick = false;
-                            let mut ticker =
-                                tokio::time::interval(Duration::from_secs(progress_secs));
-                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                            ticker.tick().await; // consume initial immediate tick
-
-                            loop {
-                                tokio::select! {
-                                    maybe_resp = w_rx.recv() => {
-                                        let Some(resp) = maybe_resp else { break };
-                                        if fwd_watcher.is_unsynced() {
-                                            fwd_node.watch_hub.notify_unsynced();
-                                        }
-                                        if resp.canceled {
-                                            let _ = send_watch_response_maybe_fragmented(
-                                                stream_id,
-                                                &fwd_tx,
-                                                &fwd_inflight,
-                                                resp,
-                                                false,
-                                            ).await;
-                                            break;
-                                        }
-                                        let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
-                                        if ev_rev <= last_rev {
-                                            continue;
-                                        }
-                                        last_rev = ev_rev;
-                                        sent_since_tick = true;
-                                        if !send_watch_response_maybe_fragmented(
-                                            stream_id,
-                                            &fwd_tx,
-                                            &fwd_inflight,
-                                            resp,
-                                            fragment,
-                                        ).await {
-                                            break;
-                                        }
-                                    }
-                                    _ = ticker.tick(), if progress_notify => {
-                                        if !sent_since_tick {
-                                            let cur_rev = fwd_node.mvcc.current_revision();
-                                            let prog = etcdserverpb::WatchResponse {
-                                                header: Some(make_header(&fwd_node, cur_rev)),
-                                                watch_id,
-                                                ..Default::default()
-                                            };
-                                            if !send_watch_response_maybe_fragmented(
-                                                stream_id,
-                                                &fwd_tx,
-                                                &fwd_inflight,
-                                                prog,
-                                                false,
-                                            ).await {
-                                                break;
-                                            }
-                                        }
-                                        sent_since_tick = false;
-                                    }
+                        let (w_tx, w_rx) = mpsc::channel::<etcdserverpb::WatchResponse>(
+                            node.watch_hub.channel_capacity(),
+                        );
+                        match node.watch_hub.register_with_mvcc(
+                            &node.mvcc,
+                            create.watch_id,
+                            range,
+                            create.start_revision,
+                            filters,
+                            create.prev_kv,
+                            create.progress_notify,
+                            w_tx,
+                        ) {
+                            RegisterOutcome::QuotaExceeded => {
+                                let cur_rev = node.mvcc.current_revision();
+                                if !send_ctrl_resp(
+                                    stream_id,
+                                    &out_tx,
+                                    &etcdserverpb::WatchResponse {
+                                        header: Some(make_header(&node, cur_rev)),
+                                        watch_id: -1,
+                                        canceled: true,
+                                        cancel_reason:
+                                            "etcdserver: global watcher quota exceeded".into(),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                {
+                                    break;
                                 }
                             }
-                        });
-                        active.insert(watch_id, (watcher, handle));
+                            RegisterOutcome::Compacted {
+                                watch_id,
+                                current_rev,
+                                compact_rev,
+                            } => {
+                                if !send_ctrl_resp(
+                                    stream_id,
+                                    &out_tx,
+                                    &etcdserverpb::WatchResponse {
+                                        header: Some(make_header(&node, current_rev)),
+                                        watch_id,
+                                        created: true,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                if !send_ctrl_resp(
+                                    stream_id,
+                                    &out_tx,
+                                    &etcdserverpb::WatchResponse {
+                                        header: Some(make_header(&node, current_rev)),
+                                        watch_id,
+                                        canceled: true,
+                                        compact_revision: compact_rev,
+                                        cancel_reason:
+                                            "mvcc: required revision has been compacted".into(),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                            RegisterOutcome::Registered {
+                                watcher,
+                                created_rev,
+                            } => {
+                                let watch_id = watcher.watch_id;
+                                if !send_ctrl_resp(
+                                    stream_id,
+                                    &out_tx,
+                                    &etcdserverpb::WatchResponse {
+                                        header: Some(make_header(&node, created_rev)),
+                                        watch_id,
+                                        created: true,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                                {
+                                    node.watch_hub.unregister(&watcher);
+                                    break;
+                                }
+                                let start_floor = if create.start_revision > 0 {
+                                    create.start_revision - 1
+                                } else {
+                                    created_rev
+                                };
+                                if create.progress_notify {
+                                    progress_notify_count += 1;
+                                }
+                                active.insert(
+                                    watch_id,
+                                    ActiveStreamWatch {
+                                        watcher,
+                                        last_rev: start_floor,
+                                        progress_notify: create.progress_notify,
+                                        fragment: create.fragment,
+                                        sent_since_tick: false,
+                                    },
+                                );
+                                rx_map.insert(watch_id, ReceiverStream::new(w_rx));
+                            }
+                        }
+                    }
+                    Some(etcdserverpb::watch_request::RequestUnion::CancelRequest(cancel)) => {
+                        if let Some(entry) = active.remove(&cancel.watch_id) {
+                            if entry.progress_notify {
+                                progress_notify_count = progress_notify_count.saturating_sub(1);
+                            }
+                            node.watch_hub.unregister(&entry.watcher);
+                        }
+                        rx_map.remove(&cancel.watch_id);
+                        let cur_rev = node.mvcc.current_revision();
+                        if !send_ctrl_resp(
+                            stream_id,
+                            &out_tx,
+                            &etcdserverpb::WatchResponse {
+                                header: Some(make_header(&node, cur_rev)),
+                                watch_id: cancel.watch_id,
+                                canceled: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Some(etcdserverpb::watch_request::RequestUnion::ProgressRequest(_)) => {
+                        let cur_rev = node.mvcc.current_revision();
+                        if !send_ctrl_resp(
+                            stream_id,
+                            &out_tx,
+                            &etcdserverpb::WatchResponse {
+                                header: Some(make_header(&node, cur_rev)),
+                                watch_id: -1,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    None => {}
+                }
+            }
+
+            Some((wid, resp)) = rx_map.next(), if !rx_map.is_empty() => {
+                let Some(entry) = active.get_mut(&wid) else {
+                    continue;
+                };
+                if entry.watcher.is_unsynced() {
+                    node.watch_hub.notify_unsynced();
+                }
+                if resp.canceled {
+                    let ok = send_watch_response_maybe_fragmented(
+                        stream_id,
+                        &out_tx,
+                        &inflight,
+                        resp,
+                        false,
+                    )
+                    .await;
+                    if let Some(removed) = active.remove(&wid) {
+                        if removed.progress_notify {
+                            progress_notify_count = progress_notify_count.saturating_sub(1);
+                        }
+                        node.watch_hub.unregister(&removed.watcher);
+                    }
+                    rx_map.remove(&wid);
+                    if !ok {
+                        break;
+                    }
+                    continue;
+                }
+                let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
+                if ev_rev <= entry.last_rev {
+                    continue;
+                }
+                entry.last_rev = ev_rev;
+                entry.sent_since_tick = true;
+                let frag = entry.fragment;
+                if !send_watch_response_maybe_fragmented(
+                    stream_id,
+                    &out_tx,
+                    &inflight,
+                    resp,
+                    frag,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+
+            _ = progress_ticker.tick(), if progress_notify_count > 0 => {
+                let cur_rev = node.mvcc.current_revision();
+                let mut due = Vec::new();
+                for (&wid, entry) in &mut active {
+                    if entry.progress_notify {
+                        if !entry.sent_since_tick {
+                            due.push(wid);
+                        }
+                        entry.sent_since_tick = false;
                     }
                 }
-            }
-            Some(etcdserverpb::watch_request::RequestUnion::CancelRequest(cancel)) => {
-                if let Some((w, handle)) = active.remove(&cancel.watch_id) {
-                    node.watch_hub.unregister(&w);
-                    handle.abort();
+                let mut broken = false;
+                for wid in due {
+                    let prog = etcdserverpb::WatchResponse {
+                        header: Some(make_header(&node, cur_rev)),
+                        watch_id: wid,
+                        ..Default::default()
+                    };
+                    if !send_watch_response_maybe_fragmented(
+                        stream_id,
+                        &out_tx,
+                        &inflight,
+                        prog,
+                        false,
+                    )
+                    .await
+                    {
+                        broken = true;
+                        break;
+                    }
                 }
-                let cur_rev = node.mvcc.current_revision();
-                send_resp(
-                    &out_tx,
-                    &etcdserverpb::WatchResponse {
-                        header: Some(make_header(&node, cur_rev)),
-                        watch_id: cancel.watch_id,
-                        canceled: true,
-                        ..Default::default()
-                    },
-                );
+                if broken {
+                    break;
+                }
             }
-            Some(etcdserverpb::watch_request::RequestUnion::ProgressRequest(_)) => {
-                let cur_rev = node.mvcc.current_revision();
-                send_resp(
-                    &out_tx,
-                    &etcdserverpb::WatchResponse {
-                        header: Some(make_header(&node, cur_rev)),
-                        watch_id: -1,
-                        ..Default::default()
-                    },
-                );
-            }
-            None => {}
         }
     }
 
-    for (_, (w, handle)) in active {
-        node.watch_hub.unregister(&w);
-        handle.abort();
+    for (_, entry) in active {
+        node.watch_hub.unregister(&entry.watcher);
     }
-    let _ = out_tx.send(ConnOut::StreamEnd {
-        stream_id,
-        code: 0,
-        message: String::new(),
-    });
+    let _ = out_tx
+        .send(ConnOut::StreamEnd {
+            stream_id,
+            code: 0,
+            message: String::new(),
+        })
+        .await;
 }
 
 async fn run_lease_keepalive_stream(
@@ -1997,17 +2551,19 @@ async fn run_lease_keepalive_stream(
     auth_token: Option<Arc<str>>,
     peer_cn: Option<Arc<str>>,
     in_rx: &mut mpsc::Receiver<Bytes>,
-    out_tx: mpsc::UnboundedSender<ConnOut>,
+    out_tx: mpsc::Sender<ConnOut>,
 ) {
     let creds = AuthCreds::from_optional(auth_token.as_deref(), peer_cn.as_deref());
     if node.is_auth_enabled() {
         if let Err(e) = node.check_authenticated(&creds) {
             let st = map_node_err(e);
-            let _ = out_tx.send(ConnOut::StreamEnd {
-                stream_id,
-                code: st.code() as u32,
-                message: st.message().to_string(),
-            });
+            let _ = out_tx
+                .send(ConnOut::StreamEnd {
+                    stream_id,
+                    code: st.code() as u32,
+                    message: st.message().to_string(),
+                })
+                .await;
             return;
         }
     }
@@ -2015,7 +2571,7 @@ async fn run_lease_keepalive_stream(
         let Ok(req) = etcdserverpb::LeaseKeepAliveRequest::decode(raw) else {
             break;
         };
-        if !node.is_leader() {
+        if !node.is_leader() || node.is_draining() {
             if let Ok(ch) = node.leader_channel().await {
                 let mut client = LeaseClient::new(ch)
                     .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
@@ -2027,21 +2583,25 @@ async fn run_lease_keepalive_stream(
                     if let Some(Ok(resp)) = inner.next().await {
                         let mut buf = BytesMut::with_capacity(resp.encoded_len());
                         if resp.encode(&mut buf).is_ok() {
-                            let _ = out_tx.send(ConnOut::StreamData {
-                                stream_id,
-                                proto_bytes: buf.freeze(),
-                                permit: None,
-                            });
+                            let _ = out_tx
+                                .send(ConnOut::StreamData {
+                                    stream_id,
+                                    proto_bytes: buf.freeze(),
+                                    permit: None,
+                                })
+                                .await;
                         }
                         continue;
                     }
                 }
             }
-            let _ = out_tx.send(ConnOut::StreamEnd {
-                stream_id,
-                code: 14, // UNAVAILABLE
-                message: "etcdserver: no leader".into(),
-            });
+            let _ = out_tx
+                .send(ConnOut::StreamEnd {
+                    stream_id,
+                    code: 14, // UNAVAILABLE
+                    message: "etcdserver: no leader".into(),
+                })
+                .await;
             return;
         }
         let ttl = node.lease_tracker.keep_alive(req.id).unwrap_or(0);
@@ -2053,18 +2613,22 @@ async fn run_lease_keepalive_stream(
         };
         let mut buf = BytesMut::with_capacity(resp.encoded_len());
         if resp.encode(&mut buf).is_ok() {
-            let _ = out_tx.send(ConnOut::StreamData {
-                stream_id,
-                proto_bytes: buf.freeze(),
-                permit: None,
-            });
+            let _ = out_tx
+                .send(ConnOut::StreamData {
+                    stream_id,
+                    proto_bytes: buf.freeze(),
+                    permit: None,
+                })
+                .await;
         }
     }
-    let _ = out_tx.send(ConnOut::StreamEnd {
-        stream_id,
-        code: 0,
-        message: String::new(),
-    });
+    let _ = out_tx
+        .send(ConnOut::StreamEnd {
+            stream_id,
+            code: 0,
+            message: String::new(),
+        })
+        .await;
 }
 
 #[inline]
@@ -2188,7 +2752,7 @@ fn write_h2_http_get_response(
 ) {
     let (ok, body): (bool, Vec<u8>) = match method {
         RpcMethod::HttpHealth => {
-            let healthy = node.leader_id().is_some();
+            let healthy = node.is_ready();
             if healthy {
                 (true, b"{\"health\":\"true\"}\n".to_vec())
             } else {
@@ -2251,7 +2815,7 @@ fn try_submit_direct_write(
     method: RpcMethod,
     body: &Bytes,
     node: &KvoxNode,
-    direct_tx: &mpsc::UnboundedSender<(u32, u64, crate::node::NodeResult<CommandResult>)>,
+    direct_tx: &mpsc::Sender<(u32, u64, crate::node::NodeResult<CommandResult>)>,
 ) -> bool {
     let cmd = match method {
         RpcMethod::KvPut => {
@@ -2816,6 +3380,7 @@ mod tests {
             client_tls: TlsConfig::default(),
             peer_tls: TlsConfig::default(),
             tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+            ..ServerConfig::default()
         };
 
         let (sd_tx, sd_rx) = tokio_watch::channel(false);
@@ -3102,6 +3667,7 @@ mod tests {
             client_tls: TlsConfig::default(),
             peer_tls: TlsConfig::default(),
             tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+            ..ServerConfig::default()
         };
 
         let (sd_tx, sd_rx) = tokio_watch::channel(false);
@@ -3425,6 +3991,7 @@ mod tests {
             client_tls: srv_tls.clone(),
             peer_tls: TlsConfig::default(),
             tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+            ..ServerConfig::default()
         };
 
         let acceptor = ReloadableTlsAcceptor::new("test-mtls", srv_tls, &[b"h2"])

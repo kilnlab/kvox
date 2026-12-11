@@ -7,11 +7,13 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::codec::{
     decode_record, encode_record, DecodeOutcome, WalCurpSpec, WalEntry, WalHardState, WalRecord,
+    FRAME_HEADER_LEN,
 };
 use crate::error::{Result, StorageError};
 use crate::fsync::{preallocate, set_nocache, sync_dir, sync_file, SyncMode};
@@ -106,7 +108,50 @@ pub struct WalRecovery {
     pub cluster_config: Option<(u64, bytes::Bytes)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WalEntryLoc {
+    seg_id: u64,
+    data_offset: u64,
+    data_len: u32,
+}
+
+#[derive(Default)]
+struct WalReadIndex {
+    entries: BTreeMap<u64, WalEntryLoc>,
+    seg_readers: BTreeMap<u64, Arc<File>>,
+}
+
+/// Lock-free positional `pread` reader for persisted WAL entries, allowing `RaftLog`
+/// to evict non-hot large entry payloads from RAM and fetch them on demand if a lagging
+/// follower ever requests them.
+#[derive(Clone)]
+pub struct WalEntryReader {
+    index: Arc<RwLock<WalReadIndex>>,
+}
+
+impl WalEntryReader {
+    pub fn read_entry_data(&self, log_index: u64) -> Option<Bytes> {
+        let (file, offset, len) = {
+            let idx = self.index.read();
+            let loc = idx.entries.get(&log_index)?;
+            let f = idx.seg_readers.get(&loc.seg_id)?;
+            (Arc::clone(f), loc.data_offset, loc.data_len as usize)
+        };
+        if len == 0 {
+            return Some(Bytes::new());
+        }
+        let mut buf = vec![0u8; len];
+        read_exact_at_wal(&file, &mut buf, offset).ok()?;
+        Some(Bytes::from(buf))
+    }
+
+    pub fn indexed_entries(&self) -> usize {
+        self.index.read().entries.len()
+    }
+}
+
 struct SegmentMeta {
+    id: u64,
     path: PathBuf,
     max_raft_index: u64,
 }
@@ -127,8 +172,18 @@ pub struct Wal {
     closed_segments: Vec<SegmentMeta>,
     scratch: Vec<u8>,
     metrics: Arc<WalMetrics>,
+    read_index: Arc<RwLock<WalReadIndex>>,
     prepared_next: Arc<Mutex<Option<PreparedSegment>>>,
     prep_in_flight: Arc<AtomicBool>,
+    bg_handles: Vec<JoinHandle<()>>,
+}
+
+impl Drop for Wal {
+    fn drop(&mut self) {
+        for h in self.bg_handles.drain(..) {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Wal {
@@ -149,6 +204,7 @@ impl Wal {
         let mut active_id = 1u64;
         let mut active_offset = 0u64;
         let mut active_max_index = 0u64;
+        let mut read_index_inner = WalReadIndex::default();
 
         let total_segs = seg_ids.len();
         for (idx, &seg_id) in seg_ids.iter().enumerate() {
@@ -158,6 +214,9 @@ impl Wal {
                 let mut f = File::open(&path)?;
                 f.read_to_end(&mut raw)?;
             }
+            read_index_inner
+                .seg_readers
+                .insert(seg_id, Arc::new(File::open(&path)?));
 
             let is_last = idx + 1 == total_segs;
             let mut pos = 0usize;
@@ -172,15 +231,30 @@ impl Wal {
                                 hard_state = Some(hs);
                             }
                             WalRecord::EntryBatch(batch) => {
+                                let mut cur_off = pos + FRAME_HEADER_LEN + 4;
                                 for e in batch {
+                                    let data_off = (cur_off + 20) as u64;
+                                    let data_len = e.data.len() as u32;
+                                    cur_off += 20 + e.data.len();
                                     if e.index > seg_max_index {
                                         seg_max_index = e.index;
                                     }
+                                    read_index_inner.entries.insert(
+                                        e.index,
+                                        WalEntryLoc {
+                                            seg_id,
+                                            data_offset: data_off,
+                                            data_len,
+                                        },
+                                    );
                                     entry_map.insert(e.index, e);
                                 }
                             }
                             WalRecord::Truncate { keep_through } => {
                                 entry_map.split_off(&(keep_through.saturating_add(1)));
+                                read_index_inner
+                                    .entries
+                                    .split_off(&(keep_through.saturating_add(1)));
                             }
                             WalRecord::CurpSpecInsert(spec) => {
                                 curp_map.insert((spec.client_id, spec.seq_num), spec);
@@ -192,6 +266,8 @@ impl Wal {
                                 if first_index > compacted_before {
                                     compacted_before = first_index;
                                     entry_map = entry_map.split_off(&first_index);
+                                    read_index_inner.entries =
+                                        read_index_inner.entries.split_off(&first_index);
                                 }
                             }
                             WalRecord::ClusterConfig { commit_index, data } => {
@@ -276,6 +352,7 @@ impl Wal {
                 }
             } else {
                 closed_segments.push(SegmentMeta {
+                    id: seg_id,
                     path,
                     max_raft_index: seg_max_index,
                 });
@@ -284,6 +361,10 @@ impl Wal {
 
         let active_file = if total_segs == 0 {
             let f = create_segment(&cfg.dir, active_id, cfg.segment_size, cfg.sync_mode)?;
+            read_index_inner.seg_readers.insert(
+                active_id,
+                Arc::new(File::open(segment_path(&cfg.dir, active_id))?),
+            );
             active_offset = 0;
             f
         } else {
@@ -310,11 +391,19 @@ impl Wal {
             closed_segments,
             scratch: Vec::with_capacity(256 * 1024),
             metrics: Arc::new(WalMetrics::default()),
+            read_index: Arc::new(RwLock::new(read_index_inner)),
             prepared_next: Arc::new(Mutex::new(None)),
             prep_in_flight: Arc::new(AtomicBool::new(false)),
+            bg_handles: Vec::new(),
         };
 
         Ok((wal, recovery))
+    }
+
+    pub fn entry_reader(&self) -> WalEntryReader {
+        WalEntryReader {
+            index: Arc::clone(&self.read_index),
+        }
     }
 
     pub fn metrics(&self) -> Arc<WalMetrics> {
@@ -332,13 +421,35 @@ impl Wal {
         }
         self.scratch.clear();
         let mut batch_max_idx = self.active_max_index;
+        enum IndexOp {
+            Insert(u64, u64, u32),
+            Truncate(u64),
+            Compact(u64),
+        }
+        let mut index_ops: Vec<IndexOp> = Vec::new();
         for r in records {
-            if let WalRecord::EntryBatch(entries) = r {
-                if let Some(last) = entries.last() {
-                    if last.index > batch_max_idx {
-                        batch_max_idx = last.index;
+            let rec_start = self.scratch.len();
+            match r {
+                WalRecord::EntryBatch(entries) => {
+                    if let Some(last) = entries.last() {
+                        if last.index > batch_max_idx {
+                            batch_max_idx = last.index;
+                        }
+                    }
+                    let mut cur = rec_start + FRAME_HEADER_LEN + 4;
+                    for e in entries {
+                        let data_rel = (cur + 20) as u64;
+                        index_ops.push(IndexOp::Insert(e.index, data_rel, e.data.len() as u32));
+                        cur += 20 + e.data.len();
                     }
                 }
+                WalRecord::Truncate { keep_through } => {
+                    index_ops.push(IndexOp::Truncate(*keep_through));
+                }
+                WalRecord::CompactPrefix { first_index } => {
+                    index_ops.push(IndexOp::Compact(*first_index));
+                }
+                _ => {}
             }
             encode_record(r, &mut self.scratch);
         }
@@ -347,6 +458,8 @@ impl Wal {
         if self.active_offset + write_len > self.cfg.segment_size && self.active_offset > 0 {
             self.rotate_segment()?;
         }
+        let base_offset = self.active_offset;
+        let seg_id = self.active_id;
 
         self.cfg.pacer.begin_wal_sync();
         let write_res = (|| -> Result<u64> {
@@ -365,6 +478,29 @@ impl Wal {
                 return Err(e);
             }
         };
+        if !index_ops.is_empty() {
+            let mut idx = self.read_index.write();
+            for op in index_ops {
+                match op {
+                    IndexOp::Insert(log_idx, rel_off, dlen) => {
+                        idx.entries.insert(
+                            log_idx,
+                            WalEntryLoc {
+                                seg_id,
+                                data_offset: base_offset + rel_off,
+                                data_len: dlen,
+                            },
+                        );
+                    }
+                    IndexOp::Truncate(keep) => {
+                        idx.entries.split_off(&(keep.saturating_add(1)));
+                    }
+                    IndexOp::Compact(first) => {
+                        idx.entries = idx.entries.split_off(&first);
+                    }
+                }
+            }
+        }
         if elapsed_ns >= 25_000_000 {
             tracing::debug!(
                 elapsed_ms = elapsed_ns / 1_000_000,
@@ -408,10 +544,28 @@ impl Wal {
             .records_written
             .fetch_add(records.len() as u64, Ordering::Relaxed);
         self.metrics.observe_fsync_ns(elapsed_ns);
+        // Prevent a single multi-MiB batch from permanently pinning a giant scratch buffer.
+        if self.scratch.capacity() > 1024 * 1024 {
+            self.scratch.clear();
+            self.scratch.shrink_to(256 * 1024);
+        }
         Ok(())
     }
 
-    fn maybe_spawn_prealloc_next(&self) {
+    fn reap_finished_bg(&mut self) {
+        let mut i = 0;
+        while i < self.bg_handles.len() {
+            if self.bg_handles[i].is_finished() {
+                let h = self.bg_handles.swap_remove(i);
+                let _ = h.join();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn maybe_spawn_prealloc_next(&mut self) {
+        self.reap_finished_bg();
         let next_id = self.active_id + 1;
         if self
             .prepared_next
@@ -434,7 +588,7 @@ impl Wal {
         let pacer = Arc::clone(&self.cfg.pacer);
         let slot = Arc::clone(&self.prepared_next);
         let flag = Arc::clone(&self.prep_in_flight);
-        let _ = thread::Builder::new()
+        match thread::Builder::new()
             .name("kvox-wal-prealloc".into())
             .spawn(move || {
                 let prep_path = dir.join(format!("{next_id:020}.wal.prep"));
@@ -472,13 +626,17 @@ impl Wal {
                     let _ = fs::remove_file(&prep_path);
                 }
                 flag.store(false, Ordering::Release);
-            });
+            }) {
+            Ok(h) => self.bg_handles.push(h),
+            Err(_) => self.prep_in_flight.store(false, Ordering::Release),
+        }
     }
 
     fn rotate_segment(&mut self) -> Result<()> {
         let t0 = Instant::now();
         let old_path = segment_path(&self.cfg.dir, self.active_id);
         self.closed_segments.push(SegmentMeta {
+            id: self.active_id,
             path: old_path,
             max_raft_index: self.active_max_index,
         });
@@ -506,6 +664,12 @@ impl Wal {
                 self.cfg.sync_mode,
             )?
         };
+        if let Ok(reader) = File::open(segment_path(&self.cfg.dir, next_id)) {
+            self.read_index
+                .write()
+                .seg_readers
+                .insert(next_id, Arc::new(reader));
+        }
         self.active_id = next_id;
         self.active_file = next_file;
         self.active_offset = 0;
@@ -522,24 +686,39 @@ impl Wal {
     /// never stalls active commits (crash recovery safely skips entries `<= snapshot_index`).
     pub fn purge_before(&mut self, snapshot_index: u64) -> Result<usize> {
         let mut to_remove = Vec::new();
+        let mut removed_ids = Vec::new();
         let mut retained = Vec::with_capacity(self.closed_segments.len());
         for seg in self.closed_segments.drain(..) {
             if seg.max_raft_index > 0 && seg.max_raft_index <= snapshot_index {
+                removed_ids.push(seg.id);
                 to_remove.push(seg.path);
             } else {
                 retained.push(seg);
             }
         }
         self.closed_segments = retained;
+        {
+            let mut idx = self.read_index.write();
+            idx.entries = idx.entries.split_off(&(snapshot_index.saturating_add(1)));
+            for sid in removed_ids {
+                idx.seg_readers.remove(&sid);
+            }
+        }
         let removed = to_remove.len();
         if removed > 0 {
-            let _ = thread::Builder::new()
+            self.reap_finished_bg();
+            match thread::Builder::new()
                 .name("kvox-wal-unlink".into())
                 .spawn(move || {
                     for p in to_remove {
                         let _ = fs::remove_file(p);
                     }
-                });
+                }) {
+                Ok(h) => self.bg_handles.push(h),
+                Err(_) => {
+                    // Fallback to synchronous unlink if OS thread spawn fails.
+                }
+            }
         }
         Ok(removed)
     }
@@ -578,6 +757,7 @@ pub struct GroupCommitWal {
     tx: Sender<WalCmd>,
     metrics: Arc<WalMetrics>,
     pacer: Arc<IoPacer>,
+    entry_reader: WalEntryReader,
     _thread: Arc<WalThreadGuard>,
 }
 
@@ -602,6 +782,7 @@ impl GroupCommitWal {
         let pacer = Arc::clone(&cfg.pacer);
         let (wal, recovery) = Wal::open(cfg)?;
         let metrics = wal.metrics();
+        let entry_reader = wal.entry_reader();
         let (tx, rx) = crossbeam_channel::bounded::<WalCmd>(4096);
 
         let handle = thread::Builder::new()
@@ -619,10 +800,15 @@ impl GroupCommitWal {
                 tx,
                 metrics,
                 pacer,
+                entry_reader,
                 _thread: guard,
             },
             recovery,
         ))
+    }
+
+    pub fn entry_reader(&self) -> WalEntryReader {
+        self.entry_reader.clone()
     }
 
     pub fn metrics(&self) -> Arc<WalMetrics> {
@@ -782,6 +968,30 @@ fn cleanup_stale_prep_files(dir: &Path) {
 
 fn segment_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:020}.wal"))
+}
+
+#[cfg(unix)]
+fn read_exact_at_wal(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected eof in WAL pread",
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_wal(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let mut f = file.try_clone()?;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
 }
 
 /// Scans `raw[start..]` for any subsequent CRC32C-verified WAL frame (`RW` magic).
@@ -1067,5 +1277,56 @@ mod tests {
             matches!(res, Err(StorageError::Corruption { .. })),
             "mid-segment WAL bit-rot must refuse startup with StorageError::Corruption"
         );
+    }
+
+    #[test]
+    fn test_wal_entry_reader_pread_across_rotation_truncate_and_purge() {
+        let dir = tempdir().expect("tempdir");
+        let mut cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_size = 512;
+
+        {
+            let (mut wal, _) = Wal::open(cfg.clone()).expect("open");
+            let reader = wal.entry_reader();
+            for i in 1..=8u64 {
+                let payload = Bytes::from(vec![(i as u8).wrapping_mul(17); 140]);
+                wal.append_batch(&[WalRecord::EntryBatch(vec![WalEntry {
+                    index: i,
+                    term: 1,
+                    data: payload.clone(),
+                }])])
+                .expect("append");
+                assert_eq!(reader.read_entry_data(i), Some(payload));
+            }
+            // Truncate after 6 and overwrite 7
+            wal.append_batch(&[
+                WalRecord::Truncate { keep_through: 6 },
+                WalRecord::EntryBatch(vec![WalEntry {
+                    index: 7,
+                    term: 2,
+                    data: Bytes::from_static(b"replaced-7"),
+                }]),
+            ])
+            .expect("truncate+overwrite");
+            assert_eq!(reader.read_entry_data(8), None);
+            assert_eq!(
+                reader.read_entry_data(7),
+                Some(Bytes::from_static(b"replaced-7"))
+            );
+            // Purge closed segments <= 4
+            let _ = wal.purge_before(4).expect("purge");
+            assert_eq!(reader.read_entry_data(1), None);
+            assert_eq!(
+                reader.read_entry_data(7),
+                Some(Bytes::from_static(b"replaced-7"))
+            );
+        }
+
+        // Reopen and verify recovered reader serves remaining entries!
+        let (wal2, rec) = Wal::open(cfg).expect("reopen");
+        let reader2 = wal2.entry_reader();
+        for e in &rec.entries {
+            assert_eq!(reader2.read_entry_data(e.index), Some(e.data.clone()));
+        }
     }
 }

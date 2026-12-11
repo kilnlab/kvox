@@ -13,7 +13,7 @@ env:
 
 jobs:
   check-and-sim:
-    name: Check, Test & 1,070-Seed DST (ubuntu-latest)
+    name: Check, Test & 1,281-Seed DST (ubuntu-latest)
     runs-on: ubuntu-latest
 
     steps:
@@ -40,11 +40,11 @@ jobs:
       - name: Workspace unit & property tests
         run: cargo test --workspace
 
-      - name: 1,070-seed deterministic chaos simulation (release)
+      - name: 1,281-seed deterministic chaos simulation (release)
         run: make sim
 
   compat-and-chaos:
-    name: Compat (etcdctl + Watch + Proxy + mTLS CN + Hot Reload + Migrate + Auth) & Live Chaos (ubuntu-latest)
+    name: Compat (24-Section OOM/Disk/AutoCompact/DropIn/Mirror/mTLS/Auth) & Live Chaos + Rolling Upgrade (ubuntu-latest)
     runs-on: ubuntu-latest
 
     steps:

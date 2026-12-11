@@ -8,6 +8,7 @@ metadata:
 spec:
   serviceName: {{ include "kvox.headlessServiceName" . }}
   replicas: {{ .Values.replicaCount }}
+  minReadySeconds: {{ .Values.minReadySeconds | default 5 }}
   podManagementPolicy: {{ .Values.podManagementPolicy }}
   updateStrategy:
     {{- toYaml .Values.updateStrategy | nindent 4 }}
@@ -32,7 +33,7 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 30 }}
       containers:
         - name: kvox
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -66,12 +67,22 @@ spec:
                 --election-timeout-max-ms={{ .Values.cluster.electionTimeoutMaxMs }} \
                 --heartbeat-interval-ms={{ .Values.cluster.heartbeatIntervalMs }} \
                 --snapshot-entries={{ .Values.cluster.snapshotEntries | int64 }} \
+                --snapshot-bytes={{ .Values.cluster.snapshotBytes | default 67108864 | int64 }} \
                 --quota-backend-bytes={{ .Values.cluster.quotaBackendBytes | int64 }} \
+                --memory-budget-bytes={{ .Values.cluster.memoryBudgetBytes | default 0 | int64 }} \
+                --disk-min-free-bytes={{ .Values.cluster.diskMinFreeBytes | default 0 | int64 }} \
+                --max-request-bytes={{ .Values.cluster.maxRequestBytes | default 10485760 | int64 }} \
+                --graceful-transfer-timeout-ms={{ .Values.cluster.gracefulTransferTimeoutMs | default 2000 | int64 }} \
                 --cold-cache-mib={{ .Values.cluster.coldCacheMib }} \
                 --cold-segment-mib={{ .Values.cluster.coldSegmentMib }} \
                 --snapshot-rate-mib={{ .Values.cluster.snapshotRateMib }} \
                 --watch-progress-notify-interval-secs={{ .Values.cluster.watchProgressNotifyIntervalSecs }} \
                 --tls-reload-interval-secs={{ .Values.cluster.tlsReloadIntervalSecs }}
+              {{- if .Values.cluster.autoCompactionRetention }}
+              set -- "$@" \
+                --auto-compaction-mode={{ .Values.cluster.autoCompactionMode | default "periodic" | quote }} \
+                --auto-compaction-retention={{ .Values.cluster.autoCompactionRetention | quote }}
+              {{- end }}
               {{- if .Values.tls.client.enabled }}
               set -- "$@" \
                 --cert-file="/etc/kvox/tls/client/{{ .Values.tls.client.certFilename }}" \
@@ -106,7 +117,7 @@ spec:
               protocol: TCP
           livenessProbe:
             httpGet:
-              path: /health
+              path: /livez
               port: metrics
             initialDelaySeconds: 10
             periodSeconds: 10
@@ -114,12 +125,12 @@ spec:
             failureThreshold: 6
           readinessProbe:
             httpGet:
-              path: /health
+              path: /readyz
               port: metrics
-            initialDelaySeconds: 5
-            periodSeconds: 5
-            timeoutSeconds: 3
-            failureThreshold: 3
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:

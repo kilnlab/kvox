@@ -1,7 +1,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use crate::types::{OutboundMessage, PersistBatch};
+use bytes::Bytes;
+
+use crate::types::{LogIndex, OutboundMessage, PersistBatch};
+
+/// Optional on-demand WAL entry payload reader allowing [`crate::log::RaftLog`] to evict
+/// payloads of already-persisted, already-applied entries from RAM and re-read them via
+/// lock-free positional `pread` if a lagging follower requests them.
+pub trait LogPayloadReader: Send + Sync {
+    fn read_entry_data(&self, index: LogIndex) -> Option<Bytes>;
+}
 
 /// Deterministic monotonic clock abstraction (milliseconds).
 ///

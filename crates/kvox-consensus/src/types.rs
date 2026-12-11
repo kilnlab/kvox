@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use smallvec::SmallVec;
@@ -634,6 +635,10 @@ pub enum RaftMessage {
         conflict_index: LogIndex,
         echo_send_ms: u64,
         echo_read_round: u64,
+        /// Follower's local monotonic clock (ms) when handling `AppendEntriesReq`
+        /// (0 if sent by a legacy v0.5.0 peer). Used for zero-config adaptive
+        /// `LeaseRead` inter-node clock drift detection.
+        peer_clock_ms: u64,
     },
     InstallSnapshotReq {
         term: Term,
@@ -659,6 +664,37 @@ pub enum RaftMessage {
         name: String,
         client_urls: Vec<String>,
     },
+    /// Chunked streaming snapshot transfer (v0.6.0+, fixed ~128 KiB chunks, O(1) RAM).
+    InstallSnapshotChunkReq {
+        term: Term,
+        leader_id: NodeId,
+        snapshot_id: u64,
+        last_included_index: LogIndex,
+        last_included_term: Term,
+        offset: u64,
+        data: Bytes,
+        done: bool,
+        send_ms: u64,
+    },
+    /// Chunk-level ack for streaming `InstallSnapshotChunkReq`.
+    InstallSnapshotChunkResp {
+        term: Term,
+        from: NodeId,
+        snapshot_id: u64,
+        accepted: bool,
+        next_offset: u64,
+        done: bool,
+        match_index: LogIndex,
+        echo_send_ms: u64,
+    },
+}
+
+/// Decision returned by `RaftCore::validate_snapshot_chunk_term` for streaming snapshot receivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkInstallAction {
+    RejectStaleTerm(Term),
+    AlreadyCommitted(LogIndex),
+    Accept,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -870,6 +906,76 @@ pub fn decode_snapshot_envelope_v2(raw: &Bytes) -> (Vec<ProposeId>, Option<Clust
     }
     let (ids, app) = decode_snapshot_envelope(raw);
     (ids, None, app)
+}
+
+/// Writes ONLY the `RCS2` v2 envelope header (`magic + curp_ids + cluster_config`) directly
+/// to a streaming writer `w` so the MVCC payload can be streamed right after with zero copying.
+pub fn write_snapshot_envelope_v2_header<W: Write>(
+    committed_curp: &[ProposeId],
+    cluster_config: Option<&ClusterConfig>,
+    w: &mut W,
+) -> std::io::Result<()> {
+    let cc_bytes = cluster_config
+        .map(ClusterConfig::encode)
+        .unwrap_or_default();
+    w.write_all(&SNAP_ENV_V2_MAGIC)?;
+    w.write_all(&(committed_curp.len() as u32).to_le_bytes())?;
+    for pid in committed_curp {
+        w.write_all(&pid.client_id.to_le_bytes())?;
+        w.write_all(&pid.seq_num.to_le_bytes())?;
+    }
+    w.write_all(&(cc_bytes.len() as u32).to_le_bytes())?;
+    w.write_all(&cc_bytes)?;
+    Ok(())
+}
+
+/// Reads an optional `RCS2` or `RCSN` envelope header from a streaming reader `r`, returning
+/// `(committed_curp_ids, optional_cluster_config, prefix_bytes_for_app)`.
+/// If the stream had a raw un-enveloped payload, `prefix_bytes_for_app` contains the 4 peeked
+/// magic bytes so the caller chains `Cursor::new(prefix_bytes_for_app).chain(r)`!
+pub fn read_snapshot_envelope_v2_header<R: Read>(
+    r: &mut R,
+) -> std::io::Result<(Vec<ProposeId>, Option<ClusterConfig>, Vec<u8>)> {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if magic == SNAP_ENV_V2_MAGIC {
+        let mut u32b = [0u8; 4];
+        r.read_exact(&mut u32b)?;
+        let count = u32::from_le_bytes(u32b) as usize;
+        let mut ids = Vec::with_capacity(count);
+        let mut pair = [0u8; 16];
+        for _ in 0..count {
+            r.read_exact(&mut pair)?;
+            let client_id = u64::from_le_bytes(pair[0..8].try_into().unwrap_or([0; 8]));
+            let seq_num = u64::from_le_bytes(pair[8..16].try_into().unwrap_or([0; 8]));
+            ids.push(ProposeId { client_id, seq_num });
+        }
+        r.read_exact(&mut u32b)?;
+        let cc_len = u32::from_le_bytes(u32b) as usize;
+        let cc = if cc_len > 0 {
+            let mut cc_buf = vec![0u8; cc_len];
+            r.read_exact(&mut cc_buf)?;
+            ClusterConfig::decode(&cc_buf).ok()
+        } else {
+            None
+        };
+        Ok((ids, cc, Vec::new()))
+    } else if magic == SNAP_ENV_MAGIC {
+        let mut u32b = [0u8; 4];
+        r.read_exact(&mut u32b)?;
+        let count = u32::from_le_bytes(u32b) as usize;
+        let mut ids = Vec::with_capacity(count);
+        let mut pair = [0u8; 16];
+        for _ in 0..count {
+            r.read_exact(&mut pair)?;
+            let client_id = u64::from_le_bytes(pair[0..8].try_into().unwrap_or([0; 8]));
+            let seq_num = u64::from_le_bytes(pair[8..16].try_into().unwrap_or([0; 8]));
+            ids.push(ProposeId { client_id, seq_num });
+        }
+        Ok((ids, None, Vec::new()))
+    } else {
+        Ok((Vec::new(), None, magic.to_vec()))
+    }
 }
 
 /// Decodes a snapshot envelope back into `(committed_curp_ids, app_data)`.

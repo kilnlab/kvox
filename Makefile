@@ -36,7 +36,8 @@ proxy-wan: build-release
 	bash scripts/test-proxy-wan.sh
 
 helm-lint:
-	helm lint charts/kvox && helm template kvox charts/kvox >/dev/null
+	@HELM_BIN="$$(command -v helm || echo .tools/helm/helm)"; \
+	"$$HELM_BIN" lint charts/kvox && "$$HELM_BIN" template kvox charts/kvox >/dev/null
 
 clean:
 	cargo clean

@@ -40,7 +40,7 @@ use crate::config::TlsConfig;
 use crate::snapshot_io::{build_offline_snapshot_from_parts, OfflineSnapshotInfo};
 use crate::tls::{build_tonic_client_tls, install_crypto_provider};
 
-const MAX_MIGRATE_MSG_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_MIGRATE_MSG_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_PAGE_SIZE: i64 = 1000;
 const DIRECT_IMPORT_TXN_BATCH: usize = 64;
 const DIRECT_IMPORT_TXN_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -301,7 +301,7 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
     })
 }
 
-async fn connect_first_healthy(
+pub(crate) async fn connect_first_healthy(
     endpoints: &[String],
     tls_cfg: &TlsConfig,
 ) -> Result<(String, Channel), String> {
@@ -339,7 +339,7 @@ async fn connect_first_healthy(
     ))
 }
 
-async fn authenticate_if_needed(
+pub(crate) async fn authenticate_if_needed(
     ch: Channel,
     user_pass: Option<&str>,
 ) -> Result<Option<String>, String> {
@@ -361,7 +361,7 @@ async fn authenticate_if_needed(
     Ok(Some(resp.token))
 }
 
-async fn collect_active_leases(ch: Channel, token: Option<&str>) -> Vec<(i64, i64)> {
+pub(crate) async fn collect_active_leases(ch: Channel, token: Option<&str>) -> Vec<(i64, i64)> {
     let mut lease_client = LeaseClient::new(ch)
         .max_decoding_message_size(MAX_MIGRATE_MSG_BYTES)
         .max_encoding_message_size(MAX_MIGRATE_MSG_BYTES);
@@ -392,7 +392,7 @@ async fn collect_active_leases(ch: Channel, token: Option<&str>) -> Vec<(i64, i6
     out
 }
 
-async fn collect_source_auth(
+pub(crate) async fn collect_source_auth(
     ch: Channel,
     token: Option<&str>,
     from_user_pass: Option<&str>,
@@ -527,7 +527,7 @@ async fn collect_source_auth(
     Ok((source_enabled, Some(state), notes))
 }
 
-async fn import_auth_online(
+pub(crate) async fn import_auth_online(
     ch: Channel,
     auth_state: &AuthState,
     from_user_pass: Option<&str>,
@@ -547,14 +547,26 @@ async fn import_auth_online(
                 to_token,
             ))
             .await;
+        if role.name == "root" {
+            // Built-in `root` role implicitly holds superuser privileges; Go etcd's RoleGet("root")
+            // returns a synthetic empty-key entry that RoleGrantPermission rejects.
+            continue;
+        }
         for perm in &role.permissions {
+            let key = if perm.key.is_empty() && perm.range_end.as_ref() == b"\0" {
+                Bytes::from_static(b"\0")
+            } else if perm.key.is_empty() {
+                continue;
+            } else {
+                perm.key.clone()
+            };
             auth_client
                 .role_grant_permission(with_auth(
                     etcdserverpb::AuthRoleGrantPermissionRequest {
                         name: role.name.clone(),
                         perm: Some(authpb::Permission {
                             perm_type: perm.perm_type as i32,
-                            key: perm.key.clone(),
+                            key,
                             range_end: perm.range_end.clone(),
                         }),
                     },
@@ -739,7 +751,7 @@ fn write_snapshot_atomic(out_path: &Path, body: &[u8], sha256: &[u8; 32]) -> Res
     Ok(())
 }
 
-fn with_auth<T>(msg: T, token: Option<&str>) -> Request<T> {
+pub(crate) fn with_auth<T>(msg: T, token: Option<&str>) -> Request<T> {
     let mut req = Request::new(msg);
     if let Some(tok) = token {
         if let Ok(val) = MetadataValue::try_from(tok) {
@@ -820,6 +832,7 @@ mod tests {
             client_tls: TlsConfig::default(),
             peer_tls: TlsConfig::default(),
             tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+            ..ServerConfig::default()
         };
 
         let (sd_tx, sd_rx) = watch::channel(false);
@@ -1001,6 +1014,7 @@ mod tests {
             client_tls: TlsConfig::default(),
             peer_tls: TlsConfig::default(),
             tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+            ..ServerConfig::default()
         };
 
         let (sd_tx, sd_rx) = watch::channel(false);

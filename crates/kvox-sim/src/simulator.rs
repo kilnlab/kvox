@@ -91,18 +91,34 @@ struct PendingCurpClient {
     completed: bool,
 }
 
-fn sim_mvcc_config() -> MvccConfig {
-    MvccConfig {
-        large_value_threshold: 48,
-        hot_history_spill_len: 3,
-        hot_rev_events_limit: 4,
-        rev_event_block_size: 4,
+fn sim_mvcc_config(tight_memory_budget_bytes: usize) -> MvccConfig {
+    if tight_memory_budget_bytes > 0 {
+        MvccConfig {
+            large_value_threshold: 48,
+            hot_history_spill_len: 2,
+            hot_rev_events_limit: 4,
+            rev_event_block_size: 4,
+            memory_budget_bytes: tight_memory_budget_bytes,
+            point_cache_max_bytes: 1024,
+            paged_block_target_bytes: 256,
+            paged_block_cache_bytes: 2048,
+            ..MvccConfig::default()
+        }
+    } else {
+        MvccConfig {
+            large_value_threshold: 48,
+            hot_history_spill_len: 3,
+            hot_rev_events_limit: 4,
+            rev_event_block_size: 4,
+            ..MvccConfig::default()
+        }
     }
 }
 
 struct SimNode {
     id: NodeId,
     cfg: RaftConfig,
+    mvcc_cfg: MvccConfig,
     core: RaftCore,
     cold: Arc<MemColdLog>,
     mvcc: MvccStore,
@@ -128,18 +144,24 @@ struct SimNode {
 }
 
 impl SimNode {
-    fn new(cfg: RaftConfig, clock_rate_ppm: u64) -> Self {
-        Self::new_at(cfg, clock_rate_ppm, 0)
+    fn new(cfg: RaftConfig, clock_rate_ppm: u64, mvcc_cfg: MvccConfig) -> Self {
+        Self::new_at(cfg, clock_rate_ppm, 0, mvcc_cfg)
     }
 
-    fn new_at(cfg: RaftConfig, clock_rate_ppm: u64, start_global_ms: u64) -> Self {
+    fn new_at(
+        cfg: RaftConfig,
+        clock_rate_ppm: u64,
+        start_global_ms: u64,
+        mvcc_cfg: MvccConfig,
+    ) -> Self {
         let local_ms = (start_global_ms.saturating_mul(clock_rate_ppm)) / 1_000_000;
         let core = RaftCore::new(cfg.clone(), local_ms, None, None, Vec::new(), Vec::new());
         let cold = Arc::new(MemColdLog::new(2048));
-        let mvcc = MvccStore::with_cold_backend(Arc::clone(&cold) as _, sim_mvcc_config());
+        let mvcc = MvccStore::with_cold_backend(Arc::clone(&cold) as _, mvcc_cfg.clone());
         Self {
             id: cfg.node_id,
             cfg,
+            mvcc_cfg,
             core,
             cold,
             mvcc,
@@ -189,7 +211,8 @@ impl SimNode {
 
     fn restart(&mut self, global_ms: u64) -> Result<(), String> {
         self.crashed = false;
-        self.mvcc = MvccStore::with_cold_backend(Arc::clone(&self.cold) as _, sim_mvcc_config());
+        self.mvcc =
+            MvccStore::with_cold_backend(Arc::clone(&self.cold) as _, self.mvcc_cfg.clone());
 
         let mut latest_snap_for_raft = self.disk.portable_snapshot.clone();
         if let Some((base_idx, base_term, ref base_env)) = self.disk.local_base_snapshot {
@@ -295,6 +318,12 @@ pub struct SimConfig {
     pub drop_rate_pct: u32,
     pub max_net_delay_ms: u64,
     pub max_disk_delay_ms: u64,
+    /// When `> 0`, write large values of this size to test `RaftLog` byte-threshold snapshots.
+    pub large_value_bytes: usize,
+    /// When `> 0`, trigger snapshots as soon as `core.log_total_bytes() >= threshold`.
+    pub snapshot_log_bytes_threshold: u64,
+    /// When `> 0`, configure tight `MvccConfig::memory_budget_bytes` to stress `PagedIndex` spilling.
+    pub tight_memory_budget_bytes: usize,
 }
 
 impl SimConfig {
@@ -320,6 +349,9 @@ impl SimConfig {
             drop_rate_pct: 4,
             max_net_delay_ms: 25,
             max_disk_delay_ms: 25,
+            large_value_bytes: 0,
+            snapshot_log_bytes_threshold: 0,
+            tight_memory_budget_bytes: 0,
         }
     }
 }
@@ -337,6 +369,9 @@ pub struct SimReport {
     pub crashes_injected: usize,
     pub snapshots_full: usize,
     pub snapshots_delta: usize,
+    pub byte_threshold_snaps: usize,
+    pub paged_blocks_peak: usize,
+    pub lease_degradations: u64,
     pub compactions_applied: usize,
     pub defrags_applied: usize,
     pub nospace_rejections: usize,
@@ -365,6 +400,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
     let mut rng = SmallRng::seed_from_u64(cfg.seed);
     let peers: Vec<NodeId> = (1..=(cfg.num_nodes as u64)).collect();
 
+    let mvcc_cfg = sim_mvcc_config(cfg.tight_memory_budget_bytes);
     let mut nodes: Vec<SimNode> = peers
         .iter()
         .map(|&id| {
@@ -383,7 +419,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
             } else {
                 1_000_000
             };
-            SimNode::new(rcfg, rate)
+            SimNode::new(rcfg, rate, mvcc_cfg.clone())
         })
         .collect();
 
@@ -404,6 +440,8 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
     let mut crashes_injected = 0usize;
     let mut snapshots_full = 0usize;
     let mut snapshots_delta = 0usize;
+    let mut byte_threshold_snaps = 0usize;
+    let mut paged_blocks_peak = 0usize;
     let mut compactions_applied = 0usize;
     let mut defrags_applied = 0usize;
     let mut nospace_rejections = 0usize;
@@ -416,12 +454,19 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
     let mut next_member_id: NodeId = (cfg.num_nodes as u64) + 1;
     let mut recorded_revs: BTreeMap<i64, (Bytes, Option<Bytes>)> = BTreeMap::new();
 
-    let keys: [Bytes; 4] = [
-        Bytes::from_static(b"k0"),
-        Bytes::from_static(b"k1"),
-        Bytes::from_static(b"k2"),
-        Bytes::from_static(b"k3"),
-    ];
+    let keys: Vec<Bytes> = if cfg.tight_memory_budget_bytes > 0 {
+        let pad = "p".repeat(600);
+        (0..256)
+            .map(|i| Bytes::from(format!("paged/{pad}/k{i:03}")))
+            .collect()
+    } else {
+        vec![
+            Bytes::from_static(b"k0"),
+            Bytes::from_static(b"k1"),
+            Bytes::from_static(b"k2"),
+            Bytes::from_static(b"k3"),
+        ]
+    };
 
     let mut partition_heal_at: u64 = 0;
     let fault_end_ms = cfg.duration_ms.saturating_sub(3_500);
@@ -572,7 +617,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                             } else {
                                 1_000_000
                             };
-                            nodes.push(SimNode::new_at(rcfg, rate, now_ms));
+                            nodes.push(SimNode::new_at(rcfg, rate, now_ms, mvcc_cfg.clone()));
                             let new_idx = nodes.len() - 1;
                             if cfg.enable_crashes && !any_crashed && rng.gen_bool(0.45) {
                                 let crash_idx = if rng.gen_bool(0.5) { lidx } else { new_idx };
@@ -752,11 +797,14 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 let op_id = next_op_id;
                 next_op_id += 1;
 
-                // Optional NOSPACE quota enforcement + automatic Compact/Defrag recovery cycle!
+                // Optional NOSPACE quota or tight memory redline enforcement + automatic Compact/Defrag recovery cycle!
+                let mem_redline =
+                    cfg.tight_memory_budget_bytes > 0 && nodes[leader_idx].mvcc.is_memory_redline();
                 let quota_exceeded = cfg.enable_quota_alarm_checks
-                    && cfg.quota_backend_bytes > 0
                     && (nodes[leader_idx].mvcc.has_nospace_alarm()
-                        || nodes[leader_idx].mvcc.approx_db_size() >= cfg.quota_backend_bytes);
+                        || (cfg.quota_backend_bytes > 0
+                            && nodes[leader_idx].mvcc.approx_db_size() >= cfg.quota_backend_bytes)
+                        || mem_redline);
 
                 if quota_exceeded {
                     if !nodes[leader_idx].mvcc.has_nospace_alarm() {
@@ -782,10 +830,11 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                                 .core
                                 .propose_batch(vec![(None, ccmd.encode())], lnow);
                         }
-                        // Crash-atomic defragment on all live nodes: rewrite -> snapshot -> reclaim!
+                        // Crash-atomic defragment + memory relief on all live nodes: rewrite -> snapshot -> reclaim!
                         for nd in &mut nodes {
                             if !nd.crashed && nd.mvcc.defragment_rewrite().is_ok() {
                                 defrags_applied += 1;
+                                let _ = nd.mvcc.relieve_memory_pressure(true);
                                 take_sim_local_snapshot(
                                     nd,
                                     true,
@@ -794,7 +843,11 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                                 )?;
                             }
                         }
-                        if nodes[leader_idx].mvcc.approx_db_size() < cfg.quota_backend_bytes {
+                        let quota_ok = cfg.quota_backend_bytes <= 0
+                            || nodes[leader_idx].mvcc.approx_db_size() < cfg.quota_backend_bytes;
+                        let mem_ok = cfg.tight_memory_budget_bytes == 0
+                            || nodes[leader_idx].mvcc.is_memory_redline_recovered();
+                        if quota_ok && mem_ok {
                             let lnow = nodes[leader_idx].local_now_ms(now_ms);
                             let disarm = StateMachineCommand::Alarm {
                                 action: AlarmAction::Deactivate,
@@ -819,7 +872,8 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                     }
                 } else if cfg.enable_curp_ops && op_roll < 18 {
                     // CURP 1-RTT Fast Path Put (mix small hot & large cold values!)
-                    let val = make_sim_value("cv", op_id, rng.gen_bool(0.35));
+                    let val =
+                        make_sim_value("cv", op_id, rng.gen_bool(0.35), cfg.large_value_bytes);
                     let pid = ProposeId {
                         client_id: 77,
                         seq_num: next_curp_seq,
@@ -911,7 +965,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                     }
                 } else if op_roll < 78 {
                     // Standard Raft Put (mix small inline & >48B cold ValueLog payloads!)
-                    let val = make_sim_value("v", op_id, rng.gen_bool(0.4));
+                    let val = make_sim_value("v", op_id, rng.gen_bool(0.4), cfg.large_value_bytes);
                     let cmd = StateMachineCommand::Put(PutCmd {
                         key: key.clone(),
                         value: val.clone(),
@@ -955,7 +1009,8 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                     // Raft Txn CAS (compare current value against expected -> swap!)
                     let n = &mut nodes[leader_idx];
                     let cur_guess = read_key_value(&n.mvcc, &key);
-                    let new_val = make_sim_value("cas", op_id, rng.gen_bool(0.3));
+                    let new_val =
+                        make_sim_value("cas", op_id, rng.gen_bool(0.3), cfg.large_value_bytes);
                     let compare = match &cur_guess {
                         Some(exp) => CompareCmd {
                             op: CompareOp::Equal,
@@ -1223,8 +1278,25 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 n.pending_read_index.clear();
             }
 
-            // Periodic staggered incremental local snapshots (Full + Delta chains!) + optional Defrag!
-            if cfg.enable_snapshots
+            // Under tight memory budgets, run periodic adaptive pressure relief (0 B spill + PagedIndex flush).
+            if cfg.tight_memory_budget_bytes > 0 && now_ms % 100 == 0 {
+                let _ = n.mvcc.relieve_memory_pressure(false);
+                paged_blocks_peak = paged_blocks_peak.max(n.mvcc.paged_block_count());
+            }
+
+            // Dual-threshold snapshot trigger: `RaftLog` byte ceiling OR staggered entry interval!
+            let hit_byte_snap = cfg.enable_snapshots
+                && cfg.snapshot_log_bytes_threshold > 0
+                && n.applied_index > n.core.snapshot_index()
+                && (n.core.log_total_bytes() as u64) >= cfg.snapshot_log_bytes_threshold;
+            if hit_byte_snap {
+                byte_threshold_snaps += 1;
+                let force_full = n.disk.local_base_snapshot.is_none()
+                    || n.deltas_since_full >= 3
+                    || n.mvcc.should_take_full_snapshot();
+                take_sim_local_snapshot(n, force_full, &mut snapshots_full, &mut snapshots_delta)?;
+                paged_blocks_peak = paged_blocks_peak.max(n.mvcc.paged_block_count());
+            } else if cfg.enable_snapshots
                 && n.applied_index >= n.core.snapshot_index() + 18
                 && rng.gen_range(0..140) == 0
             {
@@ -1487,6 +1559,14 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         .filter(|e| e.result != OpResult::Indeterminate)
         .count();
 
+    let lease_degradations: u64 = nodes
+        .iter()
+        .map(|n| n.core.lease_degradations_total())
+        .sum();
+    for n in &nodes {
+        paged_blocks_peak = paged_blocks_peak.max(n.mvcc.paged_block_count());
+    }
+
     Ok(SimReport {
         seed: cfg.seed,
         total_ops: history.len(),
@@ -1499,6 +1579,9 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         crashes_injected,
         snapshots_full,
         snapshots_delta,
+        byte_threshold_snaps,
+        paged_blocks_peak,
+        lease_degradations,
         compactions_applied,
         defrags_applied,
         nospace_rejections,
@@ -1527,25 +1610,48 @@ fn take_sim_local_snapshot(
     let snap_term = n.core.term_at(snap_idx).unwrap_or_else(|| n.core.term());
     let is_full =
         force_full || n.disk.local_base_snapshot.is_none() || n.mvcc.should_take_full_snapshot();
-    let captured = if is_full {
-        n.mvcc
-            .snapshot_local_full()
-            .map_err(|e| format!("node {} local full snap failed: {e}", n.id))?
+    let use_streaming = n.mvcc_cfg.memory_budget_bytes > 0;
+    let (local_data, ref_segs) = if is_full {
+        if use_streaming {
+            let mut buf = Vec::new();
+            let (_rev, segs) = n
+                .mvcc
+                .stream_local_full(&mut buf)
+                .map_err(|e| format!("node {} streaming local full snap failed: {e}", n.id))?;
+            (Bytes::from(buf), segs)
+        } else {
+            let cap = n
+                .mvcc
+                .snapshot_local_full()
+                .map_err(|e| format!("node {} local full snap failed: {e}", n.id))?;
+            (cap.data, cap.referenced_cold_segs)
+        }
     } else {
-        n.mvcc
+        let cap = n
+            .mvcc
             .snapshot_local_delta()
-            .map_err(|e| format!("node {} local delta snap failed: {e}", n.id))?
+            .map_err(|e| format!("node {} local delta snap failed: {e}", n.id))?;
+        (cap.data, cap.referenced_cold_segs)
     };
 
     let curp_ids = n.core.committed_curp_snapshot_ids();
     let cluster_cfg = n.core.cluster_config().clone();
-    let portable_app = n.mvcc.snapshot_bytes();
+    let portable_app = if use_streaming {
+        let mut buf = Vec::new();
+        n.mvcc
+            .stream_portable_snapshot(&mut buf)
+            .map_err(|e| format!("node {} streaming portable snap failed: {e}", n.id))?;
+        Bytes::from(buf)
+    } else {
+        n.mvcc.snapshot_bytes()
+    };
     let portable_env = if snap_idx > n.core.snapshot_index() {
-        match n.core.install_local_snapshot(snap_idx, portable_app) {
+        match n
+            .core
+            .install_local_snapshot(snap_idx, portable_app.clone())
+        {
             Some(env) => env,
-            None => {
-                encode_snapshot_envelope_v2(&curp_ids, Some(&cluster_cfg), &n.mvcc.snapshot_bytes())
-            }
+            None => encode_snapshot_envelope_v2(&curp_ids, Some(&cluster_cfg), &portable_app),
         }
     } else {
         let env = encode_snapshot_envelope_v2(&curp_ids, Some(&cluster_cfg), &portable_app);
@@ -1556,7 +1662,7 @@ fn take_sim_local_snapshot(
     let local_env = encode_snapshot_envelope_v2(
         &env_pids,
         env_cc.as_ref().or(Some(&cluster_cfg)),
-        &captured.data,
+        &local_data,
     );
     if is_full {
         n.disk.local_base_snapshot = Some((snap_idx, snap_term, local_env));
@@ -1571,13 +1677,22 @@ fn take_sim_local_snapshot(
     n.disk.portable_snapshot = Some((snap_idx, snap_term, portable_env));
     n.disk.entries = n.disk.entries.split_off(&(snap_idx + 1));
     // Updating pins triggers deferred GC of all obsolete pre-defrag/compacted cold segments!
-    n.mvcc
-        .set_pinned_snapshot_segs(captured.referenced_cold_segs);
+    n.mvcc.set_pinned_snapshot_segs(ref_segs);
     Ok(())
 }
 
-fn make_sim_value(prefix: &str, op_id: u64, large: bool) -> Bytes {
-    if large {
+fn make_sim_value(prefix: &str, op_id: u64, large: bool, large_value_bytes: usize) -> Bytes {
+    if large_value_bytes > 0 {
+        let mut s = format!("{prefix}-big-{op_id:06}-");
+        if s.len() < large_value_bytes {
+            let pad_ch = (b'A' + (op_id % 26) as u8) as char;
+            let need = large_value_bytes - s.len();
+            for _ in 0..need {
+                s.push(pad_ch);
+            }
+        }
+        Bytes::from(s)
+    } else if large {
         // Exceeds 48B threshold to exercise cold ValueLog spilling & CRC32C reads!
         Bytes::from(format!("{prefix}-cold-{op_id:06}-{}", "X".repeat(64)))
     } else {
@@ -1973,5 +2088,129 @@ mod tests {
         assert!(total_compacts > 150);
         assert!(total_defrags > 80);
         assert!(total_hist_revs > 1500);
+    }
+
+    /// 75 randomized seeds exercising v0.6.0 `RaftLog` byte-threshold snapshots with large values,
+    /// tight `memory_budget_bytes` forcing 0 B value spill + `PagedIndex` SST runs + bounded
+    /// `point_shards` evictions + streaming `MVC3`/`MVCS` snapshots across crashes & restarts!
+    #[test]
+    fn dst_75_seeds_large_value_byte_threshold_snap_and_paged_index_pressure() {
+        let mut total_ops = 0usize;
+        let mut total_byte_snaps = 0usize;
+        let mut total_paged_peak = 0usize;
+        let mut total_crashes = 0usize;
+        let mut total_defrags = 0usize;
+        let mut total_hist = 0usize;
+
+        for seed in 6001..=6075u64 {
+            let mut cfg = SimConfig::default_for_seed(seed);
+            cfg.duration_ms = 12_000;
+            cfg.large_value_bytes = 2_048;
+            cfg.snapshot_log_bytes_threshold = 24 * 1024;
+            cfg.tight_memory_budget_bytes = 64 * 1024;
+            let rep = run_simulation(cfg)
+                .unwrap_or_else(|err| panic!("PAGED+BYTESNAP DST seed {seed} failed: {err}"));
+            assert!(
+                rep.completed_ops > 0,
+                "paged/bytesnap seed {seed} made zero progress"
+            );
+            total_ops += rep.completed_ops;
+            total_byte_snaps += rep.byte_threshold_snaps;
+            total_paged_peak += rep.paged_blocks_peak;
+            total_crashes += rep.crashes_injected;
+            total_defrags += rep.defrags_applied;
+            total_hist += rep.historical_revs_verified;
+        }
+
+        println!(
+            "PAGED-INDEX+BYTE-SNAP DST PASSED 75/75 seeds! completed_ops={total_ops}, \
+             byte_threshold_snaps={total_byte_snaps}, paged_blocks_sum={total_paged_peak}, \
+             crashes={total_crashes}, defrags={total_defrags}, hist_revs={total_hist}"
+        );
+        assert!(total_byte_snaps > 100);
+        assert!(total_paged_peak > 75);
+        assert!(total_crashes > 30);
+    }
+
+    /// 75 randomized seeds exercising v0.6.0 zero-config Adaptive `LeaseRead` Clock Health Self-Check
+    /// under extreme 0.5x..2.0x inter-node clock drift + sudden clock jumps WITH `lease_read = true`:
+    /// verifies automatic degradation to Batched `ReadIndex` with **0 linearizability violations**!
+    #[test]
+    fn dst_75_seeds_adaptive_lease_read_clock_drift_auto_degrade_linearizability() {
+        let mut total_ops = 0usize;
+        let mut total_degradations = 0u64;
+        let mut total_read_index = 0usize;
+        let mut total_jumps = 0usize;
+
+        for seed in 7001..=7075u64 {
+            let mut cfg = SimConfig::default_for_seed(seed);
+            cfg.duration_ms = 12_000;
+            cfg.extreme_clock_drift = true;
+            cfg.enable_clock_jumps = true;
+            cfg.lease_read_enabled = true; // MUST stay linearizable via zero-config auto-degrade!
+            let rep = run_simulation(cfg).unwrap_or_else(|err| {
+                panic!("ADAPTIVE LEASE-READ DRIFT DST seed {seed} failed: {err}")
+            });
+            assert!(rep.completed_ops > 0);
+            total_ops += rep.completed_ops;
+            total_degradations += rep.lease_degradations;
+            total_read_index += rep.read_index_reads;
+            total_jumps += rep.clock_jumps_injected;
+        }
+
+        println!(
+            "ADAPTIVE LEASE-READ DRIFT DST PASSED 75/75 seeds! completed_ops={total_ops}, \
+             lease_degradations={total_degradations}, read_index_fallbacks={total_read_index}, \
+             clock_jumps={total_jumps}"
+        );
+        assert!(total_degradations > 50);
+        assert!(total_read_index > 100);
+    }
+
+    /// 50 randomized seeds combining tight memory budget (`PagedIndex` + memory redline `NOSPACE`),
+    /// large values, `Compact`, `Defragment` self-healing, partitions, and crashes!
+    #[test]
+    fn regression_seed_3028_install_snapshot_enospc_persisted_index() {
+        let mut cfg = SimConfig::default_for_seed(3028);
+        cfg.duration_ms = 12_000;
+        cfg.enable_enospc = true;
+        cfg.enable_quota_alarm_checks = true;
+        cfg.quota_backend_bytes = 2_048;
+        let rep =
+            run_simulation(cfg).unwrap_or_else(|err| panic!("regression seed 3028 failed: {err}"));
+        assert!(rep.completed_ops > 0);
+    }
+
+    #[test]
+    fn dst_50_seeds_combined_memory_redline_nospace_paged_crash_recovery() {
+        let mut total_ops = 0usize;
+        let mut total_nospace = 0usize;
+        let mut total_defrags = 0usize;
+        let mut total_paged = 0usize;
+
+        for seed in 8001..=8050u64 {
+            let mut cfg = SimConfig::default_for_seed(seed);
+            cfg.duration_ms = 12_000;
+            cfg.large_value_bytes = 1_536;
+            cfg.snapshot_log_bytes_threshold = 20 * 1024;
+            cfg.tight_memory_budget_bytes = 16 * 1024;
+            cfg.enable_quota_alarm_checks = true;
+            cfg.quota_backend_bytes = 32 * 1024;
+            let rep = run_simulation(cfg)
+                .unwrap_or_else(|err| panic!("COMBINED MEM-REDLINE DST seed {seed} failed: {err}"));
+            assert!(rep.completed_ops > 0);
+            total_ops += rep.completed_ops;
+            total_nospace += rep.nospace_rejections;
+            total_defrags += rep.defrags_applied;
+            total_paged += rep.paged_blocks_peak;
+        }
+
+        println!(
+            "COMBINED MEM-REDLINE+PAGED DST PASSED 50/50 seeds! completed_ops={total_ops}, \
+             nospace_rejections={total_nospace}, defrags={total_defrags}, paged_blocks_sum={total_paged}"
+        );
+        assert!(total_nospace > 30);
+        assert!(total_defrags > 30);
+        assert!(total_paged > 50);
     }
 }

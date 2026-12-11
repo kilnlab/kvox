@@ -35,7 +35,7 @@ rand.workspace = true
 kvox-consensus = { path = "../kvox-consensus" }
 kvox-mvcc = { path = "../kvox-mvcc" }
 kvox-proto = { path = "../kvox-proto" }
-kvox-storage = { path = "../kvox-storage" }
+kvox-storage = { path = "../kvox-storage", features = ["mimalloc-trim"] }
 rustc-hash.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

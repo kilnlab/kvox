@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use bytes::Bytes;
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -407,7 +407,7 @@ impl DiskColdLog {
         let inflight = Arc::new(Mutex::new(VecDeque::new()));
         let dir_dirty = Arc::new(AtomicBool::new(initial_dir_dirty));
         let total_disk_bytes = Arc::new(AtomicU64::new(total_bytes));
-        let (flush_tx, flush_rx) = unbounded();
+        let (flush_tx, flush_rx) = bounded(64);
 
         let flusher_ctx = ColdFlusherCtx {
             dir: cfg.dir.clone(),
@@ -688,33 +688,29 @@ impl ColdBackend for DiskColdLog {
     }
 
     fn defragment_rewrite(&self, live_ptrs: &[ColdPtr]) -> Result<FxHashMap<ColdPtr, ColdPtr>> {
-        // 1. Read all surviving live records without bloating LRU cache.
-        let mut live_records: Vec<(ColdPtr, Bytes)> = Vec::with_capacity(live_ptrs.len());
-        let mut seen: FxHashSet<ColdPtr> = FxHashSet::default();
-        for &ptr in live_ptrs {
-            if seen.insert(ptr) {
-                let data = self.read_uncached(ptr)?;
-                live_records.push((ptr, data));
-            }
-        }
-
-        // 2. Rotate to a brand-new segment cleanly separated from all old segments.
+        // 1. Rotate to a brand-new segment cleanly separated from all old segments BEFORE
+        //    streaming records one by one, so peak RAM is O(single record) instead of O(DB)!
         {
             let mut w = self.writer.lock();
             w.enqueue_buf(&self.inflight, &self.flush_tx);
             w.seg_id = w.seg_id.saturating_add(1);
             w.flushed_offset = 0;
         }
+        self.drain_flusher()?;
 
-        // 3. Append all live records into fresh segment(s) and build remapping table.
+        // 2. Stream surviving live records one by one into fresh segment(s) without LRU bloat.
         let mut remap: FxHashMap<ColdPtr, ColdPtr> =
-            FxHashMap::with_capacity_and_hasher(live_records.len(), Default::default());
-        for (old_ptr, payload) in live_records {
+            FxHashMap::with_capacity_and_hasher(live_ptrs.len(), Default::default());
+        for &ptr in live_ptrs {
+            if remap.contains_key(&ptr) {
+                continue;
+            }
+            let payload = self.read_uncached(ptr)?;
             let new_ptr = self.append(&payload)?;
-            remap.insert(old_ptr, new_ptr);
+            remap.insert(ptr, new_ptr);
         }
 
-        // 4. Durably sync the fresh segment(s) before returning!
+        // 3. Durably sync the fresh segment(s) before returning!
         self.sync()?;
         self.clear_cache();
         Ok(remap)
@@ -888,23 +884,21 @@ impl ColdBackend for MemColdLog {
     }
 
     fn defragment_rewrite(&self, live_ptrs: &[ColdPtr]) -> Result<FxHashMap<ColdPtr, ColdPtr>> {
-        let mut live_records: Vec<(ColdPtr, Bytes)> = Vec::with_capacity(live_ptrs.len());
-        let mut seen: FxHashSet<ColdPtr> = FxHashSet::default();
-        for &ptr in live_ptrs {
-            if seen.insert(ptr) {
-                live_records.push((ptr, self.read(ptr)?));
-            }
-        }
         {
             let mut g = self.inner.write();
             let next = g.active_seg.saturating_add(1);
             g.active_seg = next;
             g.segments.insert(next, Vec::new());
         }
-        let mut remap = FxHashMap::default();
-        for (old_ptr, data) in live_records {
+        let mut remap: FxHashMap<ColdPtr, ColdPtr> =
+            FxHashMap::with_capacity_and_hasher(live_ptrs.len(), Default::default());
+        for &ptr in live_ptrs {
+            if remap.contains_key(&ptr) {
+                continue;
+            }
+            let data = self.read(ptr)?;
             let new_ptr = self.append(&data)?;
-            remap.insert(old_ptr, new_ptr);
+            remap.insert(ptr, new_ptr);
         }
         self.sync()?;
         Ok(remap)

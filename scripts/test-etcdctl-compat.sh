@@ -969,4 +969,394 @@ echo "$AUTH_MIG_OUT" | grep -q "migrated Auth/RBAC (source_auth_enabled=true, us
 }
 echo "    [mTLS CN RBAC + Auth Migrate] alice cert CN allowed on app/ across Leader+Followers, denied on secret/, bob rejected, and kvoxutl migrate --include-auth verified!"
 
+# Stop mTLS CN cluster before v0.6.0 destructive self-protection & migration tests
+for p in "${PIDS[@]:-}"; do
+  [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
+  [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+done
+PIDS=()
+rm -rf "$TMPDIR"/cn-kvox*
+
+echo "=== 20. Constrained-Memory OOM Immunity (PagedIndex + 160x1MiB + Streaming Snap + Storm + Redline Recovery) ==="
+# 20a. Sustained 12,000 live keys + 160x 1 MiB (160 MiB through 16 MiB byte-threshold RaftLog snapshots!)
+#      + 3 concurrent streaming Maintenance.Snapshot exports + 11 MiB oversize reject + unbounded Range fuse
+#      + 40x 3 MiB in-flight storm + Delete/Compact/Defrag recovery under 112 MiB budget!
+"$KVOX" \
+  --id 1 --name oom-node \
+  --listen-peer-addr 127.0.0.1:25811 \
+  --listen-client-addr 127.0.0.1:25821 \
+  --metrics-addr 127.0.0.1:25831 \
+  --data-dir "$TMPDIR/oom-node" \
+  --peers "1=127.0.0.1:25811|127.0.0.1:25821" \
+  --wal-sync-mode full \
+  --quota-backend-bytes -1 \
+  --memory-budget-bytes 117440512 \
+  --snapshot-bytes 16777216 \
+  --snapshot-entries 50000 \
+  --cold-segment-mib 8 \
+  >"$TMPDIR/oom-node.log" 2>&1 &
+OOM_PID=$!
+PIDS[201]=$OOM_PID
+for _ in $(seq 1 50); do
+  if "$ETCDCTL" --endpoints=127.0.0.1:25821 endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+OOM_OUT=$("$KVOX_BENCH" --endpoints=127.0.0.1:25821 oom-stress \
+  --live-keys=12000 \
+  --live-val-bytes=1536 \
+  --large-puts=160 \
+  --large-val-bytes=1048576 \
+  --storm-conns=40 \
+  --storm-bytes=3145728 \
+  --oversize-bytes=11534336 \
+  --server-pid="$OOM_PID" \
+  --max-rss-mib=220)
+echo "$OOM_OUT"
+echo "$OOM_OUT" | grep -q "large_puts_ok=160" || { echo "FAIL: expected all 160x1MiB puts to succeed under byte-threshold snapshots: $OOM_OUT" >&2; exit 1; }
+
+kill -0 "$OOM_PID" || { echo "FAIL: oom-node crashed under 160x1MiB + storm!" >&2; exit 1; }
+PAGED_METRICS=$(curl -sf http://127.0.0.1:25831/metrics)
+SNAP_CNT=$(echo "$PAGED_METRICS" | awk '/^kvox_snapshots_full_total / {print $2}')
+[[ "${SNAP_CNT:-0}" -ge 3 ]] || { echo "FAIL: expected >= 3 byte-threshold snapshots across 160 MiB writes, got ${SNAP_CNT:-0}" >&2; exit 1; }
+echo "$PAGED_METRICS" | grep -q "kvox_memory_budget_bytes" || { echo "FAIL: missing memory_budget metric" >&2; exit 1; }
+echo "$PAGED_METRICS" | grep -q "kvox_process_rss_bytes" || { echo "FAIL: missing process_rss metric" >&2; exit 1; }
+kill -TERM "$OOM_PID" 2>/dev/null || true
+wait "$OOM_PID" 2>/dev/null || true
+PIDS[201]=""
+rm -rf "$TMPDIR/oom-node"
+
+# 20b. Ultra-tight 40 MiB budget forcing 85% hard redline -> proactive NOSPACE -> Delete+Compact+Defrag self-healing!
+"$KVOX" \
+  --id 1 --name oom-redline \
+  --listen-peer-addr 127.0.0.1:25812 \
+  --listen-client-addr 127.0.0.1:25822 \
+  --metrics-addr 127.0.0.1:25832 \
+  --data-dir "$TMPDIR/oom-redline" \
+  --peers "1=127.0.0.1:25812|127.0.0.1:25822" \
+  --wal-sync-mode full \
+  --quota-backend-bytes -1 \
+  --memory-budget-bytes 41943040 \
+  --snapshot-bytes 16777216 \
+  --cold-segment-mib 8 \
+  >"$TMPDIR/oom-redline.log" 2>&1 &
+OOM_RL_PID=$!
+PIDS[201]=$OOM_RL_PID
+for _ in $(seq 1 50); do
+  if "$ETCDCTL" --endpoints=127.0.0.1:25822 endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+OOM_RL_OUT=$("$KVOX_BENCH" --endpoints=127.0.0.1:25822 oom-stress \
+  --live-keys=12000 \
+  --live-val-bytes=1536 \
+  --large-puts=40 \
+  --large-val-bytes=1048576 \
+  --storm-conns=20 \
+  --storm-bytes=3145728 \
+  --oversize-bytes=11534336 \
+  --server-pid="$OOM_RL_PID" \
+  --max-rss-mib=160)
+echo "    [oom-redline] $OOM_RL_OUT"
+echo "$OOM_RL_OUT" | grep -qE "nospace_hits=[1-9]" || { echo "FAIL: expected hard redline NOSPACE under 40 MiB budget: $OOM_RL_OUT" >&2; exit 1; }
+kill -TERM "$OOM_RL_PID" 2>/dev/null || true
+wait "$OOM_RL_PID" 2>/dev/null || true
+PIDS[201]=""
+rm -rf "$TMPDIR/oom-redline"
+
+echo "=== 21. Disk Watermark Protection (statvfs proactive NOSPACE + Self-Healing Without Disk Resize) ==="
+AVAIL_BYTES=$(python3 -c 'import os,sys; st=os.statvfs(sys.argv[1]); print(st.f_bavail * st.f_frsize)' "$TMPDIR")
+# Set min-free-bytes 12 MiB below current real filesystem free space so writing ~16 MiB crosses it safely!
+DISK_MIN_FREE=$((AVAIL_BYTES - 12 * 1024 * 1024))
+"$KVOX" \
+  --id 1 --name disk-guard-node \
+  --listen-peer-addr 127.0.0.1:25841 \
+  --listen-client-addr 127.0.0.1:25851 \
+  --metrics-addr 127.0.0.1:25861 \
+  --data-dir "$TMPDIR/disk-node" \
+  --peers "1=127.0.0.1:25841|127.0.0.1:25851" \
+  --wal-sync-mode full \
+  --wal-segment-mib 4 \
+  --snapshot-bytes 16777216 \
+  --quota-backend-bytes -1 \
+  --disk-min-free-bytes "$DISK_MIN_FREE" \
+  --cold-segment-mib 2 \
+  >"$TMPDIR/disk-node.log" 2>&1 &
+DISK_PID=$!
+PIDS[202]=$DISK_PID
+for _ in $(seq 1 50); do
+  if "$ETCDCTL" --endpoints=127.0.0.1:25851 endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# Write 256 KiB values until statvfs watermark proactively triggers NOSPACE!
+DISK_BLOB=$(python3 -c "print('D' * 262144)")
+GOT_DISK_NOSPACE=0
+for i in $(seq 1 120); do
+  OUT=$("$ETCDCTL" --endpoints=127.0.0.1:25851 put "disk/k/${i}" "$DISK_BLOB" 2>&1 || true)
+  if echo "$OUT" | grep -q "database space exceeded"; then
+    GOT_DISK_NOSPACE=1
+    break
+  fi
+  if (( i % 8 == 0 )); then
+    sleep 0.15
+  fi
+done
+[[ "$GOT_DISK_NOSPACE" == "1" ]] || { echo "FAIL: statvfs disk watermark did not trigger proactive NOSPACE!" >&2; exit 1; }
+"$ETCDCTL" --endpoints=127.0.0.1:25851 alarm list | grep -q "NOSPACE" || { echo "FAIL: disk watermark missing NOSPACE alarm" >&2; exit 1; }
+
+# Self-heal WITHOUT resizing disk: Delete + Compact + Defragment must reclaim segments & auto-disarm!
+"$ETCDCTL" --endpoints=127.0.0.1:25851 del disk/ --prefix >/dev/null
+D_REV=$("$ETCDCTL" --endpoints=127.0.0.1:25851 endpoint status --write-out=json | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['Status']['header']['revision'])")
+"$ETCDCTL" --endpoints=127.0.0.1:25851 compact "$D_REV" --physical >/dev/null
+"$ETCDCTL" --endpoints=127.0.0.1:25851 defrag >/dev/null
+sleep 0.6
+D_ALARMS=$("$ETCDCTL" --endpoints=127.0.0.1:25851 alarm list)
+[[ -z "$D_ALARMS" ]] || { echo "FAIL: disk NOSPACE alarm did not auto-disarm after Compact+Defrag, got: $D_ALARMS" >&2; exit 1; }
+"$ETCDCTL" --endpoints=127.0.0.1:25851 put disk/recovered "self-healed" >/dev/null
+[[ "$("$ETCDCTL" --endpoints=127.0.0.1:25851 get disk/recovered --print-value-only)" == "self-healed" ]]
+echo "    [disk-watermark] proactive statvfs NOSPACE + zero-resize Compact/Defrag self-healing verified!"
+
+kill -TERM "$DISK_PID" 2>/dev/null || true
+wait "$DISK_PID" 2>/dev/null || true
+PIDS[202]=""
+rm -rf "$TMPDIR/disk-node"
+
+echo "=== 22. Server-Side Auto-Compaction (revision + periodic modes) ==="
+# 22a. Revision mode: retain last 25 revisions automatically!
+"$KVOX" \
+  --id 1 --name ac-rev-node \
+  --listen-peer-addr 127.0.0.1:25871 \
+  --listen-client-addr 127.0.0.1:25881 \
+  --metrics-addr 127.0.0.1:25891 \
+  --data-dir "$TMPDIR/ac-rev-node" \
+  --peers "1=127.0.0.1:25871|127.0.0.1:25881" \
+  --wal-sync-mode full \
+  --auto-compaction-mode revision \
+  --auto-compaction-retention 25 \
+  >"$TMPDIR/ac-rev-node.log" 2>&1 &
+AC_PID=$!
+PIDS[203]=$AC_PID
+for _ in $(seq 1 50); do
+  if "$ETCDCTL" --endpoints=127.0.0.1:25881 endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+for i in $(seq 1 65); do
+  "$ETCDCTL" --endpoints=127.0.0.1:25881 put ac/k "rev-${i}" >/dev/null
+done
+AC_OK=0
+for _ in $(seq 1 30); do
+  if ! "$ETCDCTL" --endpoints=127.0.0.1:25881 get ac/k --rev=5 >/dev/null 2>&1; then
+    AC_OK=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "$AC_OK" == "1" ]] || { echo "FAIL: auto-compaction revision mode did not compact rev 5!" >&2; exit 1; }
+AC_CNT=$(curl -sf http://127.0.0.1:25891/metrics | awk '/^kvox_auto_compactions_total / {print $2}')
+[[ "${AC_CNT:-0}" -ge 1 ]] || { echo "FAIL: expected kvox_auto_compactions_total >= 1, got ${AC_CNT:-0}" >&2; exit 1; }
+kill -TERM "$AC_PID" 2>/dev/null || true
+wait "$AC_PID" 2>/dev/null || true
+PIDS[203]=""
+rm -rf "$TMPDIR/ac-rev-node"
+
+# 22b. Periodic mode: retain last 2s automatically!
+"$KVOX" \
+  --id 1 --name ac-per-node \
+  --listen-peer-addr 127.0.0.1:25872 \
+  --listen-client-addr 127.0.0.1:25882 \
+  --data-dir "$TMPDIR/ac-per-node" \
+  --peers "1=127.0.0.1:25872|127.0.0.1:25882" \
+  --wal-sync-mode full \
+  --auto-compaction-mode periodic \
+  --auto-compaction-retention 2s \
+  >"$TMPDIR/ac-per-node.log" 2>&1 &
+ACP_PID=$!
+PIDS[204]=$ACP_PID
+for _ in $(seq 1 50); do
+  if "$ETCDCTL" --endpoints=127.0.0.1:25882 endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+for i in $(seq 1 8); do
+  "$ETCDCTL" --endpoints=127.0.0.1:25882 put acp/k "early-${i}" >/dev/null
+done
+sleep 2.6
+for i in $(seq 1 5); do
+  "$ETCDCTL" --endpoints=127.0.0.1:25882 put acp/k "late-${i}" >/dev/null
+done
+ACP_OK=0
+for _ in $(seq 1 30); do
+  if ! "$ETCDCTL" --endpoints=127.0.0.1:25882 get acp/k --rev=2 >/dev/null 2>&1; then
+    ACP_OK=1
+    break
+  fi
+  sleep 0.25
+done
+[[ "$ACP_OK" == "1" ]] || { echo "FAIL: auto-compaction periodic mode did not compact rev 2!" >&2; exit 1; }
+echo "    [auto-compaction] both revision (count=${AC_CNT}) and periodic (2s) modes verified via etcdctl!"
+kill -TERM "$ACP_PID" 2>/dev/null || true
+wait "$ACP_PID" 2>/dev/null || true
+PIDS[204]=""
+rm -rf "$TMPDIR/ac-per-node"
+
+echo "=== 23. Native etcd YAML --config-file + ETCD_* Env Vars + CLI Aliases Drop-In Boot ==="
+cat >"$TMPDIR/etcd.conf.yml" <<EOF
+# Native etcd v3 YAML configuration (zero kvox-specific keys!)
+name: 'etcd-dropin-1'
+data-dir: '$TMPDIR/yaml-node'
+listen-client-urls: 'http://127.0.0.1:25911'
+advertise-client-urls: 'http://127.0.0.1:25911'
+listen-peer-urls: 'http://127.0.0.1:25901'
+initial-advertise-peer-urls: 'http://127.0.0.1:25901'
+listen-metrics-urls: 'http://127.0.0.1:25921'
+initial-cluster: 'etcd-dropin-1=http://127.0.0.1:25901'
+initial-cluster-token: 'compat-dropin-cluster'
+initial-cluster-state: 'new'
+snapshot-count: 10000
+heartbeat-interval: 50
+election-timeout: 300
+auto-compaction-mode: 'revision'
+auto-compaction-retention: '500'
+max-request-bytes: 8388608
+EOF
+
+ETCD_QUOTA_BACKEND_BYTES=1073741824 "$KVOX" --config-file "$TMPDIR/etcd.conf.yml" \
+  >"$TMPDIR/yaml-node.log" 2>&1 &
+YAML_PID=$!
+PIDS[205]=$YAML_PID
+for _ in $(seq 1 50); do
+  if "$ETCDCTL" --endpoints=127.0.0.1:25911 endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+"$ETCDCTL" --endpoints=127.0.0.1:25911 member list | grep -q "etcd-dropin-1" || { echo "FAIL: YAML member name missing" >&2; exit 1; }
+"$ETCDCTL" --endpoints=127.0.0.1:25911 put dropin/k "yaml-ok" >/dev/null
+[[ "$("$ETCDCTL" --endpoints=127.0.0.1:25911 get dropin/k --print-value-only)" == "yaml-ok" ]]
+curl -sf http://127.0.0.1:25921/livez | grep -q "ok"
+curl -sf http://127.0.0.1:25921/readyz | grep -q "ok"
+YAML_QUOTA=$("$ETCDCTL" --endpoints=127.0.0.1:25911 endpoint status --write-out=json | python3 -c "import sys,json; st=json.load(sys.stdin)[0]['Status']; print(st.get('dbSizeQuota', st.get('db_size_quota', 0)))")
+[[ "$YAML_QUOTA" == "1073741824" ]] || { echo "FAIL: ETCD_QUOTA_BACKEND_BYTES env override not applied (got $YAML_QUOTA)" >&2; exit 1; }
+echo "    [etcd drop-in config] --config-file YAML + ETCD_* env override + /livez + /readyz verified!"
+kill -TERM "$YAML_PID" 2>/dev/null || true
+wait "$YAML_PID" 2>/dev/null || true
+PIDS[205]=""
+rm -rf "$TMPDIR/yaml-node"
+
+echo "=== 24. Near-Zero-Downtime Go etcd Live Writes -> kvoxutl mirror --include-auth --verify ==="
+MIR_GO_EP="http://127.0.0.1:25951"
+"$ETCD" \
+  --name mirror-go \
+  --data-dir "$TMPDIR/mirror-go-etcd" \
+  --listen-peer-urls "http://127.0.0.1:25941" \
+  --initial-advertise-peer-urls "http://127.0.0.1:25941" \
+  --listen-client-urls "$MIR_GO_EP" \
+  --advertise-client-urls "$MIR_GO_EP" \
+  --initial-cluster "mirror-go=http://127.0.0.1:25941" \
+  --initial-cluster-token "mirror-go-token" \
+  --initial-cluster-state new \
+  --log-level error \
+  >"$TMPDIR/mirror-go-etcd.log" 2>&1 &
+PIDS[210]=$!
+
+MIR_KVOX_PEERS="1=127.0.0.1:25961|127.0.0.1:25971,2=127.0.0.1:25962|127.0.0.1:25972,3=127.0.0.1:25963|127.0.0.1:25973"
+MIR_KVOX_EPS="127.0.0.1:25971,127.0.0.1:25972,127.0.0.1:25973"
+for id in 1 2 3; do
+  "$KVOX" \
+    --id "$id" --name "mir-kvox${id}" \
+    --listen-peer-addr "127.0.0.1:$((25960 + id))" \
+    --listen-client-addr "127.0.0.1:$((25970 + id))" \
+    --data-dir "$TMPDIR/mir-kvox${id}" \
+    --peers "$MIR_KVOX_PEERS" \
+    --wal-sync-mode full \
+    >"$TMPDIR/mir-kvox${id}.log" 2>&1 &
+  PIDS[$((210 + id))]=$!
+done
+
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" --endpoints="$MIR_GO_EP" endpoint health >/dev/null 2>&1 \
+     && "$ETCDCTL" --endpoints="$MIR_KVOX_EPS" endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# Seed initial keys + lease + Auth/RBAC on live Go etcd
+for i in $(seq 1 60); do
+  printf -v pad "%03d" "$i"
+  "$ETCDCTL" --endpoints="$MIR_GO_EP" put "seed/item-${pad}" "go-init-${pad}" >/dev/null
+done
+M_LEASE=$("$ETCDCTL" --endpoints="$MIR_GO_EP" lease grant 300 | awk '{print $2}')
+"$ETCDCTL" --endpoints="$MIR_GO_EP" put "seed/leased" "ttl-ok" --lease="$M_LEASE" >/dev/null
+"$ETCDCTL" --endpoints="$MIR_GO_EP" user add root --new-user-password=rootpw >/dev/null
+"$ETCDCTL" --endpoints="$MIR_GO_EP" role add root >/dev/null
+"$ETCDCTL" --endpoints="$MIR_GO_EP" user grant-role root root >/dev/null
+"$ETCDCTL" --endpoints="$MIR_GO_EP" role add app-rw >/dev/null
+"$ETCDCTL" --endpoints="$MIR_GO_EP" role grant-permission app-rw readwrite --prefix live/ >/dev/null
+"$ETCDCTL" --endpoints="$MIR_GO_EP" user add appuser --no-password >/dev/null
+"$ETCDCTL" --endpoints="$MIR_GO_EP" user grant-role appuser app-rw >/dev/null
+"$ETCDCTL" --endpoints="$MIR_GO_EP" auth enable >/dev/null
+
+# Start live continuous writer on Go etcd (puts, overwrites, deletes) concurrently with kvoxutl mirror!
+(
+  for i in $(seq 1 70); do
+    printf -v pad "%03d" "$i"
+    "$ETCDCTL" --endpoints="$MIR_GO_EP" --user=root:rootpw put "live/k-${pad}" "stream-v1-${pad}" >/dev/null
+    if (( i % 5 == 0 )); then
+      "$ETCDCTL" --endpoints="$MIR_GO_EP" --user=root:rootpw put "live/k-${pad}" "stream-v2-${pad}" >/dev/null
+    fi
+    if (( i % 9 == 0 )); then
+      printf -v delpad "%03d" "$((i / 2))"
+      "$ETCDCTL" --endpoints="$MIR_GO_EP" --user=root:rootpw del "seed/item-${delpad}" >/dev/null
+    fi
+  done
+) &
+MIR_WRITER_PID=$!
+
+# Start kvoxutl mirror concurrently with active writes!
+"$KVOXUTL" mirror \
+  --from-endpoints "$MIR_GO_EP" \
+  --to-endpoints "$MIR_KVOX_EPS" \
+  --user "root:rootpw" \
+  --include-auth \
+  --verify \
+  --page-size 25 \
+  --report-interval-ms 400 \
+  >"$TMPDIR/mirror.out" 2>"$TMPDIR/mirror.err" &
+MIRROR_PID=$!
+PIDS[219]=$MIRROR_PID
+
+wait "$MIR_WRITER_PID"
+# Wait briefly for Watch stream to catch up, then trigger clean cutover + full --verify!
+sleep 0.6
+kill -TERM "$MIRROR_PID"
+if ! wait "$MIRROR_PID"; then
+  echo "FAIL: kvoxutl mirror failed!" >&2
+  cat "$TMPDIR/mirror.err" >&2
+  cat "$TMPDIR/mirror.out" >&2
+  exit 1
+fi
+PIDS[219]=""
+cat "$TMPDIR/mirror.err"
+cat "$TMPDIR/mirror.out"
+grep -q "verified=OK" "$TMPDIR/mirror.out" || { echo "FAIL: mirror output missing verified=OK" >&2; exit 1; }
+grep -q "auth_migrated=true" "$TMPDIR/mirror.out" || { echo "FAIL: mirror output missing auth_migrated=true" >&2; exit 1; }
+
+# Confirm Auth/RBAC is live on target kvox cluster after cutover!
+if "$ETCDCTL" --endpoints="$MIR_KVOX_EPS" get live/k-001 >/dev/null 2>&1; then
+  echo "FAIL: target kvox allowed unauthenticated read after mirror --include-auth!" >&2
+  exit 1
+fi
+[[ "$("$ETCDCTL" --endpoints="$MIR_KVOX_EPS" --user=root:rootpw get live/k-070 --print-value-only)" == "stream-v2-070" ]]
+echo "    [kvoxutl mirror] Go etcd live continuous writes -> incremental Watch mirror -> --verify 100% byte-exact + Auth/RBAC verified!"
+
 echo "=== ALL REAL etcdctl COMPATIBILITY TESTS PASSED 100%! ==="

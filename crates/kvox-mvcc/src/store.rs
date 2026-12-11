@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::io::{Cursor, Read, Write};
 use std::ops::Bound;
 use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -19,25 +20,73 @@ use crate::command::{
 };
 use crate::error::{MvccError, Result};
 use crate::key_range::KeyRange;
+use crate::paged::{
+    read_paged_runs, remap_key_history_ptrs, write_paged_runs, MergedPagedIter, PagedIndex,
+    PagedRun, DEFAULT_PAGED_BLOCK_TARGET_BYTES,
+};
 
 const NUM_SHARDS: usize = 64;
 const SNAP_MAGIC_V1: [u8; 4] = *b"MVCC";
 const SNAP_MAGIC_PORTABLE: [u8; 4] = *b"MVCP";
+const SNAP_MAGIC_PORTABLE_STREAM: [u8; 4] = *b"MVCS";
 const SNAP_MAGIC_LOCAL_FULL: [u8; 4] = *b"MVC2";
+const SNAP_MAGIC_LOCAL_FULL_V3: [u8; 4] = *b"MVC3";
 const SNAP_MAGIC_LOCAL_DELTA: [u8; 4] = *b"MVD2";
 const MAX_TXN_OPS: usize = 128;
 const MAX_LEASE_TTL: i64 = 9_000_000_000;
 const SNAP_MICRO_BATCH_KEYS: usize = 256;
 
-/// Configuration knobs for cold/hot hybrid tiering in [`MvccStore`].
+/// Pinned point-in-time MVCC snapshot handle captured synchronously on the Raft apply thread
+/// at the exact instant `snap_idx = applied_index` is sampled, before any subsequent Raft
+/// entries apply. Keeps `active_snapshots > 0` and pins `snapshot_pin_rev` via RAII `Drop`
+/// so async streaming snapshots (`InstallSnapshot`, local `MVC3`, or delta) never drift ahead
+/// of `snap_idx` or lose revisions to concurrent `Compact` / `PagedIndex` flushes.
+pub struct SnapshotPointInTime {
+    store: Arc<MvccStore>,
+    snap_rev: i64,
+    comp_rev: i64,
+    logical_bytes: u64,
+    paged_runs: Vec<PagedRun>,
+    leases: Vec<(i64, i64, Vec<Bytes>)>,
+    alarms: Vec<AlarmMember>,
+    auth_snap: AuthState,
+    rev_blocks: Vec<RevBlockMeta>,
+    rev_events: Vec<(i64, SmallVec<[RevEventRef; 1]>)>,
+    dirty_keys: Vec<Bytes>,
+}
+
+impl SnapshotPointInTime {
+    #[inline]
+    pub fn revision(&self) -> i64 {
+        self.snap_rev
+    }
+}
+
+impl Drop for SnapshotPointInTime {
+    fn drop(&mut self) {
+        self.store.release_snapshot_pin();
+    }
+}
+
+/// Metadata computed incrementally during O(64 KiB) streaming portable snapshot export (`MVCS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortableSnapMeta {
+    pub revision: i64,
+    pub compact_revision: i64,
+    pub key_count: u64,
+    pub kv_hash: u32,
+}
+
 /// Revision-grouped events returned by [`MvccStore::events_batch`]:
 /// `(scanned_through_rev, current_rev, Vec<(revision, events_at_revision)>)`.
 pub type EventsBatchResult = (i64, i64, Vec<(i64, Vec<MvccEvent>)>);
 
+/// Configuration knobs for adaptive OOM-proof hybrid cold/hot tiering in [`MvccStore`].
 #[derive(Debug, Clone)]
 pub struct MvccConfig {
     /// Values larger than this threshold (bytes) are stored in the cold ValueLog on `Put`,
     /// keeping hot point-lookup memory bounded even for multi-MiB K8s objects.
+    /// Automatically drops to `0` when memory pressure crosses the soft threshold (50% budget).
     pub large_value_threshold: usize,
     /// When a key accumulates more than this many hot history entries, older versions
     /// spill into one compact cold chunk on `ColdBackend`.
@@ -47,6 +96,16 @@ pub struct MvccConfig {
     pub hot_rev_events_limit: usize,
     /// Number of revisions grouped per cold `rev_events` block.
     pub rev_event_block_size: usize,
+    /// Adaptive RAM budget in bytes (`0` = auto-detect 62% of Linux cgroup / host RAM).
+    pub memory_budget_bytes: usize,
+    /// Bounded 64-shard hot-key point cache cap in bytes (`0` = auto: 20% of budget, max 256 MiB).
+    pub point_cache_max_bytes: usize,
+    /// Fixed-capacity userspace Block Cache for Hybrid `PagedIndex` (`0` = auto: 10% of budget, max 128 MiB).
+    pub paged_block_cache_bytes: usize,
+    /// Target serialized size per sorted `PagedIndex` SST block (`0` = default 16 KiB).
+    pub paged_block_target_bytes: usize,
+    /// Multi-key non-streaming `Range` response byte fuse (`0` = auto: 12.5% of budget, clamped 4..64 MiB).
+    pub max_range_response_bytes: usize,
 }
 
 impl Default for MvccConfig {
@@ -56,6 +115,56 @@ impl Default for MvccConfig {
             hot_history_spill_len: 12,
             hot_rev_events_limit: 1024,
             rev_event_block_size: 256,
+            memory_budget_bytes: 0,
+            point_cache_max_bytes: 0,
+            paged_block_cache_bytes: 0,
+            paged_block_target_bytes: 0,
+            max_range_response_bytes: 0,
+        }
+    }
+}
+
+impl MvccConfig {
+    pub fn resolved_memory_budget_bytes(&self) -> usize {
+        if self.memory_budget_bytes > 0 {
+            self.memory_budget_bytes.max(64 * 1024)
+        } else {
+            kvox_storage::default_memory_budget_bytes()
+        }
+    }
+
+    pub fn resolved_point_cache_max_bytes(&self) -> usize {
+        if self.point_cache_max_bytes > 0 {
+            self.point_cache_max_bytes.max(4 * 1024)
+        } else {
+            let b = self.resolved_memory_budget_bytes();
+            (b / 5).clamp(8 * 1024, 256 * 1024 * 1024)
+        }
+    }
+
+    pub fn resolved_paged_block_cache_bytes(&self) -> usize {
+        if self.paged_block_cache_bytes > 0 {
+            self.paged_block_cache_bytes.max(4 * 1024)
+        } else {
+            let b = self.resolved_memory_budget_bytes();
+            (b / 10).clamp(8 * 1024, 128 * 1024 * 1024)
+        }
+    }
+
+    pub fn resolved_paged_block_target_bytes(&self) -> usize {
+        if self.paged_block_target_bytes > 0 {
+            self.paged_block_target_bytes.max(1024)
+        } else {
+            DEFAULT_PAGED_BLOCK_TARGET_BYTES
+        }
+    }
+
+    pub fn resolved_max_range_response_bytes(&self) -> usize {
+        if self.max_range_response_bytes > 0 {
+            self.max_range_response_bytes
+        } else {
+            let b = self.resolved_memory_budget_bytes();
+            (b / 8).clamp(4 * 1024 * 1024, 64 * 1024 * 1024)
         }
     }
 }
@@ -134,14 +243,14 @@ fn detach_small(b: &Bytes) -> Bytes {
 }
 
 #[derive(Debug, Clone)]
-enum ValueSlot {
+pub(crate) enum ValueSlot {
     Inline(Bytes),
     Cold { ptr: ColdPtr, len: usize },
 }
 
 impl ValueSlot {
     #[inline]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Inline(b) => b.len(),
             Self::Cold { len, .. } => *len,
@@ -149,7 +258,7 @@ impl ValueSlot {
     }
 
     #[inline]
-    fn ram_bytes(&self) -> usize {
+    pub(crate) fn ram_bytes(&self) -> usize {
         match self {
             Self::Inline(b) => b.len(),
             Self::Cold { .. } => 24,
@@ -157,7 +266,7 @@ impl ValueSlot {
     }
 
     #[inline]
-    fn resolve(&self, cold: &dyn ColdBackend) -> Result<Bytes> {
+    pub(crate) fn resolve(&self, cold: &dyn ColdBackend) -> Result<Bytes> {
         match self {
             Self::Inline(b) => Ok(b.clone()),
             Self::Cold { ptr, .. } => cold
@@ -165,20 +274,35 @@ impl ValueSlot {
                 .map_err(|e| MvccError::ColdStorage(e.to_string())),
         }
     }
+
+    #[inline]
+    pub(crate) fn resolve_uncached(&self, cold: &dyn ColdBackend) -> Result<Bytes> {
+        match self {
+            Self::Inline(b) => Ok(b.clone()),
+            Self::Cold { ptr, .. } => cold
+                .read_uncached(*ptr)
+                .map_err(|e| MvccError::ColdStorage(e.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
-struct HistValue {
-    value: ValueSlot,
-    create_revision: i64,
-    mod_revision: i64,
-    version: i64,
-    lease: i64,
+pub(crate) struct HistValue {
+    pub(crate) value: ValueSlot,
+    pub(crate) create_revision: i64,
+    pub(crate) mod_revision: i64,
+    pub(crate) version: i64,
+    pub(crate) lease: i64,
 }
 
 impl HistValue {
     #[inline]
-    fn to_stored(&self, key: &Bytes, keys_only: bool, cold: &dyn ColdBackend) -> Result<StoredKv> {
+    pub(crate) fn to_stored(
+        &self,
+        key: &Bytes,
+        keys_only: bool,
+        cold: &dyn ColdBackend,
+    ) -> Result<StoredKv> {
         let value = if keys_only {
             Bytes::new()
         } else {
@@ -195,25 +319,25 @@ impl HistValue {
     }
 
     #[inline]
-    fn logical_bytes(&self) -> usize {
+    pub(crate) fn logical_bytes(&self) -> usize {
         self.value.len() + 40
     }
 
     #[inline]
-    fn ram_bytes(&self) -> usize {
+    pub(crate) fn ram_bytes(&self) -> usize {
         self.value.ram_bytes() + 48
     }
 }
 
 #[derive(Debug, Clone)]
-enum HistoryEntry {
+pub(crate) enum HistoryEntry {
     Put(HistValue),
     Delete { mod_revision: i64 },
 }
 
 impl HistoryEntry {
     #[inline]
-    fn mod_revision(&self) -> i64 {
+    pub(crate) fn mod_revision(&self) -> i64 {
         match self {
             Self::Put(kv) => kv.mod_revision,
             Self::Delete { mod_revision } => *mod_revision,
@@ -221,7 +345,7 @@ impl HistoryEntry {
     }
 
     #[inline]
-    fn logical_bytes(&self) -> usize {
+    pub(crate) fn logical_bytes(&self) -> usize {
         match self {
             Self::Put(kv) => kv.logical_bytes(),
             Self::Delete { .. } => 16,
@@ -229,7 +353,7 @@ impl HistoryEntry {
     }
 
     #[inline]
-    fn ram_bytes(&self) -> usize {
+    pub(crate) fn ram_bytes(&self) -> usize {
         match self {
             Self::Put(kv) => kv.ram_bytes(),
             Self::Delete { .. } => 16,
@@ -239,34 +363,56 @@ impl HistoryEntry {
 
 /// Compact in-memory descriptor for a spilled chunk of ~30 superseded `HistoryEntry` versions.
 #[derive(Debug, Clone)]
-struct ColdChunkMeta {
-    min_rev: i64,
-    max_rev: i64,
-    logical_bytes: usize,
-    ptr: ColdPtr,
+pub(crate) struct ColdChunkMeta {
+    pub(crate) min_rev: i64,
+    pub(crate) max_rev: i64,
+    pub(crate) logical_bytes: usize,
+    pub(crate) ptr: ColdPtr,
     /// Non-empty only when entries inside this chunk reference external large `ValueSlot::Cold` records.
-    external_val_ptrs: Vec<ColdPtr>,
+    pub(crate) external_val_ptrs: Vec<ColdPtr>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct KeyHistory {
+pub(crate) struct KeyHistory {
     /// Sealed immutable cold chunks sorted strictly ascending by `(min_rev, max_rev)`.
-    cold_chunks: SmallVec<[ColdChunkMeta; 1]>,
+    pub(crate) cold_chunks: SmallVec<[ColdChunkMeta; 1]>,
     /// Most recent hot entries sorted strictly ascending by `mod_revision`.
-    hot: SmallVec<[HistoryEntry; 2]>,
+    pub(crate) hot: SmallVec<[HistoryEntry; 2]>,
 }
 
 impl KeyHistory {
     #[inline]
-    fn latest(&self) -> Option<&HistValue> {
+    pub(crate) fn latest(&self) -> Option<&HistValue> {
         match self.hot.last()? {
             HistoryEntry::Put(kv) => Some(kv),
             HistoryEntry::Delete { .. } => None,
         }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.cold_chunks.is_empty() && self.hot.is_empty()
+    }
+
+    pub(crate) fn ram_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for c in &self.cold_chunks {
+            total += 48 + c.external_val_ptrs.len() * 12;
+        }
+        for e in &self.hot {
+            total += e.ram_bytes();
+        }
+        total
+    }
+
+    pub(crate) fn logical_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for c in &self.cold_chunks {
+            total += c.logical_bytes;
+        }
+        for e in &self.hot {
+            total += e.logical_bytes();
+        }
+        total
     }
 
     fn at_revision(&self, rev: i64, cold: &dyn ColdBackend) -> Result<Option<HistValue>> {
@@ -349,7 +495,11 @@ impl KeyHistory {
 
     /// Compacts entries strictly superseded at `compact_rev`.
     /// Returns `(logical_bytes_freed, ram_bytes_freed)`.
-    fn compact(&mut self, compact_rev: i64, cold: &dyn ColdBackend) -> Result<(usize, usize)> {
+    pub(crate) fn compact(
+        &mut self,
+        compact_rev: i64,
+        cold: &dyn ColdBackend,
+    ) -> Result<(usize, usize)> {
         let mut logical_freed = 0usize;
         let mut ram_freed = 0usize;
 
@@ -439,7 +589,7 @@ impl KeyHistory {
         Ok((logical_freed, ram_freed))
     }
 
-    fn collect_live_cold_ptrs(&self, out: &mut Vec<ColdPtr>) {
+    pub(crate) fn collect_live_cold_ptrs(&self, out: &mut Vec<ColdPtr>) {
         for c in &self.cold_chunks {
             out.push(c.ptr);
             out.extend_from_slice(&c.external_val_ptrs);
@@ -453,7 +603,7 @@ impl KeyHistory {
         }
     }
 
-    fn collect_referenced_segs(&self, out: &mut FxHashSet<u32>) {
+    pub(crate) fn collect_referenced_segs(&self, out: &mut FxHashSet<u32>) {
         for c in &self.cold_chunks {
             out.insert(c.ptr.seg_id);
             for vp in &c.external_val_ptrs {
@@ -529,6 +679,14 @@ impl HotPointEntry {
             },
         }
     }
+
+    #[inline]
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Inline(kv) => 128 + kv.key.len() + kv.value.len(),
+            Self::Cold { key, .. } => 128 + key.len(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -561,6 +719,8 @@ struct RevBlockMeta {
 #[derive(Default)]
 struct MvccInner {
     keys: BTreeMap<Bytes, KeyHistory>,
+    /// Hybrid disk-paged sorted SST index for cold keys evicted from `keys` under RAM pressure.
+    paged: PagedIndex,
     /// Spilled cold blocks of revision -> touched keys (256 revs/block -> ~28B/256 revs!).
     rev_blocks: VecDeque<RevBlockMeta>,
     /// Hot tail of recent revisions for fast Watch replay.
@@ -568,10 +728,22 @@ struct MvccInner {
     leases: FxHashMap<i64, LeaseRecord>,
     alarms: BTreeSet<AlarmMember>,
     auth: AuthState,
-    /// Logical in-use bytes (live + uncompacted versions).
+    /// Logical in-use bytes (live + uncompacted versions across `keys` + `paged`).
     logical_bytes: usize,
-    /// Approximate live hot RAM bytes (excluding cold disk segments).
+    /// Approximate live hot RAM bytes in `keys` + `paged` sparse metadata (excluding cold disk segments).
     hot_ram_bytes: usize,
+}
+
+impl MvccInner {
+    fn new_with_cfg(cfg: &MvccConfig) -> Self {
+        Self {
+            paged: PagedIndex::new(
+                cfg.resolved_paged_block_cache_bytes(),
+                cfg.resolved_paged_block_target_bytes(),
+            ),
+            ..Self::default()
+        }
+    }
 }
 
 /// Captured snapshot metadata + payload produced by non-blocking local snapshot capture.
@@ -581,15 +753,18 @@ pub struct CapturedLocalSnapshot {
     pub rev: i64,
 }
 
-/// High-concurrency hybrid cold/hot zero-copy MVCC KV, Lease & Alarm state machine.
+/// High-concurrency adaptive OOM-proof hybrid cold/hot zero-copy MVCC KV, Lease & Alarm state machine.
 ///
-/// - Latest small single-key `Range` queries execute via a 64-shard `FxHashMap` guarded
-///   by a lock-free `apply_seq` seqlock — zero global lock contention, ~1M QPS across cores.
-/// - Superseded historical versions, large values (> 4 KiB), and old Watch revision logs
-///   spill automatically into a segmented CRC32C-protected `ColdBackend` with bounded LRU
-///   caching, keeping RSS tiny even under 650k+ uncompacted writes.
+/// - Latest single-key `Range` queries execute via a bounded 64-shard `FxHashMap` hot cache
+///   guarded by a lock-free `apply_seq` seqlock — zero global lock contention, ~950k+ QPS across cores.
+/// - Superseded historical versions, large values (> 4 KiB, dropping to 0 B under soft RAM pressure),
+///   old Watch revision logs, and cold live-key index blocks spill automatically into `ColdBackend`
+///   via the Hybrid `PagedIndex`, keeping RSS strictly capped even when working set >> physical RAM.
 pub struct MvccStore {
     cfg: MvccConfig,
+    memory_budget_bytes: usize,
+    point_cache_max_bytes: usize,
+    max_range_response_bytes: usize,
     cold: Arc<dyn ColdBackend>,
     apply_seq: AtomicU64,
     current_rev: AtomicI64,
@@ -601,8 +776,20 @@ pub struct MvccStore {
     active_snapshots: AtomicUsize,
     snapshot_pin_rev: AtomicI64,
     pending_gc: AtomicBool,
-    /// Forces the next local snapshot to be a Full base (set after Compact/Defragment/Restore).
+    /// Deferred paged flush requested while an async snapshot was pinning `inner`.
+    pending_paged_flush: AtomicBool,
+    /// Forces the next local snapshot to be a Full base (set after Compact/Defragment/Restore/PagedFlush).
     force_full_snapshot: AtomicBool,
+    /// True while `point_shards` contains EVERY live key (allows zero-lock negative cache hits).
+    /// Becomes `false` once any key is evicted from the bounded hot cache, falling back to `inner.read()`.
+    point_cache_complete: AtomicBool,
+    /// Approximate RAM bytes currently held inside `point_shards`.
+    point_cache_bytes: AtomicUsize,
+    /// Latest process RSS sampled externally by `KvoxNode` (0 in deterministic unit tests & DST).
+    external_rss_bytes: AtomicU64,
+    /// Observable counters for adaptive memory protection telemetry.
+    paged_flushes_total: AtomicU64,
+    value_spills_under_pressure_total: AtomicU64,
     /// Keys touched since the last local snapshot (for O(dirty) incremental delta snapshots).
     dirty_since_snap: Mutex<FxHashSet<Bytes>>,
     /// Cold segments referenced by the currently committed on-disk snapshot chain so
@@ -624,6 +811,10 @@ impl MvccStore {
     }
 
     pub fn with_cold_backend(cold: Arc<dyn ColdBackend>, cfg: MvccConfig) -> Self {
+        let memory_budget_bytes = cfg.resolved_memory_budget_bytes();
+        let point_cache_max_bytes = cfg.resolved_point_cache_max_bytes();
+        let max_range_response_bytes = cfg.resolved_max_range_response_bytes();
+        let inner = MvccInner::new_with_cfg(&cfg);
         let shards: Vec<RwLock<FxHashMap<Bytes, HotPointEntry>>> = (0..NUM_SHARDS)
             .map(|_| RwLock::new(FxHashMap::default()))
             .collect();
@@ -634,6 +825,9 @@ impl MvccStore {
             };
         Self {
             cfg,
+            memory_budget_bytes,
+            point_cache_max_bytes,
+            max_range_response_bytes,
             cold,
             apply_seq: AtomicU64::new(0),
             current_rev: AtomicI64::new(1),
@@ -643,16 +837,317 @@ impl MvccStore {
             active_snapshots: AtomicUsize::new(0),
             snapshot_pin_rev: AtomicI64::new(0),
             pending_gc: AtomicBool::new(false),
+            pending_paged_flush: AtomicBool::new(false),
             force_full_snapshot: AtomicBool::new(true),
+            point_cache_complete: AtomicBool::new(true),
+            point_cache_bytes: AtomicUsize::new(0),
+            external_rss_bytes: AtomicU64::new(0),
+            paged_flushes_total: AtomicU64::new(0),
+            value_spills_under_pressure_total: AtomicU64::new(0),
             dirty_since_snap: Mutex::new(FxHashSet::default()),
             pinned_snapshot_segs: RwLock::new(FxHashSet::default()),
             point_shards,
-            inner: RwLock::new(MvccInner::default()),
+            inner: RwLock::new(inner),
         }
     }
 
     pub fn cold_backend(&self) -> &Arc<dyn ColdBackend> {
         &self.cold
+    }
+
+    #[inline]
+    pub fn memory_budget_bytes(&self) -> usize {
+        self.memory_budget_bytes
+    }
+
+    #[inline]
+    pub fn max_range_response_bytes(&self) -> usize {
+        self.max_range_response_bytes
+    }
+
+    /// Updates the externally sampled process RSS (bytes) used alongside internal tracked RAM
+    /// for tiered OOM self-protection.
+    #[inline]
+    pub fn update_process_rss(&self, rss_bytes: u64) {
+        self.external_rss_bytes.store(rss_bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn process_rss_bytes(&self) -> u64 {
+        self.external_rss_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn point_cache_bytes(&self) -> usize {
+        self.point_cache_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn paged_flushes_total(&self) -> u64 {
+        self.paged_flushes_total.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn value_spills_under_pressure_total(&self) -> u64 {
+        self.value_spills_under_pressure_total
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn paged_block_count(&self) -> usize {
+        self.inner.read().paged.block_count()
+    }
+
+    pub fn paged_meta_ram_bytes(&self) -> usize {
+        self.inner.read().paged.total_meta_ram_bytes
+    }
+
+    #[inline]
+    fn soft_pressure_threshold_bytes(&self) -> usize {
+        self.memory_budget_bytes / 2
+    }
+
+    #[inline]
+    fn paged_flush_threshold_bytes(&self) -> usize {
+        self.memory_budget_bytes.saturating_mul(65) / 100
+    }
+
+    #[inline]
+    fn hard_redline_bytes(&self) -> usize {
+        self.memory_budget_bytes.saturating_mul(85) / 100
+    }
+
+    #[inline]
+    fn hard_redline_recovery_bytes(&self) -> usize {
+        self.memory_budget_bytes.saturating_mul(72) / 100
+    }
+
+    #[inline]
+    fn tracked_ram_bytes_locked(&self, inner: &MvccInner) -> usize {
+        inner
+            .hot_ram_bytes
+            .saturating_add(self.point_cache_bytes.load(Ordering::Relaxed))
+            .saturating_add(inner.paged.block_cache.cur_bytes())
+    }
+
+    #[inline]
+    fn effective_pressure_bytes_locked(&self, inner: &MvccInner) -> usize {
+        let tracked = self.tracked_ram_bytes_locked(inner);
+        let rss = self.external_rss_bytes.load(Ordering::Relaxed) as usize;
+        tracked.max(rss)
+    }
+
+    pub fn effective_pressure_bytes(&self) -> usize {
+        let inner = self.inner.read();
+        self.effective_pressure_bytes_locked(&inner)
+    }
+
+    /// Returns `true` when memory pressure exceeds the soft threshold (50% budget),
+    /// causing all non-empty values to spill to `ColdBackend` (`threshold = 0 B`).
+    pub fn is_soft_memory_pressure(&self) -> bool {
+        self.effective_pressure_bytes() >= self.soft_pressure_threshold_bytes()
+    }
+
+    /// Returns `true` when memory usage exceeds the hard fail-closed redline (85% budget)
+    /// even after spilling/eviction, triggering proactive `NOSPACE` write rejection.
+    pub fn is_memory_redline(&self) -> bool {
+        let inner = self.inner.read();
+        let tracked = self.tracked_ram_bytes_locked(&inner);
+        let rss = self.external_rss_bytes.load(Ordering::Relaxed) as usize;
+        let hard = self.hard_redline_bytes();
+        // Trigger redline if tracked store RAM >= 85% OR (external RSS >= 85% and store holds non-trivial data).
+        tracked >= hard || (rss >= hard && (tracked >= hard / 16 || inner.logical_bytes > 0))
+    }
+
+    /// Hysteresis check for auto-clearing a memory-triggered `NOSPACE` alarm (< 72% budget).
+    /// Also returns `true` when the store itself has been drained to empty (`logical_bytes == 0`
+    /// and negligible tracked metadata), ensuring baseline binary/allocator RSS can never
+    /// permanently deadlock an empty database in `NOSPACE`.
+    pub fn is_memory_redline_recovered(&self) -> bool {
+        let inner = self.inner.read();
+        let tracked = self.tracked_ram_bytes_locked(&inner);
+        let rss = self.external_rss_bytes.load(Ordering::Relaxed) as usize;
+        let rec = self.hard_redline_recovery_bytes();
+        if tracked <= rec && rss <= rec {
+            return true;
+        }
+        tracked < rec / 8 && inner.logical_bytes == 0
+    }
+
+    #[inline]
+    fn effective_large_value_threshold(&self, inner: &MvccInner) -> usize {
+        if self.effective_pressure_bytes_locked(inner) >= self.soft_pressure_threshold_bytes() {
+            0
+        } else {
+            self.cfg.large_value_threshold
+        }
+    }
+
+    /// Proactively relieves memory pressure by flushing in-memory keys to Hybrid `PagedIndex`,
+    /// trimming `point_shards`, and clearing block/cold caches. Safe to invoke from background monitors.
+    pub fn relieve_memory_pressure(&self, aggressive: bool) -> Result<()> {
+        if self.active_snapshots.load(Ordering::Acquire) > 0 {
+            self.pending_paged_flush.store(true, Ordering::Release);
+            if aggressive {
+                self.cold.clear_cache();
+            }
+            return Ok(());
+        }
+        let mut inner = self.inner.write();
+        self.apply_seq.fetch_add(1, Ordering::Release);
+        let res = self.relieve_memory_pressure_locked(&mut inner, aggressive);
+        self.apply_seq.fetch_add(1, Ordering::Release);
+        drop(inner);
+        if aggressive {
+            kvox_storage::trim_process_allocator();
+        }
+        res
+    }
+
+    fn relieve_memory_pressure_locked(
+        &self,
+        inner: &mut MvccInner,
+        aggressive: bool,
+    ) -> Result<()> {
+        let pressure = self.effective_pressure_bytes_locked(inner);
+        let flush_thresh = self.paged_flush_threshold_bytes();
+        if !aggressive && pressure < flush_thresh {
+            return Ok(());
+        }
+        if !inner.keys.is_empty()
+            && (aggressive
+                || inner.keys.len() >= 64
+                || inner.hot_ram_bytes >= self.memory_budget_bytes / 4)
+        {
+            let (freed, added) = inner
+                .paged
+                .flush_mem_map(&mut inner.keys, self.cold.as_ref())?;
+            inner.hot_ram_bytes = inner.hot_ram_bytes.saturating_sub(freed) + added;
+            self.force_full_snapshot.store(true, Ordering::Release);
+            self.paged_flushes_total.fetch_add(1, Ordering::Relaxed);
+        }
+        let new_pressure = self.effective_pressure_bytes_locked(inner);
+        if aggressive || new_pressure >= self.memory_budget_bytes.saturating_mul(78) / 100 {
+            let target_pc = if aggressive {
+                0
+            } else {
+                self.point_cache_max_bytes / 2
+            };
+            self.evict_point_cache_locked(target_pc);
+            inner.paged.block_cache.clear();
+            self.cold.clear_cache();
+        }
+        Ok(())
+    }
+
+    fn point_shard_insert_locked(&self, key: Bytes, entry: HotPointEntry) {
+        let new_sz = entry.approx_bytes();
+        let old_sz = self.point_shards[Self::shard_index(&key)]
+            .write()
+            .insert(key, entry)
+            .map_or(0, |old| old.approx_bytes());
+        if new_sz >= old_sz {
+            let delta = new_sz - old_sz;
+            let cur = self.point_cache_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
+            if cur > self.point_cache_max_bytes {
+                self.evict_point_cache_locked(self.point_cache_max_bytes * 3 / 4);
+            }
+        } else {
+            self.point_cache_bytes
+                .fetch_sub(old_sz - new_sz, Ordering::Relaxed);
+        }
+    }
+
+    fn point_shard_remove_locked(&self, key: &[u8]) {
+        if let Some(old) = self.point_shards[Self::shard_index(key)]
+            .write()
+            .remove(key)
+        {
+            let sz = old.approx_bytes();
+            let _ =
+                self.point_cache_bytes
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                        Some(cur.saturating_sub(sz))
+                    });
+        }
+    }
+
+    /// Evicts entries across the 64 hot-key cache shards until `point_cache_bytes <= target_bytes`.
+    /// Must only be called while `inner.write()` is held and `apply_seq` is odd.
+    fn evict_point_cache_locked(&self, target_bytes: usize) {
+        let mut cur = self.point_cache_bytes.load(Ordering::Relaxed);
+        if cur <= target_bytes {
+            return;
+        }
+        self.point_cache_complete.store(false, Ordering::Release);
+        for pass in 0..8 {
+            if cur <= target_bytes {
+                break;
+            }
+            let clear_all = target_bytes == 0 || pass >= 6;
+            for shard_lock in self.point_shards.iter() {
+                let mut shard = shard_lock.write();
+                if shard.is_empty() {
+                    continue;
+                }
+                if clear_all {
+                    let mut freed = 0usize;
+                    for v in shard.values() {
+                        freed += v.approx_bytes();
+                    }
+                    shard.clear();
+                    shard.shrink_to_fit();
+                    cur = cur.saturating_sub(freed);
+                } else {
+                    let to_drop = (shard.len() / 4).max(1);
+                    let mut dropped = 0usize;
+                    let mut freed = 0usize;
+                    shard.retain(|_, v| {
+                        if dropped < to_drop {
+                            dropped += 1;
+                            freed += v.approx_bytes();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if shard.capacity() > shard.len().saturating_mul(2).max(64) {
+                        shard.shrink_to_fit();
+                    }
+                    cur = cur.saturating_sub(freed);
+                }
+                if cur <= target_bytes {
+                    break;
+                }
+            }
+        }
+        self.point_cache_bytes.store(cur, Ordering::Release);
+    }
+
+    /// Optional cache promotion on read-side cache miss (acquires `point_shards[idx].write()`
+    /// while `inner.read()` is already held — preserves global `inner -> point_shards` lock order).
+    fn maybe_promote_point_cache(&self, key: &Bytes, hv: &HistValue) {
+        if self.point_cache_complete.load(Ordering::Relaxed) {
+            return;
+        }
+        let entry = HotPointEntry::from_hist(key, hv);
+        let sz = entry.approx_bytes();
+        let cur = self.point_cache_bytes.load(Ordering::Relaxed);
+        if cur.saturating_add(sz) > self.point_cache_max_bytes * 9 / 10 {
+            return;
+        }
+        let mut shard = self.point_shards[Self::shard_index(key)].write();
+        if let Some(old) = shard.insert(key.clone(), entry) {
+            let old_sz = old.approx_bytes();
+            if sz >= old_sz {
+                self.point_cache_bytes
+                    .fetch_add(sz - old_sz, Ordering::Relaxed);
+            } else {
+                self.point_cache_bytes
+                    .fetch_sub(old_sz - sz, Ordering::Relaxed);
+            }
+        } else {
+            self.point_cache_bytes.fetch_add(sz, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -797,6 +1292,7 @@ impl MvccStore {
             for hist in inner.keys.values() {
                 hist.collect_referenced_segs(&mut referenced);
             }
+            inner.paged.collect_referenced_segs(&mut referenced);
             for rb in &inner.rev_blocks {
                 referenced.insert(rb.ptr.seg_id);
             }
@@ -807,9 +1303,10 @@ impl MvccStore {
     }
 
     /// Phase 1 of crash-atomic online defragmentation: rewrites all live cold records into
-    /// fresh synced segments and remaps every `ColdPtr` in memory WITHOUT deleting old
-    /// segments yet. Callers with an on-disk snapshot store must commit a fresh local full
-    /// snapshot and call `set_pinned_snapshot_segs` (which immediately reclaims old segments!).
+    /// fresh synced segments and remaps every `ColdPtr` in memory (and `PagedIndex` SST runs)
+    /// WITHOUT deleting old segments yet. Callers with an on-disk snapshot store must commit
+    /// a fresh local full snapshot and call `set_pinned_snapshot_segs` (which immediately
+    /// reclaims old segments!).
     pub fn defragment_rewrite(&self) -> Result<()> {
         let mut inner = self.inner.write();
         self.apply_seq.fetch_add(1, Ordering::Release);
@@ -817,6 +1314,14 @@ impl MvccStore {
         let mut live_ptrs = Vec::new();
         for hist in inner.keys.values() {
             hist.collect_live_cold_ptrs(&mut live_ptrs);
+        }
+        if let Err(e) =
+            inner
+                .paged
+                .collect_live_data_ptrs(&inner.keys, self.cold.as_ref(), &mut live_ptrs)
+        {
+            self.apply_seq.fetch_add(1, Ordering::Release);
+            return Err(e);
         }
         for rb in &inner.rev_blocks {
             live_ptrs.push(rb.ptr);
@@ -830,56 +1335,42 @@ impl MvccStore {
             }
         };
 
-        for (k, hist) in &mut inner.keys {
-            for chunk in &mut hist.cold_chunks {
-                if !chunk.external_val_ptrs.is_empty() {
-                    let cur_ptr = remap.get(&chunk.ptr).copied().unwrap_or(chunk.ptr);
-                    if let Ok(raw) = self.cold.read(cur_ptr) {
-                        if let Ok(mut entries) = decode_history_chunk(&raw) {
-                            for e in &mut entries {
-                                if let HistoryEntry::Put(hv) = e {
-                                    if let ValueSlot::Cold { ptr, .. } = &mut hv.value {
-                                        if let Some(&np) = remap.get(ptr) {
-                                            *ptr = np;
-                                        }
-                                    }
-                                }
-                            }
-                            let reencoded = encode_history_chunk(&entries);
-                            if let Ok(np) = self.cold.append(&reencoded) {
-                                chunk.ptr = np;
-                            }
-                        }
-                    }
-                    for ep in &mut chunk.external_val_ptrs {
-                        if let Some(&np) = remap.get(ep) {
-                            *ep = np;
-                        }
-                    }
-                } else if let Some(&np) = remap.get(&chunk.ptr) {
-                    chunk.ptr = np;
-                }
-            }
-            let mut latest_remapped = false;
-            for e in &mut hist.hot {
-                if let HistoryEntry::Put(hv) = e {
-                    if let ValueSlot::Cold { ptr, .. } = &mut hv.value {
-                        if let Some(&np) = remap.get(ptr) {
-                            *ptr = np;
-                            latest_remapped = true;
-                        }
-                    }
-                }
-            }
-            if latest_remapped {
-                if let Some(latest) = hist.latest() {
-                    self.point_shards[Self::shard_index(k)]
-                        .write()
-                        .insert(k.clone(), HotPointEntry::from_hist(k, latest));
-                }
-            }
+        for hist in inner.keys.values_mut() {
+            remap_key_history_ptrs(hist, &remap, self.cold.as_ref());
             hist.hot.shrink_to_fit();
             hist.cold_chunks.shrink_to_fit();
+        }
+        if !inner.paged.is_empty() {
+            let MvccInner {
+                ref keys,
+                ref mut paged,
+                ref mut hot_ram_bytes,
+                ..
+            } = *inner;
+            match paged.rewrite_after_defrag(keys, &remap, self.cold.as_ref()) {
+                Ok((freed, added)) => {
+                    *hot_ram_bytes = hot_ram_bytes.saturating_sub(freed) + added;
+                }
+                Err(e) => {
+                    self.apply_seq.fetch_add(1, Ordering::Release);
+                    return Err(e);
+                }
+            }
+        }
+        // Remap EVERY cached `HotPointEntry::Cold` across all 64 shards (covers both `inner.keys`
+        // AND paged keys cached in `point_shards`)!
+        for shard in self.point_shards.iter() {
+            let mut s = shard.write();
+            for entry in s.values_mut() {
+                if let HotPointEntry::Cold { ptr, .. } = entry {
+                    if let Some(&np) = remap.get(ptr) {
+                        *ptr = np;
+                    }
+                }
+            }
+            if s.capacity() > s.len().saturating_mul(2).max(64) {
+                s.shrink_to_fit();
+            }
         }
         for rb in &mut inner.rev_blocks {
             if let Some(&np) = remap.get(&rb.ptr) {
@@ -888,12 +1379,7 @@ impl MvccStore {
         }
         inner.rev_blocks.shrink_to_fit();
         inner.rev_events.shrink_to_fit();
-        for shard in self.point_shards.iter() {
-            let mut s = shard.write();
-            if s.capacity() > s.len().saturating_mul(2).max(64) {
-                s.shrink_to_fit();
-            }
-        }
+        self.cold.clear_cache();
         let _ = self.cold.sync();
         self.force_full_snapshot.store(true, Ordering::Release);
         self.pending_gc.store(true, Ordering::Release);
@@ -934,7 +1420,12 @@ impl MvccStore {
             let s2 = self.apply_seq.load(Ordering::Acquire);
             if s1 == s2 {
                 match found {
-                    None => return Ok((rev, None)),
+                    None => {
+                        if self.point_cache_complete.load(Ordering::Acquire) {
+                            return Ok((rev, None));
+                        }
+                        // Bounded cache evicted cold keys -> fall back to `inner.read()` (`keys` + `paged`).
+                    }
                     Some(HotPointEntry::Inline(kv)) => return Ok((rev, Some(kv))),
                     Some(HotPointEntry::Cold {
                         key,
@@ -966,7 +1457,20 @@ impl MvccStore {
         let rev = self.current_rev.load(Ordering::Acquire);
         let found = match inner.keys.get_key_value(key) {
             Some((k, h)) => match h.latest() {
-                Some(hv) => Some(hv.to_stored(k, false, self.cold.as_ref())?),
+                Some(hv) => {
+                    self.maybe_promote_point_cache(k, hv);
+                    Some(hv.to_stored(k, false, self.cold.as_ref())?)
+                }
+                None => None,
+            },
+            None if !inner.paged.is_empty() => match inner.paged.get(key, self.cold.as_ref())? {
+                Some((k, h)) => match h.latest() {
+                    Some(hv) => {
+                        self.maybe_promote_point_cache(&k, hv);
+                        Some(hv.to_stored(&k, false, self.cold.as_ref())?)
+                    }
+                    None => None,
+                },
                 None => None,
             },
             None => None,
@@ -974,8 +1478,19 @@ impl MvccStore {
         Ok((rev, found))
     }
 
-    /// Executes a `Range` read query (latest single-key fast path + general ordered scan).
+    /// Executes a `Range` read query (latest single-key fast path + general ordered scan),
+    /// enforcing the configured multi-key non-streaming `max_range_response_bytes` fuse.
     pub fn range(&self, req: &RangeCmd) -> Result<RangeOutput> {
+        self.range_with_byte_limit(req, self.max_range_response_bytes)
+    }
+
+    /// Executes a `Range` read query with an explicit multi-key response byte limit
+    /// (`0` disables the fuse, e.g. for paginated internal/streaming scans).
+    pub fn range_with_byte_limit(
+        &self,
+        req: &RangeCmd,
+        max_response_bytes: usize,
+    ) -> Result<RangeOutput> {
         if req.key.is_empty() {
             return Err(MvccError::EmptyKey);
         }
@@ -999,7 +1514,33 @@ impl MvccStore {
         let inner = self.inner.read();
         let cur_rev = self.current_rev.load(Ordering::Acquire);
         let comp_rev = self.compacted_rev.load(Ordering::Acquire);
-        Self::range_with_inner(&inner, self.cold.as_ref(), cur_rev, comp_rev, req)
+        let out = Self::range_with_inner(
+            &inner,
+            self.cold.as_ref(),
+            cur_rev,
+            comp_rev,
+            req,
+            max_response_bytes,
+        )?;
+        // Promote single-key latest read misses back into the bounded hot point cache.
+        if req.range_end.is_empty()
+            && req.revision <= 0
+            && !self.point_cache_complete.load(Ordering::Relaxed)
+            && !out.kvs.is_empty()
+        {
+            if let Some((k, h)) = inner.keys.get_key_value(&req.key) {
+                if let Some(hv) = h.latest() {
+                    self.maybe_promote_point_cache(k, hv);
+                }
+            } else if !inner.paged.is_empty() {
+                if let Ok(Some((k, h))) = inner.paged.get(&req.key, self.cold.as_ref()) {
+                    if let Some(hv) = h.latest() {
+                        self.maybe_promote_point_cache(&k, hv);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Evaluates a slice of `Txn` compare predicates against current committed MVCC state.
@@ -1029,6 +1570,7 @@ impl MvccStore {
             txn,
             &path,
             &mut cursor,
+            self.max_range_response_bytes,
         )?;
         set_txn_output_rev(&mut out, cur_rev);
         Ok(out)
@@ -1100,12 +1642,18 @@ impl MvccStore {
                     count: 1,
                 })
             }
-            None => Some(RangeOutput {
-                revision: rev,
-                kvs: Vec::new(),
-                more: false,
-                count: 0,
-            }),
+            None => {
+                if self.point_cache_complete.load(Ordering::Acquire) {
+                    Some(RangeOutput {
+                        revision: rev,
+                        kvs: Vec::new(),
+                        more: false,
+                        count: 0,
+                    })
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1115,6 +1663,7 @@ impl MvccStore {
         cur_rev: i64,
         comp_rev: i64,
         req: &RangeCmd,
+        max_response_bytes: usize,
     ) -> Result<RangeOutput> {
         if req.key.is_empty() {
             return Err(MvccError::EmptyKey);
@@ -1163,6 +1712,7 @@ impl MvccStore {
         let mut matched: Vec<StoredKv> = Vec::new();
         let mut total_count: i64 = 0;
         let mut filtered_count: usize = 0;
+        let mut resp_bytes: usize = 0;
 
         let needs_sort = req.sort_order != 0 && !(req.sort_order == 1 && req.sort_target == 0);
         let limit = if req.limit > 0 {
@@ -1174,7 +1724,12 @@ impl MvccStore {
 
         match &kr {
             KeyRange::Single(k) => {
-                if let Some((stored_k, hist)) = inner.keys.get_key_value(k) {
+                let single_found: Option<(Bytes, KeyHistory)> = match inner.keys.get_key_value(k) {
+                    Some((sk, h)) => Some((sk.clone(), h.clone())),
+                    None if !inner.paged.is_empty() => inner.paged.get(k, cold)?,
+                    None => None,
+                };
+                if let Some((stored_k, hist)) = single_found {
                     let kv_opt = if target_rev == cur_rev {
                         hist.latest().cloned()
                     } else {
@@ -1186,7 +1741,7 @@ impl MvccStore {
                         if matches_filters(&kv) {
                             filtered_count = 1;
                             if !req.count_only {
-                                matched.push(kv.to_stored(stored_k, keys_only_load, cold)?);
+                                matched.push(kv.to_stored(&stored_k, keys_only_load, cold)?);
                             }
                         }
                     }
@@ -1194,20 +1749,63 @@ impl MvccStore {
             }
             _ => {
                 let bounds = kr.bounds();
-                for (stored_k, hist) in inner.keys.range(bounds) {
-                    let kv_opt = if target_rev == cur_rev {
-                        hist.latest().cloned()
-                    } else {
-                        hist.at_revision(target_rev, cold)?
-                    };
-                    if let Some(kv) = kv_opt {
-                        total_count += 1;
-                        if matches_filters(&kv) {
-                            filtered_count += 1;
-                            if !req.count_only
-                                && (needs_sort || limit.is_none_or(|lim| matched.len() < lim))
-                            {
-                                matched.push(kv.to_stored(stored_k, keys_only_load, cold)?);
+                if inner.paged.is_empty() {
+                    for (stored_k, hist) in inner.keys.range(bounds) {
+                        let kv_opt = if target_rev == cur_rev {
+                            hist.latest().cloned()
+                        } else {
+                            hist.at_revision(target_rev, cold)?
+                        };
+                        if let Some(kv) = kv_opt {
+                            total_count += 1;
+                            if matches_filters(&kv) {
+                                filtered_count += 1;
+                                if !req.count_only
+                                    && (needs_sort || limit.is_none_or(|lim| matched.len() < lim))
+                                {
+                                    let stored = kv.to_stored(stored_k, keys_only_load, cold)?;
+                                    resp_bytes += stored.key.len() + stored.value.len() + 48;
+                                    matched.push(stored);
+                                    if max_response_bytes > 0
+                                        && matched.len() > 1
+                                        && resp_bytes > max_response_bytes
+                                    {
+                                        return Err(MvccError::ResponseTooLarge(
+                                            max_response_bytes,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut iter =
+                        MergedPagedIter::new(&inner.keys, &inner.paged, bounds, cold, true)?;
+                    while let Some((stored_k, hist)) = iter.next_entry()? {
+                        let kv_opt = if target_rev == cur_rev {
+                            hist.latest().cloned()
+                        } else {
+                            hist.at_revision(target_rev, cold)?
+                        };
+                        if let Some(kv) = kv_opt {
+                            total_count += 1;
+                            if matches_filters(&kv) {
+                                filtered_count += 1;
+                                if !req.count_only
+                                    && (needs_sort || limit.is_none_or(|lim| matched.len() < lim))
+                                {
+                                    let stored = kv.to_stored(&stored_k, keys_only_load, cold)?;
+                                    resp_bytes += stored.key.len() + stored.value.len() + 48;
+                                    matched.push(stored);
+                                    if max_response_bytes > 0
+                                        && matched.len() > 1
+                                        && resp_bytes > max_response_bytes
+                                    {
+                                        return Err(MvccError::ResponseTooLarge(
+                                            max_response_bytes,
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1290,6 +1888,15 @@ impl MvccStore {
                 compacted_in_batch = true;
             }
             results.push(res);
+        }
+        // Adaptive OOM protection: flush in-memory keys to Hybrid `PagedIndex` & trim caches
+        // once pressure crosses 65% of the memory budget (paused cleanly during active snapshots).
+        if self.effective_pressure_bytes_locked(&inner) >= self.paged_flush_threshold_bytes() {
+            if self.active_snapshots.load(Ordering::Acquire) == 0 {
+                let _ = self.relieve_memory_pressure_locked(&mut inner, false);
+            } else {
+                self.pending_paged_flush.store(true, Ordering::Release);
+            }
         }
         self.apply_seq.fetch_add(1, Ordering::Release);
         drop(inner);
@@ -1379,7 +1986,7 @@ impl MvccStore {
                 Self::validate_txn_intervals(&t.failure)?;
                 let path = Self::compare_to_path(inner, self.cold.as_ref(), t)?;
                 let mut check_cursor = 0usize;
-                Self::validate_txn_path(inner, t, &path, &mut check_cursor)?;
+                Self::validate_txn_path(inner, self.cold.as_ref(), t, &path, &mut check_cursor)?;
 
                 let mut rev_slot = None;
                 let mut exec_cursor = 0usize;
@@ -1430,6 +2037,21 @@ impl MvccStore {
                 let mut empty_keys = Vec::new();
                 let mut logical_freed_total = 0usize;
                 let mut ram_freed_total = 0usize;
+                let mut ram_added_total = 0usize;
+                // IMPORTANT: compact `inner.paged` FIRST while `inner.keys` still holds every
+                // shadowed key (so deleted-then-emptied keys are purged from `paged` too!).
+                if !inner.paged.is_empty() {
+                    let MvccInner {
+                        ref keys,
+                        ref mut paged,
+                        ..
+                    } = *inner;
+                    let (plf, prf, pra) =
+                        paged.compact_runs(phys_compact_rev, keys, self.cold.as_ref())?;
+                    logical_freed_total += plf;
+                    ram_freed_total += prf;
+                    ram_added_total += pra;
+                }
                 for (k, hist) in &mut inner.keys {
                     let (lf, rf) = hist.compact(phys_compact_rev, self.cold.as_ref())?;
                     logical_freed_total += lf;
@@ -1443,7 +2065,8 @@ impl MvccStore {
                     ram_freed_total += k.len() + 64;
                 }
                 inner.logical_bytes = inner.logical_bytes.saturating_sub(logical_freed_total);
-                inner.hot_ram_bytes = inner.hot_ram_bytes.saturating_sub(ram_freed_total);
+                inner.hot_ram_bytes =
+                    inner.hot_ram_bytes.saturating_sub(ram_freed_total) + ram_added_total;
 
                 while let Some(front) = inner.rev_blocks.front() {
                     if front.max_rev < phys_compact_rev {
@@ -1667,6 +2290,15 @@ impl MvccStore {
             return Err(MvccError::LeaseProvided);
         }
 
+        // Authoritative shadowing: if key was evicted to `PagedIndex`, load its `KeyHistory`
+        // into `inner.keys` first so the new version preserves full MVCC version/history chain.
+        if !inner.keys.contains_key(&p.key) && !inner.paged.is_empty() {
+            if let Some((pk, phist)) = inner.paged.get(&p.key, self.cold.as_ref())? {
+                inner.hot_ram_bytes += pk.len() + 64 + phist.ram_bytes();
+                inner.keys.insert(pk, phist);
+            }
+        }
+
         // Reuse existing key Bytes if key already present (avoids extra heap alloc on overwrites!),
         // otherwise detach small keys from large parent network/WAL buffers!
         let (canonical_key, existing_hv) = match inner.keys.get_key_value(&p.key) {
@@ -1688,11 +2320,16 @@ impl MvccStore {
 
         let new_rev = Self::allocate_rev(cur_rev, rev_slot);
 
+        let eff_spill_thresh = self.effective_large_value_threshold(inner);
         let value_slot = if p.ignore_value {
             existing_hv
                 .as_ref()
                 .map_or_else(|| ValueSlot::Inline(Bytes::new()), |e| e.value.clone())
-        } else if p.value.len() > self.cfg.large_value_threshold {
+        } else if !p.value.is_empty() && p.value.len() > eff_spill_thresh {
+            if eff_spill_thresh == 0 && p.value.len() <= self.cfg.large_value_threshold {
+                self.value_spills_under_pressure_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             let ptr = self
                 .cold
                 .append(&p.value)
@@ -1746,10 +2383,8 @@ impl MvccStore {
         let spilled_ram = hist.maybe_spill(self.cfg.hot_history_spill_len, self.cold.as_ref())?;
         inner.hot_ram_bytes = inner.hot_ram_bytes.saturating_sub(spilled_ram);
 
-        // Update 64-shard point lookup map.
-        self.point_shards[Self::shard_index(&canonical_key)]
-            .write()
-            .insert(canonical_key.clone(), hot_entry);
+        // Update bounded 64-shard hot-key point cache.
+        self.point_shard_insert_locked(canonical_key.clone(), hot_entry);
 
         batch_dirty.push(canonical_key.clone());
         rev_refs.push(RevEventRef {
@@ -1793,6 +2428,16 @@ impl MvccStore {
         rev_refs: &mut SmallVec<[RevEventRef; 1]>,
         batch_dirty: &mut Vec<Bytes>,
     ) -> Result<Option<StoredKv>> {
+        if !inner.keys.contains_key(key) && !inner.paged.is_empty() {
+            if let Some((pk, phist)) = inner.paged.get(key, self.cold.as_ref())? {
+                if phist.latest().is_some() {
+                    inner.hot_ram_bytes += pk.len() + 64 + phist.ram_bytes();
+                    inner.keys.insert(pk, phist);
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
         let Some((canonical_key, prev_hv)) = inner
             .keys
             .get_key_value(key)
@@ -1818,9 +2463,7 @@ impl MvccStore {
                 hist.maybe_spill(self.cfg.hot_history_spill_len, self.cold.as_ref())?;
             inner.hot_ram_bytes = inner.hot_ram_bytes.saturating_sub(spilled_ram);
         }
-        self.point_shards[Self::shard_index(&canonical_key)]
-            .write()
-            .remove(&canonical_key);
+        self.point_shard_remove_locked(&canonical_key);
 
         batch_dirty.push(canonical_key.clone());
         rev_refs.push(RevEventRef {
@@ -1872,17 +2515,46 @@ impl MvccStore {
 
         let keys_to_delete: Vec<Bytes> = match &kr {
             KeyRange::Single(k) => {
-                if inner.keys.get(k).and_then(|h| h.latest()).is_some() {
+                let exists = if let Some(h) = inner.keys.get(k) {
+                    h.latest().is_some()
+                } else if !inner.paged.is_empty() {
+                    inner
+                        .paged
+                        .get(k, self.cold.as_ref())?
+                        .is_some_and(|(_, h)| h.latest().is_some())
+                } else {
+                    false
+                };
+                if exists {
                     vec![k.clone()]
                 } else {
                     Vec::new()
                 }
             }
-            _ => inner
-                .keys
-                .range(kr.bounds())
-                .filter_map(|(k, h)| h.latest().map(|_| k.clone()))
-                .collect(),
+            _ => {
+                if inner.paged.is_empty() {
+                    inner
+                        .keys
+                        .range(kr.bounds())
+                        .filter_map(|(k, h)| h.latest().map(|_| k.clone()))
+                        .collect()
+                } else {
+                    let mut out = Vec::new();
+                    let mut iter = MergedPagedIter::new(
+                        &inner.keys,
+                        &inner.paged,
+                        kr.bounds(),
+                        self.cold.as_ref(),
+                        false,
+                    )?;
+                    while let Some((k, h)) = iter.next_entry()? {
+                        if h.latest().is_some() {
+                            out.push(k);
+                        }
+                    }
+                    out
+                }
+            }
         };
 
         let mut prev_kvs = Vec::new();
@@ -2022,6 +2694,7 @@ impl MvccStore {
 
     fn validate_txn_path(
         inner: &MvccInner,
+        cold: &dyn ColdBackend,
         t: &TxnCmd,
         path: &[bool],
         cursor: &mut usize,
@@ -2032,12 +2705,21 @@ impl MvccStore {
         for op in ops {
             match op {
                 TxnOp::Put(p) => {
-                    let exists = inner.keys.get(&p.key).and_then(|h| h.latest());
+                    let exists = if let Some(h) = inner.keys.get(&p.key) {
+                        h.latest().cloned()
+                    } else if !inner.paged.is_empty() {
+                        inner
+                            .paged
+                            .get(&p.key, cold)?
+                            .and_then(|(_, h)| h.latest().cloned())
+                    } else {
+                        None
+                    };
                     if (p.ignore_value || p.ignore_lease) && exists.is_none() {
                         return Err(MvccError::KeyNotFound);
                     }
                     let target_lease = if p.ignore_lease {
-                        exists.map_or(0, |e| e.lease)
+                        exists.as_ref().map_or(0, |e| e.lease)
                     } else {
                         p.lease
                     };
@@ -2046,7 +2728,7 @@ impl MvccStore {
                     }
                 }
                 TxnOp::Txn(nested) => {
-                    Self::validate_txn_path(inner, nested, path, cursor)?;
+                    Self::validate_txn_path(inner, cold, nested, path, cursor)?;
                 }
                 TxnOp::Range(_) | TxnOp::DeleteRange(_) => {}
             }
@@ -2054,6 +2736,7 @@ impl MvccStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_readonly_txn_with_path(
         inner: &MvccInner,
         cold: &dyn ColdBackend,
@@ -2062,6 +2745,7 @@ impl MvccStore {
         t: &TxnCmd,
         path: &[bool],
         cursor: &mut usize,
+        max_response_bytes: usize,
     ) -> Result<TxnOutput> {
         let succeeded = path[*cursor];
         *cursor += 1;
@@ -2070,12 +2754,26 @@ impl MvccStore {
         for op in ops {
             match op {
                 TxnOp::Range(r) => {
-                    let out = Self::range_with_inner(inner, cold, cur_rev, comp_rev, r)?;
+                    let out = Self::range_with_inner(
+                        inner,
+                        cold,
+                        cur_rev,
+                        comp_rev,
+                        r,
+                        max_response_bytes,
+                    )?;
                     responses.push(TxnOpResult::Range(out));
                 }
                 TxnOp::Txn(nested) => {
                     let out = Self::exec_readonly_txn_with_path(
-                        inner, cold, cur_rev, comp_rev, nested, path, cursor,
+                        inner,
+                        cold,
+                        cur_rev,
+                        comp_rev,
+                        nested,
+                        path,
+                        cursor,
+                        max_response_bytes,
                     )?;
                     responses.push(TxnOpResult::Txn(out));
                 }
@@ -2115,8 +2813,14 @@ impl MvccStore {
             match op {
                 TxnOp::Range(r) => {
                     let eff_rev = rev_slot.unwrap_or(cur_rev);
-                    let out =
-                        Self::range_with_inner(inner, self.cold.as_ref(), eff_rev, comp_rev, r)?;
+                    let out = Self::range_with_inner(
+                        inner,
+                        self.cold.as_ref(),
+                        eff_rev,
+                        comp_rev,
+                        r,
+                        self.max_range_response_bytes,
+                    )?;
                     responses.push(TxnOpResult::Range(out));
                 }
                 TxnOp::Put(p) => {
@@ -2199,16 +2903,38 @@ impl MvccStore {
         };
 
         if c.range_end.is_empty() {
-            let kv = inner.keys.get(&c.key).and_then(|h| h.latest());
-            eval_single(kv)
+            let kv = if let Some(h) = inner.keys.get(&c.key) {
+                h.latest().cloned()
+            } else if !inner.paged.is_empty() {
+                inner
+                    .paged
+                    .get(&c.key, cold)?
+                    .and_then(|(_, h)| h.latest().cloned())
+            } else {
+                None
+            };
+            eval_single(kv.as_ref())
         } else {
             let kr = KeyRange::from_etcd(c.key.clone(), c.range_end.clone());
             let mut found_any = false;
-            for (_k, h) in inner.keys.range(kr.bounds()) {
-                if let Some(kv) = h.latest() {
-                    found_any = true;
-                    if !eval_single(Some(kv))? {
-                        return Ok(false);
+            if inner.paged.is_empty() {
+                for (_k, h) in inner.keys.range(kr.bounds()) {
+                    if let Some(kv) = h.latest() {
+                        found_any = true;
+                        if !eval_single(Some(kv))? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            } else {
+                let mut iter =
+                    MergedPagedIter::new(&inner.keys, &inner.paged, kr.bounds(), cold, true)?;
+                while let Some((_k, h)) = iter.next_entry()? {
+                    if let Some(kv) = h.latest() {
+                        found_any = true;
+                        if !eval_single(Some(kv))? {
+                            return Ok(false);
+                        }
                     }
                 }
             }
@@ -2236,7 +2962,14 @@ impl MvccStore {
                 if !range.contains(&r.key) {
                     continue;
                 }
-                let prev_kv = match inner.keys.get(&r.key) {
+                let hist_opt: Option<KeyHistory> = match inner.keys.get(&r.key) {
+                    Some(h) => Some(h.clone()),
+                    None if !inner.paged.is_empty() => {
+                        inner.paged.get(&r.key, self.cold.as_ref())?.map(|(_, h)| h)
+                    }
+                    None => None,
+                };
+                let prev_kv = match &hist_opt {
                     Some(h) => match h.at_revision(rev - 1, self.cold.as_ref())? {
                         Some(hv) => Some(hv.to_stored(&r.key, false, self.cold.as_ref())?),
                         None => None,
@@ -2244,7 +2977,7 @@ impl MvccStore {
                     None => None,
                 };
                 let kv = match r.kind {
-                    EventKind::Put => match inner.keys.get(&r.key) {
+                    EventKind::Put => match &hist_opt {
                         Some(h) => match h.at_revision(rev, self.cold.as_ref())? {
                             Some(hv) => hv.to_stored(&r.key, false, self.cold.as_ref())?,
                             None => StoredKv {
@@ -2341,7 +3074,14 @@ impl MvccStore {
                 if !range.contains(&r.key) {
                     continue;
                 }
-                let prev_kv = match inner.keys.get(&r.key) {
+                let hist_opt: Option<KeyHistory> = match inner.keys.get(&r.key) {
+                    Some(h) => Some(h.clone()),
+                    None if !inner.paged.is_empty() => {
+                        inner.paged.get(&r.key, self.cold.as_ref())?.map(|(_, h)| h)
+                    }
+                    None => None,
+                };
+                let prev_kv = match &hist_opt {
                     Some(h) => match h.at_revision(rev - 1, self.cold.as_ref())? {
                         Some(hv) => Some(hv.to_stored(&r.key, false, self.cold.as_ref())?),
                         None => None,
@@ -2349,7 +3089,7 @@ impl MvccStore {
                     None => None,
                 };
                 let kv = match r.kind {
-                    EventKind::Put => match inner.keys.get(&r.key) {
+                    EventKind::Put => match &hist_opt {
                         Some(h) => match h.at_revision(rev, self.cold.as_ref())? {
                             Some(hv) => hv.to_stored(&r.key, false, self.cold.as_ref())?,
                             None => StoredKv {
@@ -2466,32 +3206,86 @@ impl MvccStore {
             return Err(MvccError::Compacted(comp_rev));
         }
         let mut hasher = crc32fast::Hasher::new();
-        for (k, hist) in &inner.keys {
-            if let Some(kv) = hist.at_revision(target_rev, self.cold.as_ref())? {
-                let val = kv.value.resolve(self.cold.as_ref())?;
-                hasher.update(&(k.len() as u32).to_le_bytes());
-                hasher.update(k);
-                hasher.update(&(val.len() as u32).to_le_bytes());
-                hasher.update(&val);
-                hasher.update(&kv.create_revision.to_le_bytes());
-                hasher.update(&kv.mod_revision.to_le_bytes());
-                hasher.update(&kv.version.to_le_bytes());
-                hasher.update(&kv.lease.to_le_bytes());
+        if inner.paged.is_empty() {
+            for (k, hist) in &inner.keys {
+                if let Some(kv) = hist.at_revision(target_rev, self.cold.as_ref())? {
+                    let val = kv.value.resolve(self.cold.as_ref())?;
+                    hasher.update(&(k.len() as u32).to_le_bytes());
+                    hasher.update(k);
+                    hasher.update(&(val.len() as u32).to_le_bytes());
+                    hasher.update(&val);
+                    hasher.update(&kv.create_revision.to_le_bytes());
+                    hasher.update(&kv.mod_revision.to_le_bytes());
+                    hasher.update(&kv.version.to_le_bytes());
+                    hasher.update(&kv.lease.to_le_bytes());
+                }
+            }
+        } else {
+            let mut iter = MergedPagedIter::new(
+                &inner.keys,
+                &inner.paged,
+                (Bound::Unbounded, Bound::Unbounded),
+                self.cold.as_ref(),
+                false,
+            )?;
+            while let Some((k, hist)) = iter.next_entry()? {
+                if let Some(kv) = hist.at_revision(target_rev, self.cold.as_ref())? {
+                    let val = kv.value.resolve_uncached(self.cold.as_ref())?;
+                    hasher.update(&(k.len() as u32).to_le_bytes());
+                    hasher.update(&k);
+                    hasher.update(&(val.len() as u32).to_le_bytes());
+                    hasher.update(&val);
+                    hasher.update(&kv.create_revision.to_le_bytes());
+                    hasher.update(&kv.mod_revision.to_le_bytes());
+                    hasher.update(&kv.version.to_le_bytes());
+                    hasher.update(&kv.lease.to_le_bytes());
+                }
             }
         }
         Ok((hasher.finalize(), cur_rev, comp_rev))
     }
 
-    /// Captures a **non-blocking local full snapshot** referencing immutable `ColdBackend`
-    /// segments by compact 12-byte `ColdPtr`s (typically < 500 KB even with 650k cold versions!).
-    /// Acquires `inner.read()` only in micro-batches of 256 keys so `apply_batch()` is never stalled.
+    /// Captures a **non-blocking local full snapshot (`MVC3`)** into a `Bytes` buffer by
+    /// streaming through [`Self::stream_local_full`].
     pub fn snapshot_local_full(&self) -> Result<CapturedLocalSnapshot> {
-        let _guard = self.enter_snapshot_pin();
-        let (snap_rev, comp_rev, leases, alarms, auth_snap, rev_blocks, rev_events) = {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let (rev, referenced_cold_segs) = self.stream_local_full(&mut buf)?;
+        Ok(CapturedLocalSnapshot {
+            data: Bytes::from(buf),
+            referenced_cold_segs,
+            rev,
+        })
+    }
+
+    /// Pins an exact point-in-time MVCC snapshot synchronously on the Raft apply thread
+    /// (typically < 10 µs) BEFORE spawning an async streaming snapshot writer on another thread.
+    pub fn begin_snapshot(
+        self: &Arc<Self>,
+        clear_dirty: bool,
+        capture_dirty: bool,
+    ) -> SnapshotPointInTime {
+        let prev_active = self.active_snapshots.fetch_add(1, Ordering::AcqRel);
+        let (
+            snap_rev,
+            comp_rev,
+            logical_bytes,
+            paged_runs,
+            leases,
+            alarms,
+            auth_snap,
+            rev_blocks,
+            rev_events,
+        ) = {
             let inner = self.inner.read();
             let rev = self.current_rev.load(Ordering::Acquire);
-            self.snapshot_pin_rev.store(rev, Ordering::Release);
+            if prev_active == 0 {
+                self.snapshot_pin_rev.store(rev, Ordering::Release);
+            } else {
+                self.snapshot_pin_rev.fetch_min(rev, Ordering::AcqRel);
+            }
             let comp = self.compacted_rev.load(Ordering::Acquire);
+            let logical = inner.logical_bytes as u64;
+            let pruns = inner.paged.runs.clone();
             let leases = snapshot_leases_vec(&inner.leases);
             let alarms: Vec<AlarmMember> = inner.alarms.iter().copied().collect();
             let auth_snap = inner.auth.clone();
@@ -2507,19 +3301,147 @@ impl MvccStore {
                 .filter(|(r, _)| *r <= rev)
                 .cloned()
                 .collect();
-            (rev, comp, leases, alarms, auth_snap, rbs, revs)
+            (
+                rev, comp, logical, pruns, leases, alarms, auth_snap, rbs, revs,
+            )
         };
-        // Clear dirty set for upcoming delta snapshots.
+        let dirty_keys = if capture_dirty {
+            self.dirty_since_snap.lock().drain().collect()
+        } else {
+            if clear_dirty {
+                self.dirty_since_snap.lock().clear();
+            }
+            Vec::new()
+        };
+        SnapshotPointInTime {
+            store: Arc::clone(self),
+            snap_rev,
+            comp_rev,
+            logical_bytes,
+            paged_runs,
+            leases,
+            alarms,
+            auth_snap,
+            rev_blocks,
+            rev_events,
+            dirty_keys,
+        }
+    }
+
+    /// Streams a **non-blocking local full snapshot (`MVC3`)** from a pre-pinned
+    /// [`SnapshotPointInTime`] directly to `w` using O(64 KiB) RAM.
+    pub fn stream_local_full_pinned<W: Write>(
+        &self,
+        pit: SnapshotPointInTime,
+        w: &mut W,
+    ) -> Result<(i64, FxHashSet<u32>)> {
+        let res = self.write_local_full_inner(
+            pit.snap_rev,
+            pit.comp_rev,
+            pit.logical_bytes,
+            &pit.paged_runs,
+            &pit.leases,
+            &pit.alarms,
+            &pit.auth_snap,
+            &pit.rev_blocks,
+            &pit.rev_events,
+            w,
+        );
+        drop(pit);
+        res
+    }
+
+    /// Streams a **non-blocking local full snapshot (`MVC3`)** directly to `w` using O(64 KiB)
+    /// RAM regardless of database size. Includes `PagedIndex` SST run metadata + sentinel-framed
+    /// `inner.keys` + leases/alarms/revlog/auth.
+    pub fn stream_local_full<W: Write>(&self, w: &mut W) -> Result<(i64, FxHashSet<u32>)> {
+        let _guard = self.enter_snapshot_pin();
+        let (
+            snap_rev,
+            comp_rev,
+            logical_bytes,
+            paged_runs,
+            leases,
+            alarms,
+            auth_snap,
+            rev_blocks,
+            rev_events,
+        ) = {
+            let inner = self.inner.read();
+            let rev = self.current_rev.load(Ordering::Acquire);
+            self.pin_rev_min(rev);
+            let comp = self.compacted_rev.load(Ordering::Acquire);
+            let logical = inner.logical_bytes as u64;
+            let pruns = inner.paged.runs.clone();
+            let leases = snapshot_leases_vec(&inner.leases);
+            let alarms: Vec<AlarmMember> = inner.alarms.iter().copied().collect();
+            let auth_snap = inner.auth.clone();
+            let rbs: Vec<RevBlockMeta> = inner
+                .rev_blocks
+                .iter()
+                .filter(|b| b.max_rev <= rev)
+                .cloned()
+                .collect();
+            let revs: Vec<(i64, SmallVec<[RevEventRef; 1]>)> = inner
+                .rev_events
+                .iter()
+                .filter(|(r, _)| *r <= rev)
+                .cloned()
+                .collect();
+            (
+                rev, comp, logical, pruns, leases, alarms, auth_snap, rbs, revs,
+            )
+        };
         self.dirty_since_snap.lock().clear();
+        self.write_local_full_inner(
+            snap_rev,
+            comp_rev,
+            logical_bytes,
+            &paged_runs,
+            &leases,
+            &alarms,
+            &auth_snap,
+            &rev_blocks,
+            &rev_events,
+            w,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_local_full_inner<W: Write>(
+        &self,
+        snap_rev: i64,
+        comp_rev: i64,
+        logical_bytes: u64,
+        paged_runs: &[PagedRun],
+        leases: &[(i64, i64, Vec<Bytes>)],
+        alarms: &[AlarmMember],
+        auth_snap: &AuthState,
+        rev_blocks: &[RevBlockMeta],
+        rev_events: &[(i64, SmallVec<[RevEventRef; 1]>)],
+        w: &mut W,
+    ) -> Result<(i64, FxHashSet<u32>)> {
+        // Ensure every referenced cold segment is durably synced BEFORE snapshot commit!
+        self.cold
+            .sync()
+            .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
 
         let mut referenced_segs = FxHashSet::default();
-        for rb in &rev_blocks {
+        for rb in rev_blocks {
             referenced_segs.insert(rb.ptr.seg_id);
         }
+        for run in paged_runs {
+            run.collect_referenced_segs(&mut referenced_segs);
+        }
 
-        // Micro-batch scan of `inner.keys` (256 keys per lock grab, < 30µs each!).
-        let mut serialized_keys = BytesMut::with_capacity(64 * 1024);
-        let mut key_count = 0u32;
+        w_raw(w, &SNAP_MAGIC_LOCAL_FULL_V3)?;
+        w_i64(w, snap_rev)?;
+        w_i64(w, comp_rev)?;
+        w_u64(w, logical_bytes)?;
+        write_paged_runs(paged_runs, w)?;
+
+        // Micro-batch streaming scan of `inner.keys` (256 keys per lock grab, reused 16 KiB scratch!).
+        let mut scratch = BytesMut::with_capacity(16 * 1024);
         let mut cursor: Option<Bytes> = None;
 
         loop {
@@ -2540,8 +3462,11 @@ impl MvccStore {
                 break;
             }
             cursor = chunk.last().map(|(k, _)| k.clone());
+            scratch.clear();
             for (k, hist) in chunk {
-                let Some((chunks_at, hot_at)) = filter_history_at_rev(&hist, snap_rev) else {
+                let Some((chunks_at, hot_at)) =
+                    filter_history_at_rev(&hist, snap_rev, self.cold.as_ref())?
+                else {
                     continue;
                 };
                 for c in &chunks_at {
@@ -2557,33 +3482,44 @@ impl MvccStore {
                         }
                     }
                 }
-                encode_local_key_history(&k, &chunks_at, &hot_at, &mut serialized_keys);
-                key_count += 1;
+                scratch.put_u8(1); // key follows
+                encode_local_key_history(&k, &chunks_at, &hot_at, &mut scratch);
+            }
+            if !scratch.is_empty() {
+                w_raw(w, &scratch)?;
             }
         }
+        w_u8(w, 0)?; // sentinel: end of mem_keys
 
-        // Ensure every referenced cold segment is durably synced BEFORE snapshot commit!
-        self.cold
-            .sync()
-            .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
-
-        let mut buf = BytesMut::with_capacity(serialized_keys.len() + 4096);
-        buf.put_slice(&SNAP_MAGIC_LOCAL_FULL);
-        buf.put_i64_le(snap_rev);
-        buf.put_i64_le(comp_rev);
-        buf.put_u32_le(key_count);
-        buf.put_slice(&serialized_keys);
-        encode_leases_alarms_revlog(&leases, &alarms, &rev_blocks, &rev_events, &mut buf);
+        scratch.clear();
+        encode_leases_alarms_revlog(leases, alarms, rev_blocks, rev_events, &mut scratch);
         if auth_snap.is_non_default() {
-            auth_snap.encode_snapshot(&mut buf);
+            auth_snap.encode_snapshot(&mut scratch);
         }
+        w_raw(w, &scratch)?;
 
         self.force_full_snapshot.store(false, Ordering::Release);
-        Ok(CapturedLocalSnapshot {
-            data: buf.freeze(),
-            referenced_cold_segs: referenced_segs,
-            rev: snap_rev,
-        })
+        Ok((snap_rev, referenced_segs))
+    }
+
+    /// Captures a **non-blocking incremental local delta snapshot** from a pre-pinned
+    /// [`SnapshotPointInTime`] so the captured revision matches `snap_idx` 1-to-1!
+    pub fn snapshot_local_delta_pinned(
+        &self,
+        pit: SnapshotPointInTime,
+    ) -> Result<CapturedLocalSnapshot> {
+        let res = self.build_local_delta_inner(
+            &pit.dirty_keys,
+            pit.snap_rev,
+            pit.comp_rev,
+            &pit.leases,
+            &pit.alarms,
+            &pit.auth_snap,
+            &pit.rev_blocks,
+            &pit.rev_events,
+        );
+        drop(pit);
+        res
     }
 
     /// Captures a **non-blocking incremental local delta snapshot** containing ONLY keys
@@ -2597,7 +3533,7 @@ impl MvccStore {
         let (snap_rev, comp_rev, leases, alarms, auth_snap, rev_blocks, rev_events) = {
             let inner = self.inner.read();
             let rev = self.current_rev.load(Ordering::Acquire);
-            self.snapshot_pin_rev.store(rev, Ordering::Release);
+            self.pin_rev_min(rev);
             let comp = self.compacted_rev.load(Ordering::Acquire);
             let leases = snapshot_leases_vec(&inner.leases);
             let alarms: Vec<AlarmMember> = inner.alarms.iter().copied().collect();
@@ -2616,9 +3552,32 @@ impl MvccStore {
                 .collect();
             (rev, comp, leases, alarms, auth_snap, rbs, revs)
         };
+        self.build_local_delta_inner(
+            &dirty_keys,
+            snap_rev,
+            comp_rev,
+            &leases,
+            &alarms,
+            &auth_snap,
+            &rev_blocks,
+            &rev_events,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_local_delta_inner(
+        &self,
+        dirty_keys: &[Bytes],
+        snap_rev: i64,
+        comp_rev: i64,
+        leases: &[(i64, i64, Vec<Bytes>)],
+        alarms: &[AlarmMember],
+        auth_snap: &AuthState,
+        rev_blocks: &[RevBlockMeta],
+        rev_events: &[(i64, SmallVec<[RevEventRef; 1]>)],
+    ) -> Result<CapturedLocalSnapshot> {
         let mut referenced_segs = self.pinned_snapshot_segs.read().clone();
-        for rb in &rev_blocks {
+        for rb in rev_blocks {
             referenced_segs.insert(rb.ptr.seg_id);
         }
 
@@ -2628,13 +3587,25 @@ impl MvccStore {
         for batch in dirty_keys.chunks(SNAP_MICRO_BATCH_KEYS) {
             let fetched: Vec<(Bytes, Option<KeyHistory>)> = {
                 let inner = self.inner.read();
-                batch
-                    .iter()
-                    .map(|k| (k.clone(), inner.keys.get(k).cloned()))
-                    .collect()
+                let mut out = Vec::with_capacity(batch.len());
+                for k in batch {
+                    let h = if let Some(mh) = inner.keys.get(k) {
+                        Some(mh.clone())
+                    } else if !inner.paged.is_empty() {
+                        inner.paged.get(k, self.cold.as_ref())?.map(|(_, ph)| ph)
+                    } else {
+                        None
+                    };
+                    out.push((k.clone(), h));
+                }
+                out
             };
             for (k, hist_opt) in fetched {
-                match hist_opt.and_then(|h| filter_history_at_rev(&h, snap_rev)) {
+                let filtered = match hist_opt {
+                    Some(h) => filter_history_at_rev(&h, snap_rev, self.cold.as_ref())?,
+                    None => None,
+                };
+                match filtered {
                     Some((chunks_at, hot_at)) => {
                         for c in &chunks_at {
                             referenced_segs.insert(c.ptr.seg_id);
@@ -2672,7 +3643,7 @@ impl MvccStore {
         buf.put_i64_le(comp_rev);
         buf.put_u32_le(entry_count);
         buf.put_slice(&serialized);
-        encode_leases_alarms_revlog(&leases, &alarms, &rev_blocks, &rev_events, &mut buf);
+        encode_leases_alarms_revlog(leases, alarms, rev_blocks, rev_events, &mut buf);
         if auth_snap.is_non_default() {
             auth_snap.encode_snapshot(&mut buf);
         }
@@ -2684,39 +3655,96 @@ impl MvccStore {
         })
     }
 
-    /// Produces a deterministic **portable self-contained** binary snapshot of the entire
-    /// MVCC + Lease + Alarm state (inlining cold values & chunks for remote `InstallSnapshotReq`,
-    /// `Maintenance.Snapshot`, and DST). Uses non-blocking micro-batch reads.
-    pub fn snapshot_bytes(&self) -> Bytes {
+    /// Streams a deterministic **portable self-contained (`MVCS`)** snapshot from a pre-pinned
+    /// [`SnapshotPointInTime`] so streaming Raft `InstallSnapshot` exports the exact state at
+    /// `snap_idx` even while the Leader keeps applying new commits concurrently!
+    pub fn stream_portable_snapshot_pinned<W: Write>(
+        &self,
+        pit: SnapshotPointInTime,
+        w: &mut W,
+    ) -> Result<PortableSnapMeta> {
+        let res = self.write_portable_snapshot_inner(
+            pit.snap_rev,
+            pit.comp_rev,
+            &pit.leases,
+            &pit.alarms,
+            &pit.auth_snap,
+            w,
+        );
+        drop(pit);
+        res
+    }
+
+    /// Streams a deterministic **portable self-contained (`MVCS`)** snapshot of the entire
+    /// MVCC + Lease + Alarm + Auth state directly to `w` in O(64 KiB) RAM (resolving cold chunks
+    /// and large values via `read_uncached` one entry at a time without polluting caches or
+    /// building a full-DB `BytesMut`).
+    ///
+    /// Computes `PortableSnapMeta` (`revision`, `compact_revision`, live `key_count`, and
+    /// `kv_hash` matching `hash_kv(revision)`) in the same single streaming pass.
+    pub fn stream_portable_snapshot<W: Write>(&self, w: &mut W) -> Result<PortableSnapMeta> {
         let _guard = self.enter_snapshot_pin();
         let (snap_rev, comp_rev, leases, alarms, auth_snap) = {
             let inner = self.inner.read();
             let rev = self.current_rev.load(Ordering::Acquire);
-            self.snapshot_pin_rev.store(rev, Ordering::Release);
+            self.pin_rev_min(rev);
             let comp = self.compacted_rev.load(Ordering::Acquire);
             let leases = snapshot_leases_vec(&inner.leases);
             let alarms: Vec<AlarmMember> = inner.alarms.iter().copied().collect();
             let auth_snap = inner.auth.clone();
             (rev, comp, leases, alarms, auth_snap)
         };
+        self.write_portable_snapshot_inner(snap_rev, comp_rev, &leases, &alarms, &auth_snap, w)
+    }
 
-        let mut keys_buf = BytesMut::with_capacity(64 * 1024);
-        let mut key_count = 0u32;
+    fn write_portable_snapshot_inner<W: Write>(
+        &self,
+        snap_rev: i64,
+        comp_rev: i64,
+        leases: &[(i64, i64, Vec<Bytes>)],
+        alarms: &[AlarmMember],
+        auth_snap: &AuthState,
+        w: &mut W,
+    ) -> Result<PortableSnapMeta> {
+        w_raw(w, &SNAP_MAGIC_PORTABLE_STREAM)?;
+        w_i64(w, snap_rev)?;
+        w_i64(w, comp_rev)?;
+
+        let mut hasher = crc32fast::Hasher::new();
+        let mut live_key_count = 0u64;
         let mut cursor: Option<Bytes> = None;
 
         loop {
             let chunk: Vec<(Bytes, KeyHistory)> = {
                 let inner = self.inner.read();
-                let range_iter = match &cursor {
-                    None => inner.keys.range::<Bytes, _>(..),
-                    Some(last) => inner
-                        .keys
-                        .range((Bound::Excluded(last.clone()), Bound::Unbounded)),
+                let start = match &cursor {
+                    None => Bound::Unbounded,
+                    Some(last) => Bound::Excluded(last.clone()),
                 };
-                range_iter
-                    .take(SNAP_MICRO_BATCH_KEYS)
-                    .map(|(k, h)| (k.clone(), h.clone()))
-                    .collect()
+                if inner.paged.is_empty() {
+                    inner
+                        .keys
+                        .range((start, Bound::Unbounded))
+                        .take(SNAP_MICRO_BATCH_KEYS)
+                        .map(|(k, h)| (k.clone(), h.clone()))
+                        .collect()
+                } else {
+                    let mut iter = MergedPagedIter::new(
+                        &inner.keys,
+                        &inner.paged,
+                        (start, Bound::Unbounded),
+                        self.cold.as_ref(),
+                        false,
+                    )?;
+                    let mut out = Vec::with_capacity(SNAP_MICRO_BATCH_KEYS);
+                    while out.len() < SNAP_MICRO_BATCH_KEYS {
+                        match iter.next_entry()? {
+                            Some(item) => out.push(item),
+                            None => break,
+                        }
+                    }
+                    out
+                }
             };
             if chunk.is_empty() {
                 break;
@@ -2724,18 +3752,21 @@ impl MvccStore {
             cursor = chunk.last().map(|(k, _)| k.clone());
 
             for (k, hist) in chunk {
-                let Some((chunks_at, hot_at)) = filter_history_at_rev(&hist, snap_rev) else {
+                let Some((chunks_at, hot_at)) =
+                    filter_history_at_rev(&hist, snap_rev, self.cold.as_ref())?
+                else {
                     continue;
                 };
                 let mut all_entries = Vec::new();
                 for cm in &chunks_at {
-                    if let Ok(raw) = self.cold.read(cm.ptr) {
-                        if let Ok(decoded) = decode_history_chunk(&raw) {
-                            for e in decoded {
-                                if e.mod_revision() <= snap_rev {
-                                    all_entries.push(e);
-                                }
-                            }
+                    let raw = self
+                        .cold
+                        .read_uncached(cm.ptr)
+                        .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+                    let decoded = decode_history_chunk(&raw)?;
+                    for e in decoded {
+                        if e.mod_revision() <= snap_rev {
+                            all_entries.push(e);
                         }
                     }
                 }
@@ -2743,43 +3774,65 @@ impl MvccStore {
                 if all_entries.is_empty() {
                     continue;
                 }
-                keys_buf.put_u32_le(k.len() as u32);
-                keys_buf.put_slice(&k);
-                keys_buf.put_u32_le(all_entries.len() as u32);
-                for e in &all_entries {
+
+                w_u8(w, 1)?; // key follows
+                w_bytes(w, &k)?;
+                w_u32(w, all_entries.len() as u32)?;
+                let last_idx = all_entries.len() - 1;
+                for (i, e) in all_entries.iter().enumerate() {
                     match e {
                         HistoryEntry::Put(kv) => {
-                            let val = kv.value.resolve(self.cold.as_ref()).unwrap_or_default();
-                            keys_buf.put_u8(1);
-                            keys_buf.put_u32_le(val.len() as u32);
-                            keys_buf.put_slice(&val);
-                            keys_buf.put_i64_le(kv.create_revision);
-                            keys_buf.put_i64_le(kv.mod_revision);
-                            keys_buf.put_i64_le(kv.version);
-                            keys_buf.put_i64_le(kv.lease);
+                            let val = kv.value.resolve_uncached(self.cold.as_ref())?;
+                            w_u8(w, 1)?;
+                            w_bytes(w, &val)?;
+                            w_i64(w, kv.create_revision)?;
+                            w_i64(w, kv.mod_revision)?;
+                            w_i64(w, kv.version)?;
+                            w_i64(w, kv.lease)?;
+                            if i == last_idx {
+                                live_key_count += 1;
+                                hasher.update(&(k.len() as u32).to_le_bytes());
+                                hasher.update(&k);
+                                hasher.update(&(val.len() as u32).to_le_bytes());
+                                hasher.update(&val);
+                                hasher.update(&kv.create_revision.to_le_bytes());
+                                hasher.update(&kv.mod_revision.to_le_bytes());
+                                hasher.update(&kv.version.to_le_bytes());
+                                hasher.update(&kv.lease.to_le_bytes());
+                            }
                         }
                         HistoryEntry::Delete { mod_revision } => {
-                            keys_buf.put_u8(2);
-                            keys_buf.put_i64_le(*mod_revision);
+                            w_u8(w, 2)?;
+                            w_i64(w, *mod_revision)?;
                         }
                     }
                 }
-                key_count += 1;
             }
         }
+        w_u8(w, 0)?; // sentinel: end of keys
 
-        let mut buf = BytesMut::with_capacity(keys_buf.len() + 1024);
-        buf.put_slice(&SNAP_MAGIC_PORTABLE);
-        buf.put_i64_le(snap_rev);
-        buf.put_i64_le(comp_rev);
-        buf.put_u32_le(key_count);
-        buf.put_slice(&keys_buf);
-        encode_leases(&leases, &mut buf);
-        encode_alarms(&alarms, &mut buf);
+        let mut tail = BytesMut::with_capacity(1024);
+        encode_leases(leases, &mut tail);
+        encode_alarms(alarms, &mut tail);
         if auth_snap.is_non_default() {
-            auth_snap.encode_snapshot(&mut buf);
+            auth_snap.encode_snapshot(&mut tail);
         }
-        buf.freeze()
+        w_raw(w, &tail)?;
+
+        Ok(PortableSnapMeta {
+            revision: snap_rev,
+            compact_revision: comp_rev,
+            key_count: live_key_count,
+            kv_hash: hasher.finalize(),
+        })
+    }
+
+    /// Produces a deterministic **portable self-contained** binary snapshot of the entire
+    /// MVCC + Lease + Alarm state (convenience wrapper over [`Self::stream_portable_snapshot`]).
+    pub fn snapshot_bytes(&self) -> Bytes {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let _ = self.stream_portable_snapshot(&mut buf);
+        Bytes::from(buf)
     }
 
     /// Builds a self-contained portable `MVCP` snapshot payload directly from an external
@@ -2896,52 +3949,97 @@ impl MvccStore {
         Ok((buf.freeze(), hasher.finalize()))
     }
 
-    /// Restores MVCC + Lease + Alarm state from either a portable (`MVCP`/`MVCC`) or local
-    /// full (`MVC2`) snapshot.
+    /// Restores MVCC + Lease + Alarm + Auth state from an in-memory snapshot slice
+    /// (`MVCC`, `MVCP`, `MVCS`, `MVC2`, or `MVC3`).
     pub fn restore_snapshot(&self, raw: &[u8]) -> Result<()> {
-        if raw.len() < 24 {
-            return Err(MvccError::InvalidSnapshot("snapshot too short".into()));
-        }
-        let magic = &raw[0..4];
+        let mut cursor = Cursor::new(raw);
+        self.restore_snapshot_reader(&mut cursor)
+    }
+
+    /// Streams and restores MVCC + Lease + Alarm + Auth state from any `Read` source
+    /// (`MVCC`, `MVCP`, `MVCS`, `MVC2`, or `MVC3`) in bounded RAM — automatically spilling
+    /// values and flushing `inner.keys` into `PagedIndex` mid-restore when the snapshot
+    /// exceeds the node's adaptive memory budget.
+    pub fn restore_snapshot_reader<R: Read>(&self, r: &mut R) -> Result<()> {
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)
+            .map_err(|e| MvccError::InvalidSnapshot(format!("snapshot too short: {e}")))?;
+
         if magic == SNAP_MAGIC_LOCAL_FULL {
-            return self.restore_local_full(raw);
+            return self.restore_local_full_reader(r, false);
         }
-        let has_alarms = if magic == SNAP_MAGIC_PORTABLE {
-            true
+        if magic == SNAP_MAGIC_LOCAL_FULL_V3 {
+            return self.restore_local_full_reader(r, true);
+        }
+        let (has_alarms, sentinel_framed) = if magic == SNAP_MAGIC_PORTABLE_STREAM {
+            (true, true)
+        } else if magic == SNAP_MAGIC_PORTABLE {
+            (true, false)
         } else if magic == SNAP_MAGIC_V1 {
-            false
+            (false, false)
         } else {
             return Err(MvccError::InvalidSnapshot("bad magic".into()));
         };
 
-        self.cold
-            .clear()
-            .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+        // Crash-atomic invariant: NEVER call `self.cold.clear()` here! Old on-disk local
+        // snapshots may still reference existing cold segments until the caller atomically
+        // commits a fresh local V3 snapshot and calls `set_pinned_snapshot_segs(...)`, which
+        // triggers deferred `gc_cold_segments()` via `pending_gc`.
+        let cur_rev = r_i64(r)?;
+        let comp_rev = r_i64(r)?;
+        let fixed_key_count = if sentinel_framed {
+            None
+        } else {
+            Some(r_u32(r)? as usize)
+        };
 
-        let mut pos = 4usize;
-        let cur_rev = snap_i64(raw, &mut pos)?;
-        let comp_rev = snap_i64(raw, &mut pos)?;
-        let key_count = snap_u32(raw, &mut pos)? as usize;
-
-        let mut new_inner = MvccInner::default();
+        let mut new_inner = MvccInner::new_with_cfg(&self.cfg);
         let mut new_points: Vec<FxHashMap<Bytes, HotPointEntry>> =
             (0..NUM_SHARDS).map(|_| FxHashMap::default()).collect();
+        let mut new_point_bytes = 0usize;
+        let mut new_point_complete = true;
+        let soft_thresh = self.soft_pressure_threshold_bytes();
+        let flush_thresh = self.paged_flush_threshold_bytes();
 
-        for _ in 0..key_count {
-            let key = snap_bytes(raw, &mut pos)?;
-            let entry_count = snap_u32(raw, &mut pos)? as usize;
+        let mut idx_read = 0usize;
+        loop {
+            if let Some(limit) = fixed_key_count {
+                if idx_read >= limit {
+                    break;
+                }
+            } else {
+                let tag = r_u8(r)?;
+                if tag == 0 {
+                    break;
+                }
+                if tag != 1 {
+                    return Err(MvccError::InvalidSnapshot(format!(
+                        "unknown MVCS key tag {tag}"
+                    )));
+                }
+            }
+            idx_read += 1;
+
+            let key = r_bytes(r)?;
+            let entry_count = r_u32(r)? as usize;
             let mut hist = KeyHistory::default();
             new_inner.hot_ram_bytes += key.len() + 64;
+            let spill_all_vals = new_inner.hot_ram_bytes + new_point_bytes >= soft_thresh;
+            let eff_val_thresh = if spill_all_vals {
+                0
+            } else {
+                self.cfg.large_value_threshold
+            };
+
             for _ in 0..entry_count {
-                let kind = snap_u8(raw, &mut pos)?;
-                match kind {
+                match r_u8(r)? {
                     1 => {
-                        let val_raw = snap_bytes(raw, &mut pos)?;
-                        let create_revision = snap_i64(raw, &mut pos)?;
-                        let mod_revision = snap_i64(raw, &mut pos)?;
-                        let version = snap_i64(raw, &mut pos)?;
-                        let lease = snap_i64(raw, &mut pos)?;
-                        let value = if val_raw.len() > self.cfg.large_value_threshold {
+                        let val_raw = r_bytes(r)?;
+                        let create_revision = r_i64(r)?;
+                        let mod_revision = r_i64(r)?;
+                        let version = r_i64(r)?;
+                        let lease = r_i64(r)?;
+                        let value = if !val_raw.is_empty() && val_raw.len() > eff_val_thresh {
                             let ptr = self
                                 .cold
                                 .append(&val_raw)
@@ -2965,7 +4063,7 @@ impl MvccStore {
                         hist.hot.push(HistoryEntry::Put(hv));
                     }
                     2 => {
-                        let mod_revision = snap_i64(raw, &mut pos)?;
+                        let mod_revision = r_i64(r)?;
                         new_inner.logical_bytes += 16;
                         new_inner.hot_ram_bytes += 16;
                         hist.hot.push(HistoryEntry::Delete { mod_revision });
@@ -2981,18 +4079,39 @@ impl MvccStore {
                 new_inner.hot_ram_bytes = new_inner.hot_ram_bytes.saturating_sub(spilled);
             }
             if let Some(latest) = hist.latest() {
-                let idx = Self::shard_index(&key);
-                new_points[idx].insert(key.clone(), HotPointEntry::from_hist(&key, latest));
+                let entry = HotPointEntry::from_hist(&key, latest);
+                let sz = entry.approx_bytes();
+                if new_point_bytes + sz <= self.point_cache_max_bytes {
+                    new_point_bytes += sz;
+                    new_points[Self::shard_index(&key)].insert(key.clone(), entry);
+                } else {
+                    new_point_complete = false;
+                }
             }
             new_inner.keys.insert(key, hist);
+
+            // Spill to Hybrid `PagedIndex` mid-restore so restoring a DB >> RAM never OOMs!
+            if new_inner.hot_ram_bytes + new_point_bytes >= flush_thresh
+                && new_inner.keys.len() >= 128
+            {
+                let (freed, added) = new_inner
+                    .paged
+                    .flush_mem_map(&mut new_inner.keys, self.cold.as_ref())?;
+                new_inner.hot_ram_bytes = new_inner.hot_ram_bytes.saturating_sub(freed) + added;
+                self.paged_flushes_total.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
-        new_inner.leases = decode_leases(raw, &mut pos)?;
-        if has_alarms && pos < raw.len() {
-            new_inner.alarms = decode_alarms(raw, &mut pos)?;
+        new_inner.leases = r_leases(r)?;
+        let mut tail = Vec::new();
+        r.read_to_end(&mut tail)
+            .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))?;
+        let mut pos = 0usize;
+        if has_alarms && pos < tail.len() {
+            new_inner.alarms = decode_alarms(&tail, &mut pos)?;
         }
-        if pos + 4 <= raw.len() && raw[pos..pos + 4] == AUTH_SNAP_MAGIC {
-            new_inner.auth = AuthState::decode_snapshot(raw, &mut pos)?;
+        if pos + 4 <= tail.len() && tail[pos..pos + 4] == AUTH_SNAP_MAGIC {
+            new_inner.auth = AuthState::decode_snapshot(&tail, &mut pos)?;
         }
         let has_nospace = new_inner
             .alarms
@@ -3005,6 +4124,7 @@ impl MvccStore {
         for hist in new_inner.keys.values() {
             hist.collect_referenced_segs(&mut pinned);
         }
+        new_inner.paged.collect_referenced_segs(&mut pinned);
 
         let mut inner = self.inner.write();
         self.apply_seq.fetch_add(1, Ordering::Release);
@@ -3012,41 +4132,102 @@ impl MvccStore {
         for (i, map) in new_points.into_iter().enumerate() {
             *self.point_shards[i].write() = map;
         }
+        self.point_cache_bytes
+            .store(new_point_bytes, Ordering::Release);
+        self.point_cache_complete
+            .store(new_point_complete, Ordering::Release);
         self.current_rev.store(cur_rev, Ordering::Release);
         self.compacted_rev.store(comp_rev, Ordering::Release);
         self.has_nospace_alarm.store(has_nospace, Ordering::Release);
         self.auth_enabled.store(auth_enabled, Ordering::Release);
         self.force_full_snapshot.store(true, Ordering::Release);
+        self.pending_gc.store(true, Ordering::Release);
         self.dirty_since_snap.lock().clear();
-        *self.pinned_snapshot_segs.write() = pinned;
+        // Union old snapshot pins with newly written cold segments so a crash before the caller
+        // persists the new local snapshot can STILL recover cleanly from the prior local snapshot!
+        {
+            let mut prev = self.pinned_snapshot_segs.write();
+            prev.extend(pinned);
+        }
         self.apply_seq.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
-    fn restore_local_full(&self, raw: &[u8]) -> Result<()> {
-        let mut pos = 4usize;
-        let cur_rev = snap_i64(raw, &mut pos)?;
-        let comp_rev = snap_i64(raw, &mut pos)?;
-        let key_count = snap_u32(raw, &mut pos)? as usize;
+    fn restore_local_full_reader<R: Read>(&self, r: &mut R, is_v3: bool) -> Result<()> {
+        let cur_rev = r_i64(r)?;
+        let comp_rev = r_i64(r)?;
 
-        let mut new_inner = MvccInner::default();
+        let mut new_inner = MvccInner::new_with_cfg(&self.cfg);
         let mut new_points: Vec<FxHashMap<Bytes, HotPointEntry>> =
             (0..NUM_SHARDS).map(|_| FxHashMap::default()).collect();
+        let mut new_point_bytes = 0usize;
+        let mut new_point_complete = true;
         let mut pinned = FxHashSet::default();
 
-        for _ in 0..key_count {
-            let (key, hist, log_b, ram_b) = decode_local_key_history(raw, &mut pos)?;
-            hist.collect_referenced_segs(&mut pinned);
-            new_inner.logical_bytes += log_b;
-            new_inner.hot_ram_bytes += ram_b + key.len() + 64;
-            if let Some(latest) = hist.latest() {
-                let idx = Self::shard_index(&key);
-                new_points[idx].insert(key.clone(), HotPointEntry::from_hist(&key, latest));
+        if is_v3 {
+            let saved_logical_bytes = r_u64(r)? as usize;
+            let (runs, _paged_logical) = read_paged_runs(r)?;
+            if !runs.is_empty() {
+                new_point_complete = false;
             }
-            new_inner.keys.insert(key, hist);
+            new_inner.paged.runs = runs;
+            new_inner.paged.recompute_meta_ram();
+            new_inner.paged.collect_referenced_segs(&mut pinned);
+            new_inner.hot_ram_bytes += new_inner.paged.total_meta_ram_bytes;
+
+            loop {
+                let tag = r_u8(r)?;
+                if tag == 0 {
+                    break;
+                }
+                if tag != 1 {
+                    return Err(MvccError::InvalidSnapshot(format!(
+                        "unknown MVC3 key tag {tag}"
+                    )));
+                }
+                let (key, hist, _log_b, ram_b) = r_local_key_history(r)?;
+                hist.collect_referenced_segs(&mut pinned);
+                new_inner.hot_ram_bytes += ram_b + key.len() + 64;
+                if let Some(latest) = hist.latest() {
+                    let entry = HotPointEntry::from_hist(&key, latest);
+                    let sz = entry.approx_bytes();
+                    if new_point_bytes + sz <= self.point_cache_max_bytes {
+                        new_point_bytes += sz;
+                        new_points[Self::shard_index(&key)].insert(key.clone(), entry);
+                    } else {
+                        new_point_complete = false;
+                    }
+                }
+                new_inner.keys.insert(key, hist);
+            }
+            new_inner.logical_bytes = saved_logical_bytes;
+        } else {
+            let key_count = r_u32(r)? as usize;
+            for _ in 0..key_count {
+                let (key, hist, log_b, ram_b) = r_local_key_history(r)?;
+                hist.collect_referenced_segs(&mut pinned);
+                new_inner.logical_bytes += log_b;
+                new_inner.hot_ram_bytes += ram_b + key.len() + 64;
+                if let Some(latest) = hist.latest() {
+                    let entry = HotPointEntry::from_hist(&key, latest);
+                    let sz = entry.approx_bytes();
+                    if new_point_bytes + sz <= self.point_cache_max_bytes {
+                        new_point_bytes += sz;
+                        new_points[Self::shard_index(&key)].insert(key.clone(), entry);
+                    } else {
+                        new_point_complete = false;
+                    }
+                }
+                new_inner.keys.insert(key, hist);
+            }
         }
 
-        let (leases, alarms, rev_blocks, rev_events) = decode_leases_alarms_revlog(raw, &mut pos)?;
+        let mut tail = Vec::new();
+        r.read_to_end(&mut tail)
+            .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))?;
+        let mut pos = 0usize;
+        let (leases, alarms, rev_blocks, rev_events) =
+            decode_leases_alarms_revlog(&tail, &mut pos)?;
         for rb in &rev_blocks {
             pinned.insert(rb.ptr.seg_id);
         }
@@ -3054,8 +4235,8 @@ impl MvccStore {
         new_inner.alarms = alarms;
         new_inner.rev_blocks = rev_blocks;
         new_inner.rev_events = rev_events;
-        if pos + 4 <= raw.len() && raw[pos..pos + 4] == AUTH_SNAP_MAGIC {
-            new_inner.auth = AuthState::decode_snapshot(raw, &mut pos)?;
+        if pos + 4 <= tail.len() && tail[pos..pos + 4] == AUTH_SNAP_MAGIC {
+            new_inner.auth = AuthState::decode_snapshot(&tail, &mut pos)?;
         }
         let has_nospace = new_inner
             .alarms
@@ -3069,6 +4250,10 @@ impl MvccStore {
         for (i, map) in new_points.into_iter().enumerate() {
             *self.point_shards[i].write() = map;
         }
+        self.point_cache_bytes
+            .store(new_point_bytes, Ordering::Release);
+        self.point_cache_complete
+            .store(new_point_complete, Ordering::Release);
         self.current_rev.store(cur_rev, Ordering::Release);
         self.compacted_rev.store(comp_rev, Ordering::Release);
         self.has_nospace_alarm.store(has_nospace, Ordering::Release);
@@ -3129,17 +4314,18 @@ impl MvccStore {
             match op {
                 DeltaOp::Remove(k) => {
                     inner.keys.remove(&k);
-                    self.point_shards[Self::shard_index(&k)].write().remove(&k);
+                    self.point_shard_remove_locked(&k);
                 }
                 DeltaOp::Set(k, hist) => {
                     match hist.latest() {
                         Some(latest) => {
-                            self.point_shards[Self::shard_index(&k)]
-                                .write()
-                                .insert(k.clone(), HotPointEntry::from_hist(&k, latest));
+                            self.point_shard_insert_locked(
+                                k.clone(),
+                                HotPointEntry::from_hist(&k, latest),
+                            );
                         }
                         None => {
-                            self.point_shards[Self::shard_index(&k)].write().remove(&k);
+                            self.point_shard_remove_locked(&k);
                         }
                     }
                     inner.keys.insert(k, *hist);
@@ -3156,21 +4342,20 @@ impl MvccStore {
             inner.auth = auth_state;
         }
 
-        // Recompute exact accounting + pinned segments.
+        // Recompute exact accounting + pinned segments (including `PagedIndex`).
         let mut log_b = 0usize;
-        let mut ram_b = 0usize;
+        let mut ram_b = inner.paged.total_meta_ram_bytes;
         let mut pinned = self.pinned_snapshot_segs.read().clone();
+        inner.paged.collect_referenced_segs(&mut pinned);
+        for run in &inner.paged.runs {
+            for b in &run.blocks {
+                log_b += b.logical_bytes;
+            }
+        }
         for (k, hist) in &inner.keys {
             hist.collect_referenced_segs(&mut pinned);
-            ram_b += k.len() + 64;
-            for c in &hist.cold_chunks {
-                log_b += c.logical_bytes;
-                ram_b += 48 + c.external_val_ptrs.len() * 12;
-            }
-            for e in &hist.hot {
-                log_b += e.logical_bytes();
-                ram_b += e.ram_bytes();
-            }
+            ram_b += k.len() + 64 + hist.ram_bytes();
+            log_b += hist.logical_bytes();
         }
         for rb in &inner.rev_blocks {
             pinned.insert(rb.ptr.seg_id);
@@ -3190,6 +4375,28 @@ impl MvccStore {
         self.active_snapshots.fetch_add(1, Ordering::AcqRel);
         SnapshotPinGuard { store: self }
     }
+
+    fn pin_rev_min(&self, rev: i64) {
+        let cur = self.snapshot_pin_rev.load(Ordering::Acquire);
+        if cur == 0 {
+            self.snapshot_pin_rev.store(rev, Ordering::Release);
+        } else {
+            self.snapshot_pin_rev.fetch_min(rev, Ordering::AcqRel);
+        }
+    }
+
+    fn release_snapshot_pin(&self) {
+        let prev = self.active_snapshots.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.snapshot_pin_rev.store(0, Ordering::Release);
+            if self.pending_gc.swap(false, Ordering::AcqRel) {
+                let _ = self.gc_cold_segments();
+            }
+            if self.pending_paged_flush.swap(false, Ordering::AcqRel) {
+                let _ = self.relieve_memory_pressure(false);
+            }
+        }
+    }
 }
 
 struct SnapshotPinGuard<'a> {
@@ -3198,13 +4405,7 @@ struct SnapshotPinGuard<'a> {
 
 impl Drop for SnapshotPinGuard<'_> {
     fn drop(&mut self) {
-        let prev = self.store.active_snapshots.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            self.store.snapshot_pin_rev.store(0, Ordering::Release);
-            if self.store.pending_gc.swap(false, Ordering::AcqRel) {
-                let _ = self.store.gc_cold_segments();
-            }
-        }
+        self.store.release_snapshot_pin();
     }
 }
 
@@ -3223,23 +4424,36 @@ fn set_txn_output_rev(out: &mut TxnOutput, rev: i64) {
 fn filter_history_at_rev(
     hist: &KeyHistory,
     snap_rev: i64,
-) -> Option<(Vec<ColdChunkMeta>, Vec<HistoryEntry>)> {
-    let chunks: Vec<ColdChunkMeta> = hist
-        .cold_chunks
-        .iter()
-        .filter(|c| c.max_rev <= snap_rev)
-        .cloned()
-        .collect();
-    let hot: Vec<HistoryEntry> = hist
-        .hot
-        .iter()
-        .filter(|e| e.mod_revision() <= snap_rev)
-        .cloned()
-        .collect();
+    cold: &dyn ColdBackend,
+) -> Result<Option<(Vec<ColdChunkMeta>, Vec<HistoryEntry>)>> {
+    let mut chunks: Vec<ColdChunkMeta> = Vec::new();
+    let mut boundary_entries: Vec<HistoryEntry> = Vec::new();
+    for c in &hist.cold_chunks {
+        if c.max_rev <= snap_rev {
+            chunks.push(c.clone());
+        } else if c.min_rev <= snap_rev {
+            // Chunk straddles `snap_rev` (created by a concurrent spill after snapshot pin):
+            // include only its entries `<= snap_rev` ahead of `hot` to preserve exact history!
+            let raw = cold
+                .read_uncached(c.ptr)
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+            for e in decode_history_chunk(&raw)? {
+                if e.mod_revision() <= snap_rev {
+                    boundary_entries.push(e);
+                }
+            }
+        }
+    }
+    let mut hot: Vec<HistoryEntry> = boundary_entries;
+    for e in &hist.hot {
+        if e.mod_revision() <= snap_rev {
+            hot.push(e.clone());
+        }
+    }
     if chunks.is_empty() && hot.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some((chunks, hot))
+        Ok(Some((chunks, hot)))
     }
 }
 
@@ -3258,7 +4472,7 @@ fn snapshot_leases_vec(leases: &FxHashMap<i64, LeaseRecord>) -> Vec<(i64, i64, V
 
 // ---- Binary codecs for ColdHistory chunks, RevBlocks, and Local/Portable Snapshots ----
 
-fn encode_history_chunk(entries: &[HistoryEntry]) -> Vec<u8> {
+pub(crate) fn encode_history_chunk(entries: &[HistoryEntry]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(entries.len() * 80 + 8);
     buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for e in entries {
@@ -3292,7 +4506,7 @@ fn encode_history_chunk(entries: &[HistoryEntry]) -> Vec<u8> {
     buf
 }
 
-fn decode_history_chunk(raw: &[u8]) -> Result<Vec<HistoryEntry>> {
+pub(crate) fn decode_history_chunk(raw: &[u8]) -> Result<Vec<HistoryEntry>> {
     let mut pos = 0usize;
     let count = snap_u32(raw, &mut pos)? as usize;
     let mut out = Vec::with_capacity(count);
@@ -3389,7 +4603,7 @@ fn decode_rev_block(raw: &[u8]) -> Result<Vec<(i64, SmallVec<[RevEventRef; 1]>)>
     Ok(out)
 }
 
-fn encode_local_key_history(
+pub(crate) fn encode_local_key_history(
     key: &Bytes,
     chunks: &[ColdChunkMeta],
     hot: &[HistoryEntry],
@@ -3417,7 +4631,7 @@ fn encode_local_key_history(
     buf.put_slice(&hot_raw);
 }
 
-fn decode_local_key_history(
+pub(crate) fn decode_local_key_history(
     raw: &[u8],
     pos: &mut usize,
 ) -> Result<(Bytes, KeyHistory, usize, usize)> {
@@ -3621,6 +4835,142 @@ fn snap_bytes(raw: &[u8], pos: &mut usize) -> Result<Bytes> {
     Ok(b)
 }
 
+// ---- Streaming Read / Write codec helpers (O(1) RAM) ----
+
+fn w_raw<W: Write>(w: &mut W, bytes: &[u8]) -> Result<()> {
+    w.write_all(bytes)
+        .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))
+}
+
+fn w_u8<W: Write>(w: &mut W, v: u8) -> Result<()> {
+    w_raw(w, &[v])
+}
+
+fn w_u32<W: Write>(w: &mut W, v: u32) -> Result<()> {
+    w_raw(w, &v.to_le_bytes())
+}
+
+fn w_i64<W: Write>(w: &mut W, v: i64) -> Result<()> {
+    w_raw(w, &v.to_le_bytes())
+}
+
+fn w_u64<W: Write>(w: &mut W, v: u64) -> Result<()> {
+    w_raw(w, &v.to_le_bytes())
+}
+
+fn w_bytes<W: Write>(w: &mut W, b: &[u8]) -> Result<()> {
+    w_u32(w, b.len() as u32)?;
+    w_raw(w, b)
+}
+
+fn r_u8<R: Read>(r: &mut R) -> Result<u8> {
+    let mut buf = [0u8; 1];
+    r.read_exact(&mut buf)
+        .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))?;
+    Ok(buf[0])
+}
+
+fn r_u32<R: Read>(r: &mut R) -> Result<u32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)
+        .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn r_i64<R: Read>(r: &mut R) -> Result<i64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)
+        .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))?;
+    Ok(i64::from_le_bytes(buf))
+}
+
+fn r_u64<R: Read>(r: &mut R) -> Result<u64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)
+        .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn r_bytes<R: Read>(r: &mut R) -> Result<Bytes> {
+    let len = r_u32(r)? as usize;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)
+        .map_err(|e| MvccError::InvalidSnapshot(e.to_string()))?;
+    Ok(Bytes::from(buf))
+}
+
+fn r_leases<R: Read>(r: &mut R) -> Result<FxHashMap<i64, LeaseRecord>> {
+    let lease_count = r_u32(r)? as usize;
+    let mut out = FxHashMap::default();
+    for _ in 0..lease_count {
+        let id = r_i64(r)?;
+        let granted_ttl = r_i64(r)?;
+        let kcount = r_u32(r)? as usize;
+        let mut keys = FxHashSet::default();
+        for _ in 0..kcount {
+            keys.insert(r_bytes(r)?);
+        }
+        out.insert(
+            id,
+            LeaseRecord {
+                id,
+                granted_ttl,
+                keys,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn r_local_key_history<R: Read>(r: &mut R) -> Result<(Bytes, KeyHistory, usize, usize)> {
+    let key = r_bytes(r)?;
+    let chunk_cnt = r_u32(r)? as usize;
+    let mut cold_chunks = SmallVec::with_capacity(chunk_cnt);
+    let mut log_b = 0usize;
+    let mut ram_b = 0usize;
+    for _ in 0..chunk_cnt {
+        let min_rev = r_i64(r)?;
+        let max_rev = r_i64(r)?;
+        let logical_bytes = r_u64(r)? as usize;
+        let seg_id = r_u32(r)?;
+        let offset = r_u32(r)?;
+        let len = r_u32(r)?;
+        let ext_cnt = r_u32(r)? as usize;
+        let mut external_val_ptrs = Vec::with_capacity(ext_cnt);
+        for _ in 0..ext_cnt {
+            external_val_ptrs.push(ColdPtr {
+                seg_id: r_u32(r)?,
+                offset: r_u32(r)?,
+                len: r_u32(r)?,
+            });
+        }
+        log_b += logical_bytes;
+        ram_b += 48 + external_val_ptrs.len() * 12;
+        cold_chunks.push(ColdChunkMeta {
+            min_rev,
+            max_rev,
+            logical_bytes,
+            ptr: ColdPtr {
+                seg_id,
+                offset,
+                len,
+            },
+            external_val_ptrs,
+        });
+    }
+    let hot_raw = r_bytes(r)?;
+    let hot_vec = decode_history_chunk(&hot_raw)?;
+    for e in &hot_vec {
+        log_b += e.logical_bytes();
+        ram_b += e.ram_bytes();
+    }
+    let hist = KeyHistory {
+        cold_chunks,
+        hot: SmallVec::from_vec(hot_vec),
+    };
+    Ok((key, hist, log_b, ram_b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3730,6 +5080,7 @@ mod tests {
             hot_history_spill_len: 4,
             hot_rev_events_limit: 8,
             rev_event_block_size: 4,
+            ..MvccConfig::default()
         };
         let store = MvccStore::with_cold_backend(cold.clone(), mcfg.clone());
 
@@ -3966,6 +5317,7 @@ mod tests {
                 hot_history_spill_len: 3,
                 hot_rev_events_limit: 4,
                 rev_event_block_size: 4,
+                ..MvccConfig::default()
             };
             let store = MvccStore::with_cold_backend(cold, cfg.clone());
             let mut model: BTreeMap<Bytes, Bytes> = BTreeMap::new();
@@ -4022,5 +5374,214 @@ mod tests {
             prop_assert_eq!(h1, h2);
             prop_assert_eq!(r1, r2);
         }
+    }
+
+    #[test]
+    fn test_adaptive_paged_index_bounded_cache_spill_compact_defrag_and_streaming_snaps() {
+        let dir = tempdir().expect("tempdir");
+        let mut ccfg = ColdLogConfig::new(dir.path(), SyncMode::Fsync);
+        ccfg.segment_bytes = 64 * 1024;
+        ccfg.cache_bytes = 32 * 1024;
+        let cold = Arc::new(DiskColdLog::open(ccfg).expect("open cold"));
+
+        // Tight 256 KiB memory budget so 2,000 keys with 512 B values (~1 MiB dataset)
+        // MUST trigger 0 B value spilling, bounded point_shards eviction, and Hybrid PagedIndex flushes!
+        let mcfg = MvccConfig {
+            large_value_threshold: 4096,
+            hot_history_spill_len: 4,
+            hot_rev_events_limit: 64,
+            rev_event_block_size: 16,
+            memory_budget_bytes: 256 * 1024,
+            point_cache_max_bytes: 48 * 1024,
+            paged_block_cache_bytes: 32 * 1024,
+            paged_block_target_bytes: 4 * 1024,
+            max_range_response_bytes: 16 * 1024,
+        };
+        let store = MvccStore::with_cold_backend(cold.clone(), mcfg.clone());
+        let mut expected: BTreeMap<Bytes, Bytes> = BTreeMap::new();
+
+        for i in 0..2_000usize {
+            let key = Bytes::from(format!("paged/k/{i:05}"));
+            let val = Bytes::from(format!("v-{i:05}-{}", "x".repeat(480)));
+            store
+                .apply(&StateMachineCommand::Put(PutCmd {
+                    key: key.clone(),
+                    value: val.clone(),
+                    lease: 0,
+                    prev_kv: false,
+                    ignore_value: false,
+                    ignore_lease: false,
+                }))
+                .expect("put");
+            expected.insert(key, val);
+        }
+
+        // Verify all 3 OOM protections triggered automatically!
+        assert!(
+            store.paged_flushes_total() > 0,
+            "expected Hybrid PagedIndex flush under tight RAM budget"
+        );
+        assert!(
+            store.paged_block_count() > 0,
+            "expected on-disk SST index blocks"
+        );
+        assert!(
+            store.value_spills_under_pressure_total() > 0,
+            "expected 0B pressure value spilling for 490B values (< 4KiB normal threshold)"
+        );
+        assert!(
+            store.point_cache_bytes() <= mcfg.point_cache_max_bytes,
+            "point cache exceeded cap: {} > {}",
+            store.point_cache_bytes(),
+            mcfg.point_cache_max_bytes
+        );
+        assert!(
+            store.hot_ram_bytes() < mcfg.memory_budget_bytes,
+            "hot RAM must remain strictly capped below budget: {} >= {}",
+            store.hot_ram_bytes(),
+            mcfg.memory_budget_bytes
+        );
+
+        // Shadow overwrite + delete + range delete across paged & mem keys!
+        for i in (0..200).step_by(2) {
+            let key = Bytes::from(format!("paged/k/{i:05}"));
+            let val = Bytes::from(format!("updated-{i:05}"));
+            store
+                .apply(&StateMachineCommand::Put(PutCmd {
+                    key: key.clone(),
+                    value: val.clone(),
+                    lease: 0,
+                    prev_kv: false,
+                    ignore_value: false,
+                    ignore_lease: false,
+                }))
+                .expect("update shadowed");
+            expected.insert(key, val);
+        }
+        // Delete range [paged/k/00500, paged/k/00700)
+        let del_out = store
+            .apply(&StateMachineCommand::DeleteRange(DeleteRangeCmd {
+                key: Bytes::from_static(b"paged/k/00500"),
+                range_end: Bytes::from_static(b"paged/k/00700"),
+                prev_kv: false,
+            }))
+            .expect("delete range across paged");
+        if let CommandResult::DeleteRange(dro) = del_out.result {
+            assert_eq!(dro.deleted, 200);
+        } else {
+            panic!("expected DeleteRange");
+        }
+        for i in 500..700 {
+            expected.remove(&Bytes::from(format!("paged/k/{i:05}")));
+        }
+
+        // Verify point lookups (both cache hit & cache miss fallback to PagedIndex)!
+        for i in [0usize, 1, 100, 499, 500, 699, 700, 1500, 1999] {
+            let key = Bytes::from(format!("paged/k/{i:05}"));
+            let got = store
+                .fast_point_read_slice(&key)
+                .expect("fast")
+                .1
+                .map(|kv| kv.value);
+            assert_eq!(got, expected.get(&key).cloned(), "mismatch at key {i}");
+        }
+
+        // Verify multi-key Range response byte fuse trips on unbounded range (16 KiB limit),
+        // while paginated range & single-key large value succeed!
+        let full_range = RangeCmd {
+            key: Bytes::from_static(b"paged/"),
+            range_end: prefix_end(b"paged/"),
+            limit: 0,
+            revision: 0,
+            sort_order: 0,
+            sort_target: 0,
+            keys_only: false,
+            count_only: false,
+            min_mod_revision: 0,
+            max_mod_revision: 0,
+            min_create_revision: 0,
+            max_create_revision: 0,
+        };
+        assert!(matches!(
+            store.range(&full_range),
+            Err(MvccError::ResponseTooLarge(_))
+        ));
+        let unlimited = store
+            .range_with_byte_limit(&full_range, 0)
+            .expect("unlimited range");
+        assert_eq!(unlimited.kvs.len(), expected.len());
+        for (kv, (ek, ev)) in unlimited.kvs.iter().zip(expected.iter()) {
+            assert_eq!(&kv.key, ek);
+            assert_eq!(&kv.value, ev);
+        }
+
+        // Verify streaming MVC3 local full snapshot roundtrip!
+        let (h_before, rev_before, _) = store.hash_kv(0).expect("hash before");
+        let mut local_v3 = Vec::new();
+        let (srev, segs) = store
+            .stream_local_full(&mut local_v3)
+            .expect("stream local v3");
+        assert_eq!(srev, rev_before);
+        assert_eq!(&local_v3[0..4], b"MVC3");
+        store.set_pinned_snapshot_segs(segs);
+
+        let local_restored = MvccStore::with_cold_backend(cold.clone(), mcfg.clone());
+        local_restored
+            .restore_snapshot_reader(&mut Cursor::new(&local_v3))
+            .expect("restore mvc3");
+        let (h_local, rev_local, _) = local_restored.hash_kv(0).expect("hash local");
+        assert_eq!(h_local, h_before);
+        assert_eq!(rev_local, rev_before);
+
+        // Verify streaming MVCS portable snapshot + exact kv_hash + mid-restore PagedIndex flush!
+        let mut portable_stream = Vec::new();
+        let meta = store
+            .stream_portable_snapshot(&mut portable_stream)
+            .expect("stream portable");
+        assert_eq!(&portable_stream[0..4], b"MVCS");
+        assert_eq!(meta.revision, rev_before);
+        assert_eq!(meta.key_count as usize, expected.len());
+        assert_eq!(meta.kv_hash, h_before);
+
+        let dir2 = tempdir().expect("tempdir2");
+        let cold2 = Arc::new(
+            DiskColdLog::open(ColdLogConfig::new(dir2.path(), SyncMode::Fsync)).expect("cold2"),
+        );
+        let portable_restored = MvccStore::with_cold_backend(cold2, mcfg.clone());
+        portable_restored
+            .restore_snapshot_reader(&mut Cursor::new(&portable_stream))
+            .expect("restore mvcs");
+        let (h_port, rev_port, _) = portable_restored.hash_kv(0).expect("hash port");
+        assert_eq!(h_port, h_before);
+        assert_eq!(rev_port, rev_before);
+        assert!(
+            portable_restored.paged_flushes_total() > 0,
+            "expected mid-restore PagedIndex flush under tight budget"
+        );
+
+        // Verify Compact + Defragment on Hybrid PagedIndex reclaims dead deleted keys & remaps pointers cleanly!
+        let cur = store.current_revision();
+        store
+            .apply(&StateMachineCommand::Compact { revision: cur })
+            .expect("compact paged");
+        store.defragment().expect("defrag paged");
+        let (h_after_defrag, _, _) = store.hash_kv(0).expect("hash after defrag");
+        assert_eq!(h_after_defrag, h_before);
+        // Verify deleted key is truly gone even after compact + defrag!
+        assert!(store
+            .fast_point_read_slice(b"paged/k/00550")
+            .expect("deleted check")
+            .1
+            .is_none());
+        // Verify surviving paged key (including cached ColdPtr!) reads cleanly after defrag!
+        assert_eq!(
+            store
+                .fast_point_read_slice(b"paged/k/01500")
+                .expect("surviving check")
+                .1
+                .expect("some")
+                .value,
+            expected[&Bytes::from_static(b"paged/k/01500")]
+        );
     }
 }

@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use kvox_server::config::{parse_node_id, ServerConfig, TlsConfig};
 use kvox_server::migrate::{parse_endpoints, run_migrate, MigrateOptions};
+use kvox_server::mirror::{run_mirror, MirrorOptions};
 use kvox_server::snapshot_io::{inspect_offline_snapshot, restore_offline_snapshot};
 use kvox_storage::SyncMode;
+use tokio::sync::watch as tokio_watch;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -86,6 +88,72 @@ enum TopCmd {
         /// Export and migrate Auth/RBAC Users, Roles, and Permissions (auto-enabled when source Auth is enabled).
         #[arg(long, default_value_t = false)]
         include_auth: bool,
+    },
+
+    /// Near-zero-downtime blue/green live migration: consistent paginated initial sync at
+    /// `snap_rev` followed by continuous `Watch` streaming (`snap_rev + 1..`) and optional
+    /// `--verify` bidirectional byte-exact verification.
+    Mirror {
+        /// Comma-separated source Go `etcd` (or etcd v3) endpoints.
+        #[arg(long)]
+        from_endpoints: String,
+
+        /// Comma-separated target `kvox` cluster endpoints.
+        #[arg(long)]
+        to_endpoints: String,
+
+        /// Trusted CA certificate file (PEM) for TLS/mTLS connection to source cluster.
+        #[arg(long)]
+        cacert: Option<PathBuf>,
+
+        /// Client certificate file (PEM) for mTLS connection to source cluster.
+        #[arg(long)]
+        cert: Option<PathBuf>,
+
+        /// Client private key file (PEM) for mTLS connection to source cluster.
+        #[arg(long)]
+        key: Option<PathBuf>,
+
+        /// Optional `username:password` credentials for Auth-enabled source cluster.
+        #[arg(long)]
+        user: Option<String>,
+
+        /// Trusted CA certificate file (PEM) for TLS/mTLS connection to target cluster.
+        #[arg(long)]
+        to_cacert: Option<PathBuf>,
+
+        /// Client certificate file (PEM) for mTLS connection to target cluster.
+        #[arg(long)]
+        to_cert: Option<PathBuf>,
+
+        /// Client private key file (PEM) for mTLS connection to target cluster.
+        #[arg(long)]
+        to_key: Option<PathBuf>,
+
+        /// Optional `username:password` credentials for Auth-enabled target cluster.
+        #[arg(long)]
+        to_user: Option<String>,
+
+        /// Migrate Auth/RBAC Users, Roles, and Permissions alongside live KV mirroring.
+        #[arg(long, default_value_t = false)]
+        include_auth: bool,
+
+        /// Perform full bidirectional byte-for-byte + SHA-256 verification on cutover.
+        #[arg(long, default_value_t = false)]
+        verify: bool,
+
+        /// Maximum keys fetched per paginated `KV.Range` RPC during initial sync & verify.
+        #[arg(long, default_value_t = 500)]
+        page_size: i64,
+
+        /// Progress logging interval in milliseconds (prints `lag_revisions` and sync rate).
+        #[arg(long, default_value_t = 1000)]
+        report_interval_ms: u64,
+
+        /// Optional idle cutover timeout (ms): stop automatically once `lag_revisions == 0`
+        /// for this duration (0 = run continuously until SIGINT/SIGTERM).
+        #[arg(long, default_value_t = 0)]
+        stop_after_idle_ms: u64,
     },
 }
 
@@ -267,6 +335,105 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "imported {} keys directly into target cluster",
                     summary.direct_imported_keys
+                );
+            }
+        }
+        TopCmd::Mirror {
+            from_endpoints,
+            to_endpoints,
+            cacert,
+            cert,
+            key,
+            user,
+            to_cacert,
+            to_cert,
+            to_key,
+            to_user,
+            include_auth,
+            verify,
+            page_size,
+            report_interval_ms,
+            stop_after_idle_ms,
+        } => {
+            let from_tls = TlsConfig {
+                cert_file: cert,
+                key_file: key,
+                trusted_ca_file: cacert,
+                client_cert_auth: false,
+            };
+            let to_tls = TlsConfig {
+                cert_file: to_cert,
+                key_file: to_key,
+                trusted_ca_file: to_cacert,
+                client_cert_auth: false,
+            };
+            let from_eps = parse_endpoints(&from_endpoints, from_tls.is_configured())?;
+            let to_eps = parse_endpoints(&to_endpoints, to_tls.is_configured())?;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            let report = rt.block_on(async move {
+                let (sd_tx, sd_rx) = tokio_watch::channel(false);
+                tokio::spawn(async move {
+                    let ctrl_c = tokio::signal::ctrl_c();
+                    #[cfg(unix)]
+                    {
+                        use tokio::signal::unix::{signal, SignalKind};
+                        if let Ok(mut term) = signal(SignalKind::terminate()) {
+                            tokio::select! {
+                                _ = ctrl_c => {}
+                                _ = term.recv() => {}
+                            }
+                        } else {
+                            let _ = ctrl_c.await;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = ctrl_c.await;
+                    }
+                    let _ = sd_tx.send(true);
+                });
+
+                run_mirror(
+                    MirrorOptions {
+                        from_endpoints: from_eps,
+                        from_tls,
+                        from_user: user,
+                        to_endpoints: to_eps,
+                        to_tls,
+                        to_user,
+                        include_auth,
+                        verify,
+                        page_size,
+                        report_interval_ms,
+                        stop_after_idle_ms,
+                    },
+                    sd_rx,
+                )
+                .await
+            })?;
+            println!(
+                "mirror completed: from={} (version={}) -> to={} snap_rev={} synced_rev={} initial_keys={} leases={} inc_puts={} inc_deletes={} auth_migrated={}",
+                report.source_endpoint,
+                report.source_version,
+                report.target_endpoint,
+                report.snap_revision,
+                report.last_synced_revision,
+                report.initial_keys_synced,
+                report.initial_leases_mapped,
+                report.incremental_puts,
+                report.incremental_deletes,
+                report.auth_migrated
+            );
+            for note in &report.auth_notes {
+                println!("note: {note}");
+            }
+            if report.verified {
+                println!(
+                    "verified=OK keys={} sha256={}",
+                    report.verified_key_count, report.verified_sha256_hex
                 );
             }
         }

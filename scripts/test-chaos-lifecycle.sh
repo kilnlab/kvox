@@ -145,6 +145,10 @@ verify_cluster_hash_convergence() {
     sleep 0.2
   done
   echo "ERROR: HashKV did not converge across nodes [$ids_csv]" >&2
+  for id in ${ids_csv//,/ }; do
+    ep="$(client_addr "$id")"
+    echo "  node $id: $("$ETCDCTL" --endpoints="$ep" endpoint hashkv --write-out=json 2>/dev/null || echo unavailable)" >&2
+  done
   exit 1
 }
 
@@ -171,7 +175,7 @@ wait_and_promote_learner() {
 }
 
 echo "======================================================================"
-echo " kvox v0.5.0 Multi-Process Chaos & Production Lifecycle Verification"
+echo " kvox v0.6.0 Multi-Process Chaos & Production Lifecycle Verification"
 echo "======================================================================"
 
 INIT_PEERS="1=$(peer_addr 1)|$(client_addr 1),2=$(peer_addr 2)|$(client_addr 2),3=$(peer_addr 3)|$(client_addr 3)"
@@ -381,6 +385,89 @@ fi
 cat "$TMPDIR/chaosB.out"
 
 verify_cluster_hash_convergence "$ACTIVE_IDS_B"
+
+echo ""
+echo ">>> [Phase C] ZERO-ERROR Node-by-Node SIGTERM Rolling Hot Upgrade (Follower 1 -> Follower 2 -> Leader)"
+echo "    Active 3-node cluster: [${ACTIVE_IDS_B}] (strict 0 client errors, 0 linearizability violations)"
+
+IFS=',' read -r -a ROLL_ARR <<<"$ACTIVE_IDS_B"
+ROLL_LEADER="$(wait_leader_id "$ACTIVE_IDS_B")"
+ROLL_FOLLOWERS=()
+for id in "${ROLL_ARR[@]}"; do
+  if [[ "$id" != "$ROLL_LEADER" ]]; then
+    ROLL_FOLLOWERS+=("$id")
+  fi
+done
+ROLL_ORDER=("${ROLL_FOLLOWERS[0]}" "${ROLL_FOLLOWERS[1]}" "$ROLL_LEADER")
+echo "    Rolling upgrade sequence: Follower node${ROLL_ORDER[0]} -> Follower node${ROLL_ORDER[1]} -> Leader node${ROLL_ORDER[2]}"
+
+STOP_C="$TMPDIR/stopC"
+"$KVOX_BENCH" \
+  --endpoints="$ACTIVE_EPS_B" \
+  chaos-verify \
+  --workers 8 \
+  --keys 8 \
+  --key-prefix "phaseC/" \
+  --op-interval-ms 12 \
+  --rolling-failover \
+  --stop-file "$STOP_C" \
+  --max-duration-secs 60 \
+  >"$TMPDIR/chaosC.out" 2>&1 &
+CHAOS_C_PID=$!
+
+sleep 0.8
+
+for target_id in "${ROLL_ORDER[@]}"; do
+  target_pid="${NODE_PIDS[$target_id]}"
+  is_leader_tag="follower"
+  if [[ "$target_id" == "$ROLL_LEADER" ]]; then
+    is_leader_tag="LEADER"
+  fi
+  echo "    -> Sending SIGTERM to ${is_leader_tag} node${target_id} (pid=${target_pid})..."
+  kill -TERM "$target_pid"
+  if ! wait "$target_pid"; then
+    echo "ERROR: node${target_id} did not exit cleanly on SIGTERM" >&2
+    cat "$TMPDIR/node${target_id}.log" >&2
+    exit 1
+  fi
+  NODE_PIDS[$target_id]=""
+
+  if [[ "$target_id" == "$ROLL_LEADER" ]]; then
+    if ! grep -q "automatic MoveLeader handoff completed cleanly before exit" "$TMPDIR/node${target_id}.log"; then
+      echo "ERROR: Leader node${target_id} did not perform automatic MoveLeader on SIGTERM!" >&2
+      tail -n 30 "$TMPDIR/node${target_id}.log" >&2
+      exit 1
+    fi
+    echo "       [verified] automatic MoveLeader handoff succeeded cleanly before Leader exit!"
+  fi
+
+  # Restart the upgraded node and wait for /readyz == 200 & endpoint health before next node!
+  start_node "$target_id" "node${target_id}" "$PEERS_5" "existing"
+  wait_healthy "$(client_addr "$target_id")"
+  READY_OK=0
+  for _ in $(seq 1 40); do
+    if curl -sf "http://$(client_addr "$target_id")/readyz" | grep -q "ok"; then
+      READY_OK=1
+      break
+    fi
+    sleep 0.15
+  done
+  [[ "$READY_OK" == "1" ]] || { echo "ERROR: restarted node${target_id} /readyz did not return 200" >&2; exit 1; }
+  echo "       [healthy] restarted node${target_id} rejoined cluster (/readyz=200)"
+  sleep 0.5
+done
+
+sleep 1.0
+touch "$STOP_C"
+if ! wait "$CHAOS_C_PID"; then
+  echo "ERROR: Phase C rolling hot upgrade chaos-verify failed!" >&2
+  cat "$TMPDIR/chaosC.out" >&2
+  exit 1
+fi
+cat "$TMPDIR/chaosC.out"
+verify_cluster_hash_convergence "$ACTIVE_IDS_B"
+echo "    [Phase C PASS] 0 client errors, 0 linearizability violations across full 3-node SIGTERM rolling hot upgrade!"
+
 echo ""
 echo "======================================================================"
 echo " ALL MULTI-PROCESS CHAOS & LIFECYCLE TESTS PASSED 100%!"
