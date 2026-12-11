@@ -1083,7 +1083,8 @@ impl RaftCore {
                     let voters = self.cluster_config.voter_count();
                     if voters > 1 {
                         let active = self.confirmed_active_voter_count(now_ms);
-                        let new_quorum = (voters + 1) / 2 + 1;
+                        let new_voters = voters + 1;
+                        let new_quorum = new_voters / 2 + 1;
                         if active < new_quorum {
                             return Err(ConsensusError::UnhealthyCluster);
                         }
@@ -1105,7 +1106,8 @@ impl RaftCore {
                     let voters = self.cluster_config.voter_count();
                     if voters > 1 {
                         let active = self.confirmed_active_voter_count(now_ms);
-                        let new_quorum = (voters + 1) / 2 + 1;
+                        let new_voters = voters + 1;
+                        let new_quorum = new_voters / 2 + 1;
                         if active < new_quorum {
                             return Err(ConsensusError::UnhealthyCluster);
                         }

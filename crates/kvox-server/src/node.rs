@@ -20,9 +20,9 @@ use kvox_mvcc::{
     RangeOutput, StagedRestore, StateMachineCommand, StoredKv, TxnCmd, TxnOutput,
 };
 use kvox_storage::{
-    current_rss_bytes, ColdLogConfig, DiskColdLog, GroupCommitWal, IoPacer, Snapshot, SnapshotKind,
-    SnapshotStore, WalConfig, WalCurpSpec, WalEntry, WalEntryReader, WalHardState, WalMetrics,
-    WalRecord,
+    effective_memory_usage_bytes, ColdLogConfig, DiskColdLog, GroupCommitWal, IoPacer, Snapshot,
+    SnapshotKind, SnapshotStore, WalConfig, WalCurpSpec, WalEntry, WalEntryReader, WalHardState,
+    WalMetrics, WalRecord,
 };
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1060,7 +1060,8 @@ impl KvoxNode {
                             }
                         }
                         _ = iv.tick() => {
-                            let rss = current_rss_bytes();
+                            let budget = mon_node.mvcc.memory_budget_bytes();
+                            let rss = effective_memory_usage_bytes(budget);
                             mon_node.mvcc.update_process_rss(rss);
                             let (disk_low, avail) = if refresh_disk {
                                 let (low, av, _total) = mon_node.disk_guard.refresh();
@@ -1081,7 +1082,6 @@ impl KvoxNode {
 
                             // Proactively flush cold keys to PagedIndex, trim caches, and return
                             // freed allocator arenas to the OS BEFORE deciding on hard redline!
-                            let budget = mon_node.mvcc.memory_budget_bytes();
                             if mon_node.mvcc.effective_pressure_bytes() >= budget.saturating_mul(70) / 100 {
                                 let mv = Arc::clone(&mon_node.mvcc);
                                 let agg = mon_node.mvcc.is_memory_redline();
@@ -1089,7 +1089,7 @@ impl KvoxNode {
                                     let _ = mv.relieve_memory_pressure(agg);
                                     kvox_storage::trim_process_allocator();
                                 }).await;
-                                let post_rss = current_rss_bytes();
+                                let post_rss = effective_memory_usage_bytes(budget);
                                 mon_node.mvcc.update_process_rss(post_rss);
                                 mon_node.metrics.process_rss_bytes.store(post_rss, Ordering::Relaxed);
                                 mon_node.metrics.paged_index_blocks.store(
@@ -2291,7 +2291,7 @@ impl KvoxNode {
         .await;
 
         self.disk_guard.finish_defrag();
-        let rss = current_rss_bytes();
+        let rss = effective_memory_usage_bytes(self.mvcc.memory_budget_bytes());
         self.mvcc.update_process_rss(rss);
         self.metrics.process_rss_bytes.store(rss, Ordering::Relaxed);
         self.metrics

@@ -41,29 +41,22 @@ pub fn default_memory_budget_bytes() -> usize {
     clamped as usize
 }
 
-/// Returns the current resident set size / container working set (bytes) of this process.
-/// On Linux, takes the maximum of `/proc/self/statm` RSS and cgroup v2/v1 working set
-/// (`memory.current - inactive_file` or `memory.usage_in_bytes - total_inactive_file`) so
-/// Kubernetes container OOM limits are tracked accurately.
+/// Returns the current resident set size / physical footprint (bytes) of THIS process.
 pub fn current_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        let mut rss = 0u64;
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
             if let Some(res_pages_str) = statm.split_whitespace().nth(1) {
                 if let Ok(res_pages) = res_pages_str.parse::<u64>() {
                     // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions or pointers.
                     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
                     if page_size > 0 {
-                        rss = res_pages.saturating_mul(page_size as u64);
+                        return res_pages.saturating_mul(page_size as u64);
                     }
                 }
             }
         }
-        if let Some(cg_usage) = detect_linux_cgroup_memory_usage() {
-            return rss.max(cg_usage);
-        }
-        rss
+        0
     }
 
     #[cfg(target_os = "macos")]
@@ -114,6 +107,52 @@ pub fn current_rss_bytes() -> u64 {
     {
         0
     }
+}
+
+/// Maps container cgroup working-set bytes into the process `memory_budget_bytes` watermark
+/// frame (`cg_usage / (0.62 * cg_limit) * memory_budget_bytes`):
+/// - In a Kubernetes Pod using default auto-budget (`memory_budget_bytes == 0.62 * cg_limit`),
+///   this evaluates to `cg_usage` verbatim so container OOM limits are tracked 1:1.
+/// - In a shared multi-process container with a smaller explicit `--memory-budget-bytes`,
+///   unrelated sibling processes in the container do not falsely trip the process's synthetic
+///   budget unless the container itself approaches its own `cg_limit`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn scale_cgroup_usage_to_budget(
+    cg_usage: u64,
+    cg_limit: u64,
+    memory_budget_bytes: usize,
+) -> u64 {
+    let cg_budget = (cg_limit.saturating_mul(62) / 100).max(32 * 1024 * 1024);
+    let scaled =
+        (cg_usage as u128).saturating_mul(memory_budget_bytes as u128) / (cg_budget as u128);
+    scaled.min(u64::MAX as u128) as u64
+}
+
+/// Returns the effective memory footprint (bytes) to compare against `memory_budget_bytes`:
+/// always includes this process's own resident footprint (`current_rss_bytes()`), and on Linux
+/// inside a memory-bounded cgroup (`memory.max` / `memory.limit_in_bytes` < host RAM) also
+/// folds in the container cgroup working-set (`memory.current - inactive_file`) scaled to the
+/// container's safe limit. On unbounded systemd slices (`memory.max == "max"`), unrelated host
+/// processes in the slice are never charged to `kvox`.
+pub fn effective_memory_usage_bytes(memory_budget_bytes: usize) -> u64 {
+    let rss = current_rss_bytes();
+    #[cfg(target_os = "linux")]
+    {
+        static BOUNDED_CGROUP_LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let cg_limit = *BOUNDED_CGROUP_LIMIT
+            .get_or_init(|| detect_linux_cgroup_memory_limit(detect_host_memory_bytes()));
+        if let Some(limit) = cg_limit {
+            if let Some(cg_usage) = detect_linux_cgroup_memory_usage() {
+                let scaled = scale_cgroup_usage_to_budget(cg_usage, limit, memory_budget_bytes);
+                return rss.max(scaled);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = memory_budget_bytes;
+    }
+    rss
 }
 
 /// Queries real filesystem capacity and available space (for unprivileged users) on `path`.
@@ -542,6 +581,32 @@ mod tests {
                 Some("anon 40000000\ninactive_file 30000000\n")
             ),
             70_000_000
+        );
+
+        // Kubernetes Pod (512 MiB container limit, default 62% auto-budget): 1:1 tracking.
+        let k8s_limit = 512 * 1024 * 1024u64;
+        let k8s_budget = (k8s_limit * 62 / 100) as usize;
+        assert_eq!(
+            scale_cgroup_usage_to_budget(200 * 1024 * 1024, k8s_limit, k8s_budget),
+            200 * 1024 * 1024
+        );
+        // Shared 14 GiB CI container with explicit 192 MiB test budget & 428 MiB sibling usage:
+        // must NOT falsely trip 192 MiB process redline (~9.2 MiB equivalent).
+        let ci_limit = 14 * 1024 * 1024 * 1024u64;
+        let test_budget = 192 * 1024 * 1024usize;
+        let scaled_ci = scale_cgroup_usage_to_budget(428 * 1024 * 1024, ci_limit, test_budget);
+        assert!(
+            scaled_ci < 16 * 1024 * 1024,
+            "shared container sibling usage must not trip smaller process budget: got {scaled_ci}"
+        );
+        // Real container pressure (85% of container budget) maps to 85% of process budget.
+        let container_redline_usage = k8s_budget as u64 * 85 / 100;
+        let user_tight_budget = 256 * 1024 * 1024usize;
+        let scaled_redline =
+            scale_cgroup_usage_to_budget(container_redline_usage, k8s_limit, user_tight_budget);
+        assert!(
+            scaled_redline >= (user_tight_budget as u64 * 84 / 100),
+            "container redline must still trigger proactive protection: got {scaled_redline}"
         );
     }
 }

@@ -24,8 +24,9 @@ pub use snapshot::{
 };
 pub use sys::{
     adaptive_disk_min_free_bytes, adaptive_max_client_conns, configure_allocator_low_rss,
-    current_rss_bytes, default_memory_budget_bytes, detect_memory_limit_bytes, rlimit_nofile,
-    stat_disk_space, trim_process_allocator, DiskSpaceInfo,
+    current_rss_bytes, default_memory_budget_bytes, detect_memory_limit_bytes,
+    effective_memory_usage_bytes, rlimit_nofile, stat_disk_space, trim_process_allocator,
+    DiskSpaceInfo,
 };
 pub use wal::{
     GroupCommitWal, Wal, WalConfig, WalEntryReader, WalMetrics, WalMetricsSnapshot, WalRecovery,
