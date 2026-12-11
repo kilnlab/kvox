@@ -1544,7 +1544,7 @@ async fn serve_http1_probe_connection<S>(
 /// payloads immediately and acquiring the full declared frame size from `InFlightByteLimiter`
 /// up front (BEFORE releasing HTTP/2 flow-control window or allocating a multi-MiB buffer).
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub(crate) fn admit_grpc_frame_prefix(
     prefix5: &[u8],
     max_req_bytes: usize,

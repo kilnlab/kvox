@@ -382,14 +382,14 @@ impl ReadBatchSlot {
         self.notify.notified()
     }
 
-    pub async fn wait(&self) -> Result<(u64, LogIndex), ()> {
+    pub async fn wait(&self) -> Option<(u64, LogIndex)> {
         loop {
             if let Some(res) = self.poll_ready() {
-                return res;
+                return res.ok();
             }
             let notified = self.notify.notified();
             if let Some(res) = self.poll_ready() {
-                return res;
+                return res.ok();
             }
             notified.await;
         }
@@ -2034,7 +2034,7 @@ impl KvoxNode {
             .read_index_fallbacks_total
             .fetch_add(1, Ordering::Relaxed);
         let (slot, enroll_term) = self.enroll_read_index_batch(1)?;
-        let res = slot.wait().await;
+        let res = slot.wait().await.ok_or(());
         self.interpret_read_slot(res, enroll_term)
     }
 
@@ -3086,6 +3086,7 @@ impl RaftDriver {
                         }
                     }
                     self.maybe_start_queued_defrag_snap();
+                    self.maybe_trigger_local_snapshot();
                 }
 
                 Some(notify_tx) = defrag_snap_rx.recv() => {
@@ -4163,9 +4164,10 @@ impl RaftDriver {
                     let expected_len = (prev_last_index - self.applied_index) as usize;
                     if self.unapplied_rev_deltas.len() == expected_len {
                         let mut acc = rev;
-                        let mut expected_idx = self.applied_index + 1;
                         let mut ok = true;
-                        for &(idx, delta) in &self.unapplied_rev_deltas {
+                        for (expected_idx, &(idx, delta)) in
+                            (self.applied_index + 1..).zip(self.unapplied_rev_deltas.iter())
+                        {
                             if idx != expected_idx {
                                 ok = false;
                                 break;
@@ -4177,7 +4179,6 @@ impl RaftDriver {
                                     break;
                                 }
                             }
-                            expected_idx += 1;
                         }
                         ok.then_some(acc)
                     } else {
@@ -5058,6 +5059,10 @@ impl RaftDriver {
         // 9. Dual-threshold staggered non-blocking background snapshot & WAL reclamation:
         // triggers on EITHER `entries >= snapshot_entries` OR `raft_log_bytes >= snapshot_bytes`
         // (eliminating large-value RaftLog OOM!).
+        self.maybe_trigger_local_snapshot();
+    }
+
+    fn maybe_trigger_local_snapshot(&mut self) {
         let hit_entry_thresh =
             self.node.cfg.snapshot_entries > 0 && self.applied_index >= self.next_snapshot_at;
         let hit_byte_thresh = self.node.cfg.snapshot_bytes > 0
@@ -5930,12 +5935,25 @@ impl RaftDriver {
             || self.deltas_since_full >= 16
             || self.node.mvcc.should_take_full_snapshot();
         let base_idx = self.last_full_snap_index;
-        let rate = self.node.cfg.snapshot_rate_bytes_per_sec;
+        let byte_pressure = (self.node.cfg.snapshot_bytes > 0
+            && self.core.log_total_bytes() as u64 >= self.node.cfg.snapshot_bytes)
+            || self.node.mvcc.is_soft_memory_pressure();
+        // Keep gentle pacing (default 24 MiB/s + IoPacer) for normal periodic entry-threshold
+        // snapshots so F_FULLFSYNC p999 stays low, but prioritize byte-threshold / memory-pressure
+        // compaction snapshots so WAL/RaftLog reclamation never starves under multi-MiB floods.
+        let rate = if byte_pressure {
+            self.node
+                .cfg
+                .snapshot_rate_bytes_per_sec
+                .max(128 * 1024 * 1024)
+        } else {
+            self.node.cfg.snapshot_rate_bytes_per_sec
+        };
         let mvcc = Arc::clone(&self.node.mvcc);
         // Pin exact MVCC point-in-time SYNCHRONOUSLY at `snap_idx` BEFORE subsequent entries apply!
         let pit = mvcc.begin_snapshot(is_full, !is_full);
         let store = self.snap_store.clone();
-        let pacer = Arc::clone(&self.pacer);
+        let pacer = (!byte_pressure).then(|| Arc::clone(&self.pacer));
         let done_tx = self.snap_done_tx.clone();
 
         tokio::task::spawn_blocking(move || {
@@ -5948,7 +5966,7 @@ impl RaftDriver {
                     snap_idx,
                     snap_term,
                     rate,
-                    Some(&pacer),
+                    pacer.as_deref(),
                     |w| {
                         write_snapshot_envelope_v3_header(&snap_meta, w)
                             .map_err(kvox_storage::StorageError::Io)?;
@@ -6008,7 +6026,7 @@ impl RaftDriver {
             };
             let enveloped = encode_snapshot_envelope_v3(&snap_meta, &captured.data);
             let snap = Snapshot::delta(snap_idx, snap_term, base_idx, enveloped);
-            if let Err(e) = store.save_paced(&snap, rate, Some(&pacer)) {
+            if let Err(e) = store.save_paced(&snap, rate, pacer.as_deref()) {
                 tracing::warn!(snap_idx, error = %e, "background paced delta snapshot save failed");
                 let _ = done_tx.blocking_send(SnapDoneMsg {
                     snap_idx,

@@ -3282,6 +3282,7 @@ impl GrpcService {
         Bytes::from(k)
     }
 
+    #[allow(clippy::result_large_err)]
     async fn ensure_session_lease(&self, lease_id: i64, token: &AuthCreds) -> Result<i64, Status> {
         if lease_id > 0 {
             return Ok(lease_id);
@@ -3295,6 +3296,7 @@ impl GrpcService {
         Ok(resp.id)
     }
 
+    #[allow(clippy::result_large_err)]
     async fn wait_key_deleted_on_leader(
         &self,
         target_key: Bytes,
@@ -3404,6 +3406,7 @@ impl GrpcService {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     async fn wait_prior_deletes(
         &self,
         token: &AuthCreds,
