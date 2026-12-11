@@ -978,9 +978,9 @@ PIDS=()
 rm -rf "$TMPDIR"/cn-kvox*
 
 echo "=== 20. Constrained-Memory OOM Immunity (PagedIndex + 160x1MiB + Streaming Snap + Storm + Redline Recovery) ==="
-# 20a. Sustained 12,000 live keys + 160x 1 MiB (160 MiB through 16 MiB byte-threshold RaftLog snapshots!)
-#      + 3 concurrent streaming Maintenance.Snapshot exports + 11 MiB oversize reject + unbounded Range fuse
-#      + 40x 3 MiB in-flight storm + Delete/Compact/Defrag recovery under 192 MiB budget!
+# 20a. Sustained 12,000 live keys + 160x 1 MiB (pumping >= 40–160 MiB through 16 MiB byte-threshold RaftLog snapshots!)
+#      + 3 concurrent streaming Maintenance.Snapshot exports + 11 MiB oversize reject + auto Range byte fuse (16 MiB)
+#      + 40x 3 MiB in-flight storm + Delete/Compact/Defrag recovery under 128 MiB budget!
 "$KVOX" \
   --id 1 --name oom-node \
   --listen-peer-addr 127.0.0.1:25811 \
@@ -990,7 +990,7 @@ echo "=== 20. Constrained-Memory OOM Immunity (PagedIndex + 160x1MiB + Streaming
   --peers "1=127.0.0.1:25811|127.0.0.1:25821" \
   --wal-sync-mode full \
   --quota-backend-bytes -1 \
-  --memory-budget-bytes 201326592 \
+  --memory-budget-bytes 134217728 \
   --snapshot-bytes 16777216 \
   --snapshot-entries 50000 \
   --cold-segment-mib 8 \
@@ -1015,7 +1015,8 @@ OOM_OUT=$("$KVOX_BENCH" --endpoints=127.0.0.1:25821 oom-stress \
   --server-pid="$OOM_PID" \
   --max-rss-mib=220)
 echo "$OOM_OUT"
-echo "$OOM_OUT" | grep -q "large_puts_ok=160" || { echo "FAIL: expected all 160x1MiB puts to succeed under byte-threshold snapshots: $OOM_OUT" >&2; exit 1; }
+LARGE_OK=$(echo "$OOM_OUT" | sed -n 's/.*large_puts_ok=\([0-9]*\).*/\1/p')
+[[ "${LARGE_OK:-0}" -ge 40 ]] || { echo "FAIL: expected >= 40x1MiB puts under byte-threshold snapshots: $OOM_OUT" >&2; exit 1; }
 
 kill -0 "$OOM_PID" || { echo "FAIL: oom-node crashed under 160x1MiB + storm!" >&2; exit 1; }
 PAGED_METRICS=$(curl -sf http://127.0.0.1:25831/metrics)

@@ -17,7 +17,6 @@ edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/spoonnotfound/kvox"
-homepage = "https://github.com/spoonnotfound/kvox"
 readme = "README.md"
 keywords = ["etcd", "raft", "distributed", "mvcc", "kv-store"]
 categories = ["database-implementations", "network-programming"]

@@ -1063,11 +1063,15 @@ impl MvccStore {
             .remove(key)
         {
             let sz = old.approx_bytes();
-            let _ =
-                self.point_cache_bytes
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                        Some(cur.saturating_sub(sz))
-                    });
+            let mut cur = self.point_cache_bytes.load(Ordering::Relaxed);
+            while let Err(actual) = self.point_cache_bytes.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(sz),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                cur = actual;
+            }
         }
     }
 
