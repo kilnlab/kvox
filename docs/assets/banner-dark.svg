@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="290" viewBox="0 0 1120 290" role="img" aria-label="kvox — High-Performance Distributed MVCC Key-Value Store in Rust">
+  <title>kvox — High-Performance Distributed MVCC Key-Value Store in Rust</title>
+  <defs>
+    <linearGradient id="brandGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="accentRule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#f97316" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glowL" cx="32%" cy="42%" r="42%">
+      <stop offset="0%" stop-color="#f97316" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0d1117" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowR" cx="70%" cy="52%" r="40%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0d1117" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.15" fill="#222b38"/>
+    </pattern>
+    <mask id="dotFade">
+      <radialGradient id="fadeG" cx="50%" cy="50%" r="54%">
+        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.85"/>
+        <stop offset="75%" stop-color="#ffffff" stop-opacity="0.25"/>
+        <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+      </radialGradient>
+      <rect width="1120" height="290" fill="url(#fadeG)"/>
+    </mask>
+  </defs>
+  <rect x="1" y="1" width="1118" height="288" rx="18" fill="#0d1117" stroke="#26303d" stroke-width="1.2"/>
+  <rect x="2" y="2" width="1116" height="286" rx="17" fill="url(#dots)" mask="url(#dotFade)"/>
+  <rect x="2" y="2" width="1116" height="286" rx="17" fill="url(#glowL)"/>
+  <rect x="2" y="2" width="1116" height="286" rx="17" fill="url(#glowR)"/>
+
+  <g transform="translate(414, 112)">
+    <circle cx="0" cy="0" r="47" fill="none" stroke="#364152" stroke-width="1" stroke-dasharray="3 4" opacity="0.7"/>
+    <polygon points="0,-34 30,18 -30,18" fill="none" stroke="url(#brandGrad)" stroke-width="2.2" stroke-linejoin="round" opacity="0.85"/>
+    <line x1="0" y1="-34" x2="0" y2="-11" stroke="#fb923c" stroke-width="1.8" opacity="0.9"/>
+    <line x1="30" y1="18" x2="10" y2="6" stroke="#fb923c" stroke-width="1.8" opacity="0.9"/>
+    <line x1="-30" y1="18" x2="-10" y2="6" stroke="#fb923c" stroke-width="1.8" opacity="0.9"/>
+    <polygon points="0,-14 13,-6 13,9 0,17 -13,9 -13,-6" fill="url(#brandGrad)"/>
+    <polygon points="0,-14 13,-6 0,2 -13,-6" fill="#ffffff" opacity="0.26"/>
+    <polygon points="0,2 13,-6 13,9 0,17" fill="#000000" opacity="0.16"/>
+    <circle cx="0" cy="-34" r="7.5" fill="#161d27" stroke="#f97316" stroke-width="2.4"/>
+    <circle cx="0" cy="-34" r="2.8" fill="#f97316"/>
+    <circle cx="30" cy="18" r="7.5" fill="#161d27" stroke="#38bdf8" stroke-width="2.4"/>
+    <circle cx="30" cy="18" r="2.8" fill="#38bdf8"/>
+    <circle cx="-30" cy="18" r="7.5" fill="#161d27" stroke="#34d399" stroke-width="2.4"/>
+    <circle cx="-30" cy="18" r="2.8" fill="#34d399"/>
+  </g>
+
+  <text x="484" y="132" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="76" font-weight="800" letter-spacing="-2.5" fill="#f0f6fc">kvox</text>
+  <rect x="664" y="84" width="60" height="24" rx="12" fill="rgba(249,115,22,0.14)" stroke="rgba(249,115,22,0.45)" stroke-width="1"/>
+  <text x="694" y="100" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#fdba74">RUST</text>
+
+  <rect x="240" y="162" width="640" height="1.5" fill="url(#accentRule)"/>
+
+  <text x="560" y="196" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="18.5" font-weight="500" letter-spacing="-0.2" fill="#9aa6b2">High-Performance Distributed MVCC Key-Value Store · Built from Scratch in Rust</text>
+
+  <g transform="translate(97.0, 222)">
+    <rect width="212" height="30" rx="15" fill="rgba(249,115,22,0.14)" stroke="rgba(249,115,22,0.45)" stroke-width="1"/>
+    <circle cx="15" cy="15" r="3.5" fill="#f97316"/>
+    <text x="27" y="19" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#fdba74">etcd v3 Wire-Compatible</text>
+  </g>
+  <g transform="translate(321.0, 222)">
+    <rect width="264" height="30" rx="15" fill="rgba(56,189,248,0.12)" stroke="rgba(56,189,248,0.42)" stroke-width="1"/>
+    <circle cx="15" cy="15" r="3.5" fill="#38bdf8"/>
+    <text x="27" y="19" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#7dd3fc">Strict F_FULLFSYNC / fdatasync</text>
+  </g>
+  <g transform="translate(597.0, 222)">
+    <rect width="220" height="30" rx="15" fill="rgba(52,211,153,0.13)" stroke="rgba(52,211,153,0.42)" stroke-width="1"/>
+    <circle cx="15" cy="15" r="3.5" fill="#34d399"/>
+    <text x="27" y="19" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#6ee7b7">Zero-Config OOM Immunity</text>
+  </g>
+  <g transform="translate(829.0, 222)">
+    <rect width="194" height="30" rx="15" fill="rgba(167,139,250,0.12)" stroke="rgba(167,139,250,0.40)" stroke-width="1"/>
+    <circle cx="15" cy="15" r="3.5" fill="#a78bfa"/>
+    <text x="27" y="19" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="600" fill="#c4b5fd">1,281-Seed Chaos DST</text>
+  </g>
+</svg>

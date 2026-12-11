@@ -2,7 +2,7 @@ x-kvox-build: &kvox-build
   build:
     context: ..
     dockerfile: Dockerfile
-  image: kvox:0.5.0
+  image: kvox:0.6.0
 
 services:
   kvox1:

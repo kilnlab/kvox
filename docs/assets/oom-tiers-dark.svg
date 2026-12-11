@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="362" viewBox="0 0 1040 362" role="img" aria-label="kvox Zero-Config OOM Immunity Watermark Ladder">
+  <title>kvox Zero-Config OOM Immunity Watermark Ladder</title>
+  <defs>
+    <marker id="arrEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34d399"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1038" height="360" rx="16" fill="#0d1117" stroke="#26303d" stroke-width="1.2"/>
+  <text x="36" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="18.5" font-weight="750" letter-spacing="-0.3" fill="#f0f6fc">Zero-Config OOM Immunity — Adaptive Memory Watermarks</text>
+  <text x="36" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#9aa6b2">Auto-detects Linux cgroup v2/v1 or host RAM (budget = 62% of effective limit) · Samples live footprint every 500 ms</text>
+  <text x="36.0" y="89" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#6e7b88">0%</text>
+  <text x="520.0" y="89" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="750" fill="#7dd3fc">50%</text>
+  <text x="665.2" y="89" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="750" fill="#fde68a">65%</text>
+  <text x="858.8" y="89" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="750" fill="#fca5a5">85% Redline</text>
+  <text x="1004.0" y="89" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#6e7b88">100%</text>
+  <rect x="36.0" y="100" width="480.0" height="34" rx="7" fill="rgba(52,211,153,0.13)" stroke="rgba(52,211,153,0.42)" stroke-width="1.3"/>
+  <text x="276.0" y="121" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#6ee7b7">Tier 1 · Hot Cache Fast Path (~950k QPS)</text>
+  <rect x="522.0" y="100" width="141.2" height="34" rx="7" fill="rgba(56,189,248,0.12)" stroke="rgba(56,189,248,0.42)" stroke-width="1.3"/>
+  <text x="592.6" y="121" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#7dd3fc">Tier 2 · 0 B Spill</text>
+  <rect x="667.2" y="100" width="189.6" height="34" rx="7" fill="rgba(251,191,36,0.13)" stroke="rgba(251,191,36,0.42)" stroke-width="1.3"/>
+  <text x="762.0" y="121" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#fde68a">Tier 3 · PagedIndex SST</text>
+  <rect x="860.8" y="100" width="143.2" height="34" rx="7" fill="rgba(248,113,113,0.14)" stroke="rgba(248,113,113,0.45)" stroke-width="1.3"/>
+  <text x="931.4" y="121" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="750" fill="#fca5a5">Tier 4 · NOSPACE</text>
+  <path d="M 916.9 138 C 916.9 162, 733.0 162, 733.0 141" fill="none" stroke="#34d399" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrEmerald)"/>
+  <text x="723.0" y="154" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#6ee7b7">72%</text>
+  <rect x="636.9" y="166" width="376" height="24" rx="12" fill="rgba(52,211,153,0.13)" stroke="rgba(52,211,153,0.42)" stroke-width="1"/>
+  <text x="824.9" y="182" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="700" fill="#6ee7b7">Auto-Disarm &lt; 72% after Delete + Compact + Defrag</text>
+  <rect x="36.0" y="208" width="232" height="92" rx="10" fill="#131922" stroke="rgba(52,211,153,0.42)" stroke-width="1.1"/>
+  <text x="48.0" y="229" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="750" fill="#6ee7b7">0% – 50% · Normal</text>
+  <text x="48.0" y="249" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">64-shard hot cache (20% cap)</text>
+  <text x="48.0" y="266" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">Values &gt; 4 KiB spill to ColdLog</text>
+  <text x="48.0" y="283" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">Zero GC stalls · mimalloc 50ms</text>
+  <rect x="281.3" y="208" width="232" height="92" rx="10" fill="#131922" stroke="rgba(56,189,248,0.42)" stroke-width="1.1"/>
+  <text x="293.3" y="229" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="750" fill="#7dd3fc">50% – 65% · Value Spill</text>
+  <text x="293.3" y="249" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">Spill threshold drops to 0 B</text>
+  <text x="293.3" y="266" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">All values move to ColdLog</text>
+  <text x="293.3" y="283" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">Only 12 B ColdPtr kept in RAM</text>
+  <rect x="526.6" y="208" width="232" height="92" rx="10" fill="#131922" stroke="rgba(251,191,36,0.42)" stroke-width="1.1"/>
+  <text x="538.6" y="229" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="750" fill="#fde68a">65% – 85% · PagedIndex</text>
+  <text x="538.6" y="249" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">Cold keys flush to 16 KiB SSTs</text>
+  <text x="538.6" y="266" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">Fixed Block Cache (10% cap)</text>
+  <text x="538.6" y="283" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">Auto-merges runs + pread hits</text>
+  <rect x="771.9" y="208" width="232" height="92" rx="10" fill="#131922" stroke="rgba(248,113,113,0.45)" stroke-width="1.1"/>
+  <text x="783.9" y="229" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="750" fill="#fca5a5">≥ 85% · Fail-Closed</text>
+  <text x="783.9" y="249" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">Writes return NOSPACE alarm</text>
+  <text x="783.9" y="266" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">Range / Delete / Compact / Defrag</text>
+  <text x="783.9" y="283" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.3" fill="#9aa6b2">stay open for zero-OOM self-heal</text>
+  <rect x="36" y="316" width="968" height="28" rx="8" fill="#0f141c" stroke="#26303d" stroke-width="1"/>
+  <text x="520" y="334" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.8" fill="#9aa6b2">Companion Default Guards:  RaftLog 64 MiB cap + WAL pread  ·  Streaming O(64 KiB) Snapshots  ·  InFlightByteLimiter  ·  statvfs + 16 MiB Reserve</text>
+</svg>

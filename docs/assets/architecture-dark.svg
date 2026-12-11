@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="636" viewBox="0 0 1040 636" role="img" aria-label="kvox 4-Layer System Architecture">
+  <title>kvox 4-Layer System Architecture</title>
+  <defs>
+    <marker id="arrOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f97316"/>
+    </marker>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <rect x="1" y="1" width="1038" height="634" rx="16" fill="#0d1117" stroke="#26303d" stroke-width="1.2"/>
+  <text x="28" y="36" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="750" letter-spacing="-0.4" fill="#f0f6fc">kvox Layered Architecture</text>
+  <text x="1012" y="35" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.8" fill="#6e7b88">Pure-rustls TLS/mTLS · Zero OpenSSL · Audited OS Syscall Wrappers</text>
+  <rect x="24" y="52" width="992" height="94" rx="12" fill="#131922" stroke="#26303d" stroke-width="1"/>
+  <rect x="24" y="52" width="5" height="94" rx="2.5" fill="#38bdf8"/>
+  <rect x="40" y="63" width="22" height="18" rx="5" fill="rgba(56,189,248,0.12)" stroke="rgba(56,189,248,0.42)" stroke-width="1"/>
+  <text x="51" y="75.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="750" fill="#38bdf8">L1</text>
+  <text x="70" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="750" letter-spacing="0.4" fill="#9aa6b2">CLIENTS &amp; TRANSPARENT EDGE</text>
+  <rect x="40" y="86" width="476" height="50" rx="9" fill="#161d27" stroke="rgba(56,189,248,0.42)" stroke-width="1.1"/>
+  <text x="52" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Unmodified etcd v3 Clients &amp; Kubernetes Control Planes</text>
+  <rect x="407" y="94" width="99" height="17" rx="8.5" fill="rgba(56,189,248,0.12)"/>
+  <text x="456" y="105.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700" fill="#7dd3fc">h2 / HTTP/1.1</text>
+  <text x="52" y="124" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.8" fill="#9aa6b2">etcdctl · Go clientv3 · kube-apiserver · /health /livez /readyz /metrics</text>
+  <rect x="528" y="86" width="472" height="50" rx="9" fill="#161d27" stroke="rgba(56,189,248,0.42)" stroke-width="1.1"/>
+  <text x="540" y="106" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">kvox proxy (Optional Local WAN Sidecar)</text>
+  <rect x="916" y="94" width="74" height="17" rx="8.5" fill="rgba(56,189,248,0.12)"/>
+  <text x="953" y="105.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700" fill="#7dd3fc">1-RTT WAN</text>
+  <text x="540" y="124" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.8" fill="#9aa6b2">Standard etcd v3 gRPC → Parallel CURP 1-RTT + Auto FetchCluster Failover</text>
+  <line x1="278" y1="136" x2="278" y2="166" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+  <line x1="764" y1="136" x2="764" y2="166" stroke="#f97316" stroke-width="1.8" marker-end="url(#arrOrange)"/>
+  <rect x="24" y="166" width="992" height="112" rx="12" fill="#131922" stroke="#26303d" stroke-width="1"/>
+  <rect x="24" y="166" width="5" height="112" rx="2.5" fill="#a78bfa"/>
+  <rect x="40" y="177" width="22" height="18" rx="5" fill="rgba(167,139,250,0.12)" stroke="rgba(167,139,250,0.40)" stroke-width="1"/>
+  <text x="51" y="189.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="750" fill="#a78bfa">L2</text>
+  <text x="70" y="190" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="750" letter-spacing="0.4" fill="#9aa6b2">ZERO-ALLOC NETWORK, TLS &amp; AUTH GATE (h2grpc.rs)</text>
+  <rect x="40" y="200" width="316" height="66" rx="9" fill="#161d27" stroke="rgba(167,139,250,0.40)" stroke-width="1.1"/>
+  <text x="52" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Custom HTTP/2 + HPACK Engine</text>
+  <text x="52" y="238" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">256 KiB coalesced writes · RFC 7540 flow</text>
+  <text x="52" y="253.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">gRFC A9 2-phase GOAWAY · InFlightByteLimiter</text>
+  <rect x="368" y="200" width="316" height="66" rx="9" fill="#161d27" stroke="rgba(167,139,250,0.40)" stroke-width="1.1"/>
+  <text x="380" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Pure-rustls TLS / mTLS + Hot Reload</text>
+  <text x="380" y="238" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">Monomorphized TlsStream (ring AES-GCM)</text>
+  <text x="380" y="253.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">SIGHUP + SHA-256 reload · X.509 CN parser</text>
+  <rect x="696" y="200" width="304" height="66" rx="9" fill="#161d27" stroke="rgba(167,139,250,0.40)" stroke-width="1.1"/>
+  <text x="708" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Zero-Overhead Auth / RBAC Gate</text>
+  <text x="708" y="238" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">Single AtomicBool check (0 cost when off)</text>
+  <text x="708" y="253.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">PBKDF2 + HMAC Bearer + mTLS CN RBAC</text>
+  <line x1="250" y1="266" x2="250" y2="298" stroke="#f97316" stroke-width="1.8" marker-end="url(#arrOrange)"/>
+  <line x1="624" y1="266" x2="624" y2="298" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrCyan)"/>
+  <line x1="876" y1="266" x2="876" y2="298" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrSlate)"/>
+  <rect x="24" y="298" width="992" height="166" rx="12" fill="#131922" stroke="#26303d" stroke-width="1"/>
+  <rect x="24" y="298" width="5" height="166" rx="2.5" fill="#f97316"/>
+  <rect x="40" y="309" width="22" height="18" rx="5" fill="rgba(249,115,22,0.14)" stroke="rgba(249,115,22,0.45)" stroke-width="1"/>
+  <text x="51" y="321.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="750" fill="#f97316">L3</text>
+  <text x="70" y="322" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="750" letter-spacing="0.4" fill="#9aa6b2">CONSENSUS &amp; HYBRID MVCC ENGINE (kvox-consensus + kvox-mvcc)</text>
+  <rect x="40" y="332" width="434" height="60" rx="9" fill="#161d27" stroke="rgba(249,115,22,0.45)" stroke-width="1.1"/>
+  <text x="52" y="352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Isolated 2-Thread Pipelined Raft</text>
+  <rect x="371" y="340" width="93" height="17" rx="8.5" fill="rgba(249,115,22,0.14)"/>
+  <text x="418" y="351.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700" fill="#fdba74">Peer Wire v2</text>
+  <text x="52" y="370" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">PreVote · CheckQuorum · §4.1 ConfChange</text>
+  <text x="52" y="385.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">SIGTERM MoveLeader · Peer Wire v2 (KVPX)</text>
+  <rect x="40" y="400" width="434" height="52" rx="9" fill="#161d27" stroke="rgba(249,115,22,0.45)" stroke-width="1.1"/>
+  <text x="52" y="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Adaptive 0-RTT LeaseRead + CURP 1-RTT Pool</text>
+  <rect x="365" y="408" width="99" height="17" rx="8.5" fill="rgba(249,115,22,0.14)"/>
+  <text x="414" y="419.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700" fill="#fdba74">0-RTT / 1-RTT</text>
+  <text x="52" y="438" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.9" fill="#9aa6b2">Clock-drift guard → Batched ReadIndex · Speculative witness eval</text>
+  <line x1="474" y1="362" x2="500" y2="362" stroke="#f97316" stroke-width="1.8" marker-end="url(#arrOrange)"/>
+  <line x1="500" y1="426" x2="474" y2="426" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arrCyan)"/>
+  <rect x="504" y="332" width="240" height="60" rx="9" fill="#161d27" stroke="rgba(56,189,248,0.42)" stroke-width="1.1"/>
+  <text x="516" y="352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">64-Shard Hot Point Cache</text>
+  <text x="516" y="370" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">Seqlock O(1) ~950k QPS</text>
+  <text x="516" y="385.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">Bounded to 20% RAM budget</text>
+  <rect x="754" y="332" width="246" height="60" rx="9" fill="#161d27" stroke="rgba(52,211,153,0.42)" stroke-width="1.1"/>
+  <text x="766" y="352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Zero-Drop WatchHub</text>
+  <text x="766" y="370" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">PrefixRadixTrie + AVL Tree</text>
+  <text x="766" y="385.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">synced/unsynced · StreamMap</text>
+  <rect x="504" y="400" width="496" height="52" rx="9" fill="#161d27" stroke="rgba(249,115,22,0.45)" stroke-width="1.1"/>
+  <text x="516" y="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Hybrid BTreeMap + Disk-Paged PagedIndex (16 KiB SST)</text>
+  <rect x="916" y="408" width="74" height="17" rx="8.5" fill="rgba(52,211,153,0.13)"/>
+  <text x="953" y="419.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.5" font-weight="700" fill="#6ee7b7">OOM-Proof</text>
+  <text x="516" y="438" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="9.9" fill="#9aa6b2">Leases · Alarms · Auth · Fixed Block Cache (10% RAM) · Zero-copy Bytes</text>
+  <line x1="160" y1="452" x2="160" y2="484" stroke="#f97316" stroke-width="1.8" marker-end="url(#arrOrange)"/>
+  <line x1="400" y1="452" x2="400" y2="484" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrSlate)"/>
+  <line x1="640" y1="452" x2="640" y2="484" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrSlate)"/>
+  <line x1="880" y1="452" x2="880" y2="484" stroke="#64748b" stroke-width="1.6" stroke-dasharray="3 2" marker-end="url(#arrSlate)"/>
+  <rect x="24" y="484" width="992" height="112" rx="12" fill="#131922" stroke="#26303d" stroke-width="1"/>
+  <rect x="24" y="484" width="5" height="112" rx="2.5" fill="#34d399"/>
+  <rect x="40" y="495" width="22" height="18" rx="5" fill="rgba(52,211,153,0.13)" stroke="rgba(52,211,153,0.42)" stroke-width="1"/>
+  <text x="51" y="507.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="750" fill="#34d399">L4</text>
+  <text x="70" y="508" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="750" letter-spacing="0.4" fill="#9aa6b2">CRASH-SAFE STORAGE &amp; SELF-PROTECTION GUARDS (kvox-storage)</text>
+  <rect x="40" y="518" width="234" height="66" rx="9" fill="#161d27" stroke="rgba(52,211,153,0.42)" stroke-width="1.1"/>
+  <text x="52" y="538" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Group-Commit WAL</text>
+  <text x="52" y="556" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">fallocate+fdatasync / FULLFSYNC</text>
+  <text x="52" y="571.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">CRC32C · 64 MiB cap + pread</text>
+  <rect x="284" y="518" width="232" height="66" rx="9" fill="#161d27" stroke="rgba(52,211,153,0.42)" stroke-width="1.1"/>
+  <text x="296" y="538" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Segmented ColdLog</text>
+  <text x="296" y="556" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">&gt;4 KiB / 0 B pressure spill</text>
+  <text x="296" y="571.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">FADV_DONTNEED · IoPacer</text>
+  <rect x="526" y="518" width="232" height="66" rx="9" fill="#161d27" stroke="rgba(52,211,153,0.42)" stroke-width="1.1"/>
+  <text x="538" y="538" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">Streaming Snapshots</text>
+  <text x="538" y="556" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">O(64 KiB) MVC3 + KSDB v1</text>
+  <text x="538" y="571.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">Bit-rot refusal · InstallSnap</text>
+  <rect x="768" y="518" width="232" height="66" rx="9" fill="#161d27" stroke="rgba(52,211,153,0.42)" stroke-width="1.1"/>
+  <text x="780" y="538" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#f0f6fc">OOM &amp; Disk Guards</text>
+  <text x="780" y="556" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">cgroup RAM + mimalloc 50ms</text>
+  <text x="780" y="571.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.2" fill="#9aa6b2">statvfs guard + 16 MiB reserve</text>
+  <line x1="28" y1="614" x2="52" y2="614" stroke="#f97316" stroke-width="2" marker-end="url(#arrOrange)"/>
+  <text x="60" y="618" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="#9aa6b2">Write / Consensus Commit Path</text>
+  <line x1="242" y1="614" x2="266" y2="614" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrCyan)"/>
+  <text x="274" y="618" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="#9aa6b2">0-RTT Linearizable Read Fast Path</text>
+  <line x1="478" y1="614" x2="502" y2="614" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrSlate)"/>
+  <text x="510" y="618" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11" fill="#9aa6b2">Cold Spill, Replay &amp; Resource Control</text>
+</svg>
