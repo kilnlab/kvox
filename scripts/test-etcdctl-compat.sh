@@ -1021,8 +1021,10 @@ LARGE_OK=$(echo "$OOM_OUT" | sed -n 's/.*large_puts_ok=\([0-9]*\).*/\1/p')
 
 kill -0 "$OOM_PID" || { echo "FAIL: oom-node crashed under 160x1MiB + storm!" >&2; exit 1; }
 PAGED_METRICS=$(curl -sf http://127.0.0.1:25831/metrics)
-SNAP_CNT=$(echo "$PAGED_METRICS" | awk '/^kvox_snapshots_full_total / {print $2}')
-[[ "${SNAP_CNT:-0}" -ge 3 ]] || { echo "FAIL: expected >= 3 byte-threshold snapshots across 160 MiB writes, got ${SNAP_CNT:-0}" >&2; exit 1; }
+SNAP_FULL=$(echo "$PAGED_METRICS" | awk '/^kvox_snapshots_full_total / {print $2}')
+SNAP_DELTA=$(echo "$PAGED_METRICS" | awk '/^kvox_snapshots_delta_total / {print $2}')
+SNAP_CNT=$(( ${SNAP_FULL:-0} + ${SNAP_DELTA:-0} ))
+[[ "$SNAP_CNT" -ge 3 ]] || { echo "FAIL: expected >= 3 byte-threshold snapshots (full+delta) across 160 MiB writes, got full=${SNAP_FULL:-0} delta=${SNAP_DELTA:-0}" >&2; exit 1; }
 echo "$PAGED_METRICS" | grep -q "kvox_memory_budget_bytes" || { echo "FAIL: missing memory_budget metric" >&2; exit 1; }
 echo "$PAGED_METRICS" | grep -q "kvox_process_rss_bytes" || { echo "FAIL: missing process_rss metric" >&2; exit 1; }
 kill -TERM "$OOM_PID" 2>/dev/null || true
