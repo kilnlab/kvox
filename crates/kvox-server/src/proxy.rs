@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! Zero-code-change CURP 1-RTT transparent etcd v3 gRPC accelerator proxy (`kvox proxy`).
 //!
 //! Exposes a 100% standard etcd v3 gRPC endpoint (plaintext or hot-reloadable rustls TLS/mTLS)

@@ -1497,6 +1497,7 @@ fn dispatch_unary(
     });
 }
 
+#[allow(clippy::result_large_err)]
 async fn decode_and_call<Req, Resp, F, Fut>(body: Bytes, f: F) -> Result<Bytes, Status>
 where
     Req: Message + Default,

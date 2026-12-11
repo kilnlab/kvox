@@ -866,17 +866,13 @@ impl WatchHub {
         let mut unsynced = self.unsynced.lock();
         let prev = watcher.state.swap(STATE_CLOSED, Ordering::AcqRel);
         match prev {
-            STATE_SYNCED => {
-                if synced.remove_watcher(watcher) {
-                    self.synced_count.fetch_sub(1, Ordering::Release);
-                    self.total_watchers.fetch_sub(1, Ordering::Relaxed);
-                }
+            STATE_SYNCED if synced.remove_watcher(watcher) => {
+                self.synced_count.fetch_sub(1, Ordering::Release);
+                self.total_watchers.fetch_sub(1, Ordering::Relaxed);
             }
-            STATE_UNSYNCED => {
-                if unsynced.remove(&watcher.uid).is_some() {
-                    self.unsynced_count.fetch_sub(1, Ordering::Release);
-                    self.total_watchers.fetch_sub(1, Ordering::Relaxed);
-                }
+            STATE_UNSYNCED if unsynced.remove(&watcher.uid).is_some() => {
+                self.unsynced_count.fetch_sub(1, Ordering::Release);
+                self.total_watchers.fetch_sub(1, Ordering::Relaxed);
             }
             _ => {}
         }

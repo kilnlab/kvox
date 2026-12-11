@@ -21,13 +21,19 @@ pub enum ClientError {
     Transport(#[from] tonic::transport::Error),
 
     #[error("rpc status error: {0}")]
-    Status(#[from] tonic::Status),
+    Status(Box<tonic::Status>),
 
     #[error("no endpoints configured")]
     NoEndpoints,
 
     #[error("curp proposal failed: {0}")]
     Curp(String),
+}
+
+impl From<tonic::Status> for ClientError {
+    fn from(status: tonic::Status) -> Self {
+        Self::Status(Box::new(status))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ClientError>;
