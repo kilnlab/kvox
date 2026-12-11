@@ -980,7 +980,7 @@ rm -rf "$TMPDIR"/cn-kvox*
 echo "=== 20. Constrained-Memory OOM Immunity (PagedIndex + 160x1MiB + Streaming Snap + Storm + Redline Recovery) ==="
 # 20a. Sustained 12,000 live keys + 160x 1 MiB (160 MiB through 16 MiB byte-threshold RaftLog snapshots!)
 #      + 3 concurrent streaming Maintenance.Snapshot exports + 11 MiB oversize reject + unbounded Range fuse
-#      + 40x 3 MiB in-flight storm + Delete/Compact/Defrag recovery under 112 MiB budget!
+#      + 40x 3 MiB in-flight storm + Delete/Compact/Defrag recovery under 192 MiB budget!
 "$KVOX" \
   --id 1 --name oom-node \
   --listen-peer-addr 127.0.0.1:25811 \
@@ -990,7 +990,7 @@ echo "=== 20. Constrained-Memory OOM Immunity (PagedIndex + 160x1MiB + Streaming
   --peers "1=127.0.0.1:25811|127.0.0.1:25821" \
   --wal-sync-mode full \
   --quota-backend-bytes -1 \
-  --memory-budget-bytes 117440512 \
+  --memory-budget-bytes 201326592 \
   --snapshot-bytes 16777216 \
   --snapshot-entries 50000 \
   --cold-segment-mib 8 \

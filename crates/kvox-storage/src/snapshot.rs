@@ -129,8 +129,11 @@ impl<'a> StreamingSnapshotWriter<'a> {
         self.paced_bytes = self.paced_bytes.saturating_add(n);
         self.buf.clear();
 
-        if self.rate_bytes_per_sec > 0 {
-            let expected_us = self.paced_bytes.saturating_mul(1_000_000) / self.rate_bytes_per_sec;
+        if let Some(expected_us) = self
+            .paced_bytes
+            .saturating_mul(1_000_000)
+            .checked_div(self.rate_bytes_per_sec)
+        {
             let actual_us = self.start.elapsed().as_micros() as u64;
             if expected_us > actual_us {
                 let sleep_us = (expected_us - actual_us).min(20_000);
