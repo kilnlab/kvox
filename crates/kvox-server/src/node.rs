@@ -1090,10 +1090,11 @@ impl KvoxNode {
                 return None;
             }
         }
-        let mut req_idx = self.shared.commit_index.load(Ordering::Acquire);
-        if self.shared.spec_pool_active.load(Ordering::Acquire) > 0 {
-            req_idx = req_idx.max(self.shared.max_curp_log_index.load(Ordering::Acquire));
-        }
+        let req_idx = self
+            .shared
+            .commit_index
+            .load(Ordering::Acquire)
+            .max(self.shared.max_curp_log_index.load(Ordering::Acquire));
         if self.shared.applied_index.load(Ordering::Acquire) < req_idx {
             return None;
         }
@@ -1150,13 +1151,10 @@ impl KvoxNode {
             self.metrics
                 .lease_read_hits_total
                 .fetch_add(1, Ordering::Relaxed);
-            let mut idx = self.shared.commit_index.load(Ordering::Acquire);
-            // CURP Read-Your-Writes linearizability guard: if any CURP fast-path entry is
-            // still syncing to Raft, ensure our read waits for `max_curp_log_index`!
-            if self.shared.spec_pool_active.load(Ordering::Acquire) > 0 {
-                idx = idx.max(self.shared.max_curp_log_index.load(Ordering::Acquire));
-            }
-            idx
+            self.shared
+                .commit_index
+                .load(Ordering::Acquire)
+                .max(self.shared.max_curp_log_index.load(Ordering::Acquire))
         } else {
             self.metrics
                 .read_index_fallbacks_total
@@ -1170,14 +1168,14 @@ impl KvoxNode {
                     }
                     mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
                 })?;
-            rx.await.map_err(|_| NodeError::Canceled)??
+            rx.await
+                .map_err(|_| NodeError::Canceled)??
+                .max(self.shared.max_curp_log_index.load(Ordering::Acquire))
         };
 
-        // Wait for MVCC state machine apply if lagging by microseconds.
-        if self.shared.applied_index.load(Ordering::Acquire) < required_index {
-            let mut watch_rx = self.applied_rx.clone();
-            let _ = watch_rx.wait_for(|&idx| idx >= required_index).await;
-        }
+        // Wait for MVCC state machine apply if lagging by microseconds (waking immediately on step-down).
+        self.wait_applied_as_leader(required_index, term_before)
+            .await?;
 
         let out = self.mvcc.range(req)?;
         if lease_ok && !single_node {
@@ -1196,14 +1194,35 @@ impl KvoxNode {
                         mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
                     })?;
                 let ri = rx.await.map_err(|_| NodeError::Canceled)??;
-                if self.shared.applied_index.load(Ordering::Acquire) < ri {
-                    let mut watch_rx = self.applied_rx.clone();
-                    let _ = watch_rx.wait_for(|&idx| idx >= ri).await;
-                }
+                self.wait_applied_as_leader(ri, self.shared.term.load(Ordering::Acquire))
+                    .await?;
                 return Ok(self.mvcc.range(req)?);
             }
         }
         Ok(out)
+    }
+
+    async fn wait_applied_as_leader(
+        &self,
+        required_index: LogIndex,
+        term_before: u64,
+    ) -> NodeResult<()> {
+        if self.shared.applied_index.load(Ordering::Acquire) < required_index {
+            let mut watch_rx = self.applied_rx.clone();
+            let _ = watch_rx
+                .wait_for(|&idx| {
+                    idx >= required_index
+                        || !self.shared.is_leader.load(Ordering::Acquire)
+                        || self.shared.term.load(Ordering::Acquire) != term_before
+                })
+                .await;
+            if self.shared.applied_index.load(Ordering::Acquire) < required_index {
+                return Err(NodeError::Consensus(ConsensusError::NotLeader {
+                    leader_id: self.leader_id(),
+                }));
+            }
+        }
+        Ok(())
     }
 
     /// Executes one paginated page of a streaming `Kv.RangeStream` query (bypassing the
@@ -1227,6 +1246,7 @@ impl KvoxNode {
                 leader_id: self.leader_id(),
             }));
         }
+        let term_before = self.shared.term.load(Ordering::Acquire);
         let now_ms = self.clock.now_ms();
         let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
         let single_node = self.shared.voter_count.load(Ordering::Acquire) == 1;
@@ -1238,11 +1258,10 @@ impl KvoxNode {
             self.metrics
                 .lease_read_hits_total
                 .fetch_add(1, Ordering::Relaxed);
-            let mut idx = self.shared.commit_index.load(Ordering::Acquire);
-            if self.shared.spec_pool_active.load(Ordering::Acquire) > 0 {
-                idx = idx.max(self.shared.max_curp_log_index.load(Ordering::Acquire));
-            }
-            idx
+            self.shared
+                .commit_index
+                .load(Ordering::Acquire)
+                .max(self.shared.max_curp_log_index.load(Ordering::Acquire))
         } else {
             self.metrics
                 .read_index_fallbacks_total
@@ -1256,13 +1275,13 @@ impl KvoxNode {
                     }
                     mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
                 })?;
-            rx.await.map_err(|_| NodeError::Canceled)??
+            rx.await
+                .map_err(|_| NodeError::Canceled)??
+                .max(self.shared.max_curp_log_index.load(Ordering::Acquire))
         };
 
-        if self.shared.applied_index.load(Ordering::Acquire) < required_index {
-            let mut watch_rx = self.applied_rx.clone();
-            let _ = watch_rx.wait_for(|&idx| idx >= required_index).await;
-        }
+        self.wait_applied_as_leader(required_index, term_before)
+            .await?;
 
         Ok(self.mvcc.eval_readonly_txn(txn)?)
     }
@@ -1467,6 +1486,7 @@ impl KvoxNode {
                 leader_id: self.leader_id(),
             }));
         }
+        let term_before = self.shared.term.load(Ordering::Acquire);
         let now_ms = self.clock.now_ms();
         let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
         let single_node = self.shared.voter_count.load(Ordering::Acquire) == 1;
@@ -1474,7 +1494,10 @@ impl KvoxNode {
             && self.shared.is_leader.load(Ordering::Acquire)
             && (single_node || now_ms < valid_until);
         let required_index = if lease_ok {
-            self.shared.commit_index.load(Ordering::Acquire)
+            self.shared
+                .commit_index
+                .load(Ordering::Acquire)
+                .max(self.shared.max_curp_log_index.load(Ordering::Acquire))
         } else {
             let (tx, rx) = oneshot::channel();
             self.read_tx
@@ -1485,12 +1508,12 @@ impl KvoxNode {
                     }
                     mpsc::error::TrySendError::Closed(_) => NodeError::Canceled,
                 })?;
-            rx.await.map_err(|_| NodeError::Canceled)??
+            rx.await
+                .map_err(|_| NodeError::Canceled)??
+                .max(self.shared.max_curp_log_index.load(Ordering::Acquire))
         };
-        if self.shared.applied_index.load(Ordering::Acquire) < required_index {
-            let mut watch_rx = self.applied_rx.clone();
-            let _ = watch_rx.wait_for(|&idx| idx >= required_index).await;
-        }
+        self.wait_applied_as_leader(required_index, term_before)
+            .await?;
         Ok(())
     }
 
@@ -3481,15 +3504,12 @@ impl RaftDriver {
             0
         };
 
-        self.node
-            .shared
-            .is_leader
-            .store(is_leader, Ordering::Release);
+        let prev_is_leader = self.node.shared.is_leader.swap(is_leader, Ordering::AcqRel);
         self.node
             .shared
             .leader_id
             .store(self.core.leader_id().unwrap_or(0), Ordering::Release);
-        self.node.shared.term.store(term, Ordering::Release);
+        let prev_term = self.node.shared.term.swap(term, Ordering::AcqRel);
         self.node
             .shared
             .commit_index
@@ -3506,6 +3526,14 @@ impl RaftDriver {
             .shared
             .spec_pool_active
             .store(self.core.spec_pool_len(), Ordering::Release);
+        self.node
+            .shared
+            .max_curp_log_index
+            .store(self.core.max_curp_log_index(), Ordering::Release);
+        if (prev_is_leader && !is_leader) || prev_term != term {
+            // Wake any reader awaiting `applied_index >= required_index` so it immediately returns NotLeader.
+            self.applied_tx.send_modify(|_| {});
+        }
 
         // Mirror gauges into Prometheus metrics.
         let now_ms = self.node.clock.now_ms();

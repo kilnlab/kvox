@@ -1101,17 +1101,22 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 
-# Write 256 KiB values until statvfs watermark proactively triggers NOSPACE!
-DISK_BLOB=$(python3 -c "print('D' * 262144)")
+# Write incompressible 64 KiB random values (strictly < Linux 128 KiB MAX_ARG_STRLEN & non-LZ4-compressible!)
+# until statvfs watermark proactively triggers NOSPACE!
+DISK_BLOB=$(python3 -c "import os,base64; print(base64.b64encode(os.urandom(48000)).decode())")
 GOT_DISK_NOSPACE=0
-for i in $(seq 1 240); do
+for i in $(seq 1 360); do
   OUT=$("$ETCDCTL" --endpoints=127.0.0.1:25851 put "disk/k/${i}" "$DISK_BLOB" 2>&1 || true)
   if echo "$OUT" | grep -q "database space exceeded"; then
     GOT_DISK_NOSPACE=1
     break
   fi
-  if (( i % 10 == 0 )); then
-    sleep 0.2
+  if ! echo "$OUT" | grep -qx "OK"; then
+    echo "FAIL: unexpected disk watermark put error at i=${i}: $OUT" >&2
+    exit 1
+  fi
+  if (( i % 20 == 0 )); then
+    sleep 0.15
   fi
 done
 if [[ "$GOT_DISK_NOSPACE" != "1" ]]; then

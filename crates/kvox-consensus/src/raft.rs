@@ -162,6 +162,11 @@ pub struct RaftCore {
     /// last_non_curp_index`, every unapplied entry is in `spec_pool`, allowing exact
     /// speculative evaluation for conflict-free `DeleteRange` and `Txn` fast-path commands.
     last_non_curp_index: LogIndex,
+    /// Highest Raft log index appended by THIS leader for a CURP proposal in the current term.
+    /// Linearizable reads (both `LeaseRead` and Batched `ReadIndex`) must wait for
+    /// `commit_index.max(max_curp_log_index)` to apply so a 1-RTT CURP fast-path write is
+    /// strictly visible to every subsequent linearizable read (Read-Your-Writes linearizability).
+    max_curp_log_index: LogIndex,
 
     // Staging buffers for Ready
     next_batch_id: u64,
@@ -321,6 +326,7 @@ impl RaftCore {
             pending_reads: VecDeque::new(),
             spec_pool,
             last_non_curp_index: persisted_index,
+            max_curp_log_index: 0,
             next_batch_id: 1,
             dirty_hard_state: false,
             dirty_cluster_config: None,
@@ -595,6 +601,11 @@ impl RaftCore {
     #[inline]
     pub fn last_non_curp_index(&self) -> LogIndex {
         self.last_non_curp_index
+    }
+
+    #[inline]
+    pub fn max_curp_log_index(&self) -> LogIndex {
+        self.max_curp_log_index
     }
 
     pub fn committed_curp_snapshot_ids(&self) -> Vec<ProposeId> {
@@ -930,6 +941,7 @@ impl RaftCore {
                 self.log.append(entry.clone());
                 self.pending_entries.push(entry);
                 self.last_non_curp_index = idx;
+                self.max_curp_log_index = self.max_curp_log_index.max(idx);
                 self.broadcast_append(now_ms, false);
                 Some(idx)
             } else {
@@ -965,6 +977,7 @@ impl RaftCore {
             };
             self.log.append(entry.clone());
             self.pending_entries.push(entry);
+            self.max_curp_log_index = self.max_curp_log_index.max(idx);
             self.pending_curp_inserts.push(spec);
             // Deferred until Leader's OWN local WAL fsync completes (1 RTT total!).
             self.pending_deferred_curp_acks.push(CurpFastAck {
@@ -1015,10 +1028,9 @@ impl RaftCore {
         if self.term_start_index == 0 || self.commit_index < self.term_start_index {
             return Err(ConsensusError::LeaderNotReady);
         }
+        let read_index = self.commit_index.max(self.max_curp_log_index);
         if self.has_valid_lease(now_ms) {
-            return Ok(LinearizableReadDecision::LeaseImmediate {
-                read_index: self.commit_index,
-            });
+            return Ok(LinearizableReadDecision::LeaseImmediate { read_index });
         }
 
         // Batched ReadIndex fallback: coalesce concurrent reads into a single quorum round.
@@ -1028,7 +1040,7 @@ impl RaftCore {
         let need_new_round = self
             .pending_reads
             .back()
-            .is_none_or(|r| r.read_index < self.commit_index);
+            .is_none_or(|r| r.read_index < read_index);
         if need_new_round {
             self.current_read_round += 1;
             self.broadcast_append(now_ms, true);
@@ -1036,7 +1048,7 @@ impl RaftCore {
         let required_round = self.current_read_round;
         self.pending_reads.push_back(PendingRead {
             read_id,
-            read_index: self.commit_index,
+            read_index,
             required_round,
         });
         Ok(LinearizableReadDecision::ReadIndexPending { read_id })
@@ -1623,6 +1635,7 @@ impl RaftCore {
         self.lease_valid_until_ms = 0;
         self.lead_transferee = None;
         self.term_start_index = 0;
+        self.max_curp_log_index = 0;
         self.pre_votes_granted.clear();
         self.votes_granted.clear();
         self.recovered_spec_entries.clear();
@@ -1673,6 +1686,7 @@ impl RaftCore {
         self.term_lease_disabled = false;
         self.lead_transferee = None;
         self.leader_id = None;
+        self.max_curp_log_index = 0;
         self.votes_granted.clear();
         self.votes_granted.insert(self.cfg.node_id);
         self.recovered_spec_entries = self.spec_pool.snapshot();
@@ -1712,6 +1726,7 @@ impl RaftCore {
         self.lease_valid_until_ms = 0;
         self.term_lease_disabled = false;
         self.lead_transferee = None;
+        self.max_curp_log_index = 0;
         self.next_heartbeat_ms = now_ms + self.cfg.heartbeat_interval_ms;
         self.next_check_quorum_ms = now_ms + self.cfg.election_timeout_min_ms;
 
