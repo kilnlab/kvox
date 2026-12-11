@@ -1079,12 +1079,24 @@ impl WatchHub {
 
             if events.len() == 1 {
                 // Zero-allocation single-event fast path (covers all Put / single DeleteRange).
-                // Every synced watcher lives in at most one index, so no deduplication map is needed.
+                // Build protobuf `Event` lazily AT MOST ONCE per `(prev_kv = false/true)` mode
+                // across all matching watchers (`Bytes::clone` is an atomic refcount bump!).
                 let ev = &events[0];
+                let mut proto_no_prev: Option<kvox_proto::mvccpb::Event> = None;
+                let mut proto_with_prev: Option<kvox_proto::mvccpb::Event> = None;
                 let mut dispatch = |w: &Arc<Watcher>| {
                     if revision < w.next_rev.load(Ordering::Acquire) || !w.accepts(ev) {
                         return;
                     }
+                    let proto_ev = if w.prev_kv {
+                        proto_with_prev
+                            .get_or_insert_with(|| ev.to_proto(true))
+                            .clone()
+                    } else {
+                        proto_no_prev
+                            .get_or_insert_with(|| ev.to_proto(false))
+                            .clone()
+                    };
                     let resp = WatchResponse {
                         header: Some(header),
                         watch_id: w.watch_id,
@@ -1093,7 +1105,7 @@ impl WatchHub {
                         compact_revision: 0,
                         cancel_reason: String::new(),
                         fragment: false,
-                        events: vec![ev.to_proto(w.prev_kv)],
+                        events: vec![proto_ev],
                     };
                     match w.tx.try_send(resp) {
                         Ok(()) => {

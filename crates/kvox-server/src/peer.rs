@@ -64,6 +64,8 @@ fn estimate_msg_bytes(msg: &RaftMessage) -> usize {
         RaftMessage::RequestVoteResp { spec_pool, .. } => {
             128 + spec_pool.iter().map(|s| s.data.len() + 64).sum::<usize>()
         }
+        RaftMessage::ForwardProposeReq { data, .. } => 128 + data.len(),
+        RaftMessage::ForwardProposeResp { payload, .. } => 128 + payload.len(),
         _ => 128,
     }
 }
@@ -196,14 +198,31 @@ struct OutQueueInner {
     ctrl_bytes: usize,
     data_items: VecDeque<(RaftMessage, usize)>,
     data_bytes: usize,
+    /// Parked idle peer connection (`peer_latency_ms == 0`) enabling zero-hop non-blocking
+    /// direct writes from `RaftDriver` (eliminating 2 cross-task Tokio wakeups per heartbeat RTT).
+    idle_conn: Option<PeerConn>,
+    pending_partial: BytesMut,
+    needs_tls_flush: bool,
+    fast_scratch: BytesMut,
+    fast_frame: BytesMut,
     closed: bool,
+}
+
+enum OutboundWork {
+    Closed,
+    FlushOnly { partial: BytesMut, tls_flush: bool },
+    Msg(RaftMessage),
 }
 
 /// Bounded two-tier priority outbound queue per peer (zero `mpsc::unbounded_channel`):
 /// - Control frames (`RequestVote*`, `PreVote*`, `TimeoutNow`, `InstallSnapshot*Resp`,
-///   heartbeats, `AlarmReport`) occupy a dedicated priority tier that is NEVER evicted by
-///   bulk replication frames and is always drained first.
-/// - Bulk frames (`AppendEntries` with entries, snapshot payloads) are bounded drop-oldest.
+///   heartbeats, `AlarmReport`, `ReadIndex*`) occupy a dedicated priority tier that is NEVER
+///   evicted by bulk replication frames and is always drained first.
+/// - Bulk frames (`AppendEntries` with entries, snapshot payloads, forwarded writes) are bounded
+///   drop-oldest.
+/// - When the peer connection is established and idle (`peer_latency_ms == 0`), small/control
+///   frames execute a zero-hop non-blocking `try_write` / `write_tls` directly on the caller
+///   thread, falling back cleanly to `outbound_peer_loop` on `WouldBlock` or partial writes.
 pub struct PeerOutQueue {
     inner: Mutex<OutQueueInner>,
     notify: Notify,
@@ -217,6 +236,11 @@ impl PeerOutQueue {
                 ctrl_bytes: 0,
                 data_items: VecDeque::with_capacity(64),
                 data_bytes: 0,
+                idle_conn: None,
+                pending_partial: BytesMut::new(),
+                needs_tls_flush: false,
+                fast_scratch: BytesMut::with_capacity(2048),
+                fast_frame: BytesMut::with_capacity(2048),
                 closed: false,
             }),
             notify: Notify::new(),
@@ -230,6 +254,64 @@ impl PeerOutQueue {
         if q.closed {
             return;
         }
+        // Zero-hop non-blocking direct send fast lane for heartbeats, ReadIndex, and write batches
+        // up to 128 KiB (covers Put c=256/512 & Mixed AppendEntries without a Tokio wakeup hop!).
+        if q.ctrl_items.is_empty()
+            && q.data_items.is_empty()
+            && q.pending_partial.is_empty()
+            && !q.needs_tls_flush
+            && sz <= 128 * 1024
+        {
+            if let Some(mut conn) = q.idle_conn.take() {
+                q.fast_frame.clear();
+                {
+                    let OutQueueInner {
+                        ref mut fast_scratch,
+                        ref mut fast_frame,
+                        ..
+                    } = *q;
+                    append_framed(&msg, fast_scratch, fast_frame);
+                }
+                match conn.try_write_direct(&q.fast_frame) {
+                    DirectWriteOutcome::Complete => {
+                        if q.fast_frame.capacity() > 256 * 1024 {
+                            q.fast_frame = BytesMut::with_capacity(4096);
+                        }
+                        if q.fast_scratch.capacity() > 256 * 1024 {
+                            q.fast_scratch = BytesMut::with_capacity(4096);
+                        }
+                        q.idle_conn = Some(conn);
+                        return;
+                    }
+                    DirectWriteOutcome::PartialPlain(written) => {
+                        let OutQueueInner {
+                            ref fast_frame,
+                            ref mut pending_partial,
+                            ..
+                        } = *q;
+                        pending_partial.extend_from_slice(&fast_frame[written..]);
+                        q.idle_conn = Some(conn);
+                        drop(q);
+                        self.notify.notify_one();
+                        return;
+                    }
+                    DirectWriteOutcome::NeedsTlsFlush => {
+                        q.needs_tls_flush = true;
+                        q.idle_conn = Some(conn);
+                        drop(q);
+                        self.notify.notify_one();
+                        return;
+                    }
+                    DirectWriteOutcome::WouldBlock => {
+                        q.idle_conn = Some(conn);
+                    }
+                    DirectWriteOutcome::Broken => {
+                        // Drop broken connection so outbound_peer_loop reconnects cleanly.
+                    }
+                }
+            }
+        }
+
         if is_ctrl {
             while !q.ctrl_items.is_empty()
                 && (q.ctrl_items.len() >= MAX_PEER_CTRL_MSGS
@@ -260,7 +342,10 @@ impl PeerOutQueue {
     }
 
     fn close(&self) {
-        self.inner.lock().closed = true;
+        let mut q = self.inner.lock();
+        q.closed = true;
+        q.idle_conn = None;
+        drop(q);
         self.notify.notify_waiters();
     }
 
@@ -281,16 +366,35 @@ impl PeerOutQueue {
         Self::pop_locked(&mut q)
     }
 
-    async fn pop(&self) -> Option<RaftMessage> {
+    async fn wait_for_work(
+        &self,
+        stream: &mut Option<PeerConn>,
+        allow_direct: bool,
+    ) -> OutboundWork {
         loop {
             let notified = self.notify.notified();
             {
                 let mut q = self.inner.lock();
+                if !q.pending_partial.is_empty() || q.needs_tls_flush {
+                    if stream.is_none() {
+                        *stream = q.idle_conn.take();
+                    }
+                    let partial = q.pending_partial.split();
+                    let tls_flush = q.needs_tls_flush;
+                    q.needs_tls_flush = false;
+                    return OutboundWork::FlushOnly { partial, tls_flush };
+                }
                 if let Some(msg) = Self::pop_locked(&mut q) {
-                    return Some(msg);
+                    if stream.is_none() {
+                        *stream = q.idle_conn.take();
+                    }
+                    return OutboundWork::Msg(msg);
                 }
                 if q.closed {
-                    return None;
+                    return OutboundWork::Closed;
+                }
+                if allow_direct && stream.is_some() {
+                    q.idle_conn = stream.take();
                 }
             }
             notified.await;
@@ -487,6 +591,26 @@ impl PeerTransport {
             .read()
             .get(&peer_id)
             .is_none_or(|c| c.supports_stream_snapshot())
+    }
+
+    /// Returns whether `peer_id` has completed a `KVPX` handshake advertising Raft §6.4
+    /// Follower-local `ReadIndex` (`PEER_FEAT_FOLLOWER_READ_INDEX`).
+    #[inline]
+    pub fn peer_supports_follower_read_index(&self, peer_id: NodeId) -> bool {
+        self.peer_caps
+            .read()
+            .get(&peer_id)
+            .is_some_and(|c| c.supports_follower_read_index())
+    }
+
+    /// Returns whether `peer_id` has completed a `KVPX` handshake advertising zero-copy
+    /// binary proposal forwarding (`PEER_FEAT_PEER_FORWARD`).
+    #[inline]
+    pub fn peer_supports_peer_forward(&self, peer_id: NodeId) -> bool {
+        self.peer_caps
+            .read()
+            .get(&peer_id)
+            .is_some_and(|c| c.supports_peer_forward())
     }
 
     /// Returns a cloned handle to `peer_id`'s bounded outbound queue (used by async
@@ -691,6 +815,15 @@ async fn read_peer_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .insert(authenticated_sender_id, negotiated);
 
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
+    // Single reusable pinned timer for the lifetime of this peer TCP connection —
+    // ZERO `Box::pin(tokio::time::sleep)` heap allocations, ZERO timer-wheel churn, and
+    // ZERO `clock_gettime` syscalls per heartbeat!
+    let idle_check_interval = (PEER_IDLE_READ_TIMEOUT / 2).max(Duration::from_secs(1));
+    let idle_sleep = tokio::time::sleep(idle_check_interval);
+    tokio::pin!(idle_sleep);
+    let mut timer_is_partial = false;
+    let mut rx_seq: u64 = 0;
+    let mut last_checked_rx_seq: u64 = 0;
     loop {
         // Drain every complete frame already buffered in `read_buf` with zero syscalls and zero timers!
         loop {
@@ -759,30 +892,22 @@ async fn read_peer_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
 
         let is_partial_frame = !read_buf.is_empty();
-        let read_timeout = if is_partial_frame {
-            PEER_FRAME_BODY_TIMEOUT
-        } else {
-            PEER_IDLE_READ_TIMEOUT
+        let n = match read_buf_with_reusable_timeout(
+            &mut stream,
+            &mut read_buf,
+            is_partial_frame,
+            idle_check_interval,
+            idle_sleep.as_mut(),
+            &mut timer_is_partial,
+            &mut rx_seq,
+            &mut last_checked_rx_seq,
+            shutdown,
+        )
+        .await?
+        {
+            Some(n) => n,
+            None => return Ok(()),
         };
-        let n_res = tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    return Ok(());
-                }
-                continue;
-            }
-            res = tokio::time::timeout(read_timeout, stream.read_buf(&mut read_buf)) => res,
-        };
-        let n = n_res.map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                if is_partial_frame {
-                    "peer frame body read timeout"
-                } else {
-                    "peer inbound idle read timeout"
-                },
-            )
-        })??;
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -792,12 +917,169 @@ async fn read_peer_stream<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// Reads into `read_buf` reusing a single connection-scoped pinned `Sleep` timer so hot
+/// Raft `AppendEntries` / `ReadIndex` heartbeats incur ZERO heap allocations, ZERO timer-wheel
+/// insertions/removals, and ZERO `clock_gettime` syscalls while preserving exact idle & Slowloris
+/// partial-frame timeouts.
+#[allow(clippy::too_many_arguments)]
+async fn read_buf_with_reusable_timeout<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    read_buf: &mut BytesMut,
+    is_partial_frame: bool,
+    idle_check_interval: Duration,
+    mut idle_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+    timer_is_partial: &mut bool,
+    rx_seq: &mut u64,
+    last_checked_rx_seq: &mut u64,
+    shutdown: &mut watch::Receiver<bool>,
+) -> std::io::Result<Option<usize>> {
+    use std::future::Future;
+    use std::task::Poll;
+
+    if is_partial_frame {
+        idle_sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + PEER_FRAME_BODY_TIMEOUT);
+        *timer_is_partial = true;
+    } else if *timer_is_partial {
+        idle_sleep
+            .as_mut()
+            .reset(tokio::time::Instant::now() + idle_check_interval);
+        *timer_is_partial = false;
+        *last_checked_rx_seq = *rx_seq;
+    }
+
+    loop {
+        if *shutdown.borrow() {
+            return Ok(None);
+        }
+        enum Step {
+            Read(std::io::Result<usize>),
+            ShutdownChanged(bool),
+            TimerFired,
+        }
+        let step = {
+            let read_fut = stream.read_buf(read_buf);
+            tokio::pin!(read_fut);
+            let sd_fut = shutdown.changed();
+            tokio::pin!(sd_fut);
+
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = read_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Step::Read(res));
+                }
+                if let Poll::Ready(res) = sd_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Step::ShutdownChanged(res.is_ok()));
+                }
+                if idle_sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Step::TimerFired);
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match step {
+            Step::Read(res) => {
+                if let Ok(n) = res {
+                    if n > 0 {
+                        *rx_seq = rx_seq.wrapping_add(1);
+                    }
+                }
+                return res.map(Some);
+            }
+            Step::ShutdownChanged(ok) => {
+                if !ok || *shutdown.borrow() {
+                    return Ok(None);
+                }
+            }
+            Step::TimerFired => {
+                if *timer_is_partial {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "peer frame body read timeout",
+                    ));
+                }
+                if *rx_seq == *last_checked_rx_seq {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "peer inbound idle read timeout",
+                    ));
+                }
+                *last_checked_rx_seq = *rx_seq;
+                idle_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + idle_check_interval);
+            }
+        }
+    }
+}
+
+enum DirectWriteOutcome {
+    Complete,
+    PartialPlain(usize),
+    NeedsTlsFlush,
+    WouldBlock,
+    Broken,
+}
+
 enum PeerConn {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl PeerConn {
+    fn try_write_direct(&mut self, payload: &[u8]) -> DirectWriteOutcome {
+        match self {
+            Self::Plain(tcp) => match tcp.try_write(payload) {
+                Ok(n) if n == payload.len() => DirectWriteOutcome::Complete,
+                Ok(0) => DirectWriteOutcome::Broken,
+                Ok(n) => DirectWriteOutcome::PartialPlain(n),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    DirectWriteOutcome::WouldBlock
+                }
+                Err(_) => DirectWriteOutcome::Broken,
+            },
+            Self::Tls(tls) => {
+                let (tcp, tls_conn) = tls.get_mut();
+                if tls_conn.wants_write() {
+                    return DirectWriteOutcome::WouldBlock;
+                }
+                if std::io::Write::write_all(&mut tls_conn.writer(), payload).is_err() {
+                    return DirectWriteOutcome::Broken;
+                }
+                struct NonBlockingTcpWriter<'a>(&'a TcpStream);
+                impl std::io::Write for NonBlockingTcpWriter<'_> {
+                    #[inline]
+                    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                        self.0.try_write(buf)
+                    }
+                    #[inline]
+                    fn flush(&mut self) -> std::io::Result<()> {
+                        Ok(())
+                    }
+                }
+                while tls_conn.wants_write() {
+                    match tls_conn.write_tls(&mut NonBlockingTcpWriter(tcp)) {
+                        Ok(0) => return DirectWriteOutcome::Broken,
+                        Ok(_) => {}
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            return DirectWriteOutcome::NeedsTlsFlush;
+                        }
+                        Err(_) => return DirectWriteOutcome::Broken,
+                    }
+                }
+                DirectWriteOutcome::Complete
+            }
+        }
+    }
+
+    async fn flush_only(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(_) => Ok(()),
+            Self::Tls(s) => s.flush().await,
+        }
+    }
+
     async fn write_all_and_flush(&mut self, payload: &[u8]) -> std::io::Result<()> {
         match self {
             Self::Plain(s) => s.write_all(payload).await,
@@ -839,9 +1121,10 @@ async fn outbound_peer_loop(
     let mut stream: Option<PeerConn> = None;
     let mut write_buf = BytesMut::with_capacity(64 * 1024);
     let mut frame_scratch = BytesMut::with_capacity(16 * 1024);
+    let allow_direct = peer_latency_ms == 0;
 
     loop {
-        let first = tokio::select! {
+        let work = tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break;
@@ -854,12 +1137,36 @@ async fn outbound_peer_loop(
                 }
                 continue;
             }
-            msg = queue.pop() => {
-                match msg {
-                    Some(m) => m,
-                    None => break,
+            w = queue.wait_for_work(&mut stream, allow_direct) => w,
+        };
+
+        let first = match work {
+            OutboundWork::Closed => break,
+            OutboundWork::FlushOnly { partial, tls_flush } => {
+                if let Some(ref mut conn) = stream {
+                    let res = if !partial.is_empty() {
+                        write_with_lazy_timeout(conn, &partial, PEER_WRITE_TIMEOUT).await
+                    } else if tls_flush {
+                        tokio::time::timeout(PEER_WRITE_TIMEOUT, conn.flush_only())
+                            .await
+                            .map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "peer tls flush timeout",
+                                )
+                            })
+                            .and_then(|r| r)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = res {
+                        tracing::debug!(peer_id, %endpoint, error = %e, "peer direct flush error, reconnecting");
+                        stream = None;
+                    }
                 }
+                continue;
             }
+            OutboundWork::Msg(m) => m,
         };
 
         // Optional WAN one-way latency injection (used for reproducible WAN benchmarks).

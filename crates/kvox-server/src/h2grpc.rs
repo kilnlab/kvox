@@ -23,29 +23,26 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{
-    header, HeaderMap, HeaderName, HeaderValue, Method, Request as HttpRequest,
-    Response as HttpResponse, StatusCode,
+    header, HeaderMap, HeaderValue, Method, Request as HttpRequest, Response as HttpResponse,
+    StatusCode,
 };
 use http_body::{Body as HttpBody, Frame};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
-use kvox_consensus::Clock;
 use kvox_mvcc::{
-    CommandResult, DeleteRangeCmd, DeleteRangeOutput, KvSliceRef, PutCmd, PutOutput, RangeCmd,
-    RangeOutput, StateMachineCommand, StoredKv, TxnCmd, TxnOpResult, TxnOutput,
+    DeleteRangeOutput, KvSliceRef, PutOutput, RangeOutput, StoredKv, TxnOpResult, TxnOutput,
 };
 use kvox_proto::curppb::curp_server::CurpServer;
-use kvox_proto::etcdserverpb;
 use kvox_proto::etcdserverpb::auth_server::AuthServer;
 use kvox_proto::etcdserverpb::cluster_server::ClusterServer;
 use kvox_proto::etcdserverpb::kv_server::KvServer;
@@ -56,21 +53,19 @@ use kvox_proto::healthpb::health_server::HealthServer;
 use kvox_proto::v3electionpb::election_server::ElectionServer;
 use kvox_proto::v3lockpb::lock_server::LockServer;
 use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
-use prost::Message as ProstMessage;
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch as tokio_watch, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch as tokio_watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tonic::body::BoxBody;
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tonic::Status;
 use tower_service::Service;
 
-use crate::grpc::{map_node_err, GrpcService, PeerCertCn, ETCD_COMPAT_VERSION};
+use crate::grpc::{GrpcService, PeerCertCn, ETCD_COMPAT_VERSION};
 use crate::metrics::AtomicLatencyHistogram;
-use crate::node::{AuthCreds, KvoxNode, NodeError, NodeResult, ReadBatchSlot};
+use crate::node::{KvoxNode, NodeError};
 use crate::resource::InFlightByteLimiter;
 use crate::tls::{extract_cert_common_name, ReloadableTlsAcceptor};
 
@@ -83,8 +78,7 @@ const MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
 const INITIAL_STREAM_WINDOW_SIZE: u32 = 512 * 1024;
 const INITIAL_CONN_WINDOW_SIZE: u32 = 2 * 1024 * 1024;
 const MAX_H2_FRAME_SIZE: u32 = 256 * 1024;
-const INFLIGHT_ADMISSION_THRESHOLD_BYTES: usize = 8 * 1024;
-const INLINE_SEND_DATA_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const INFLIGHT_ADMISSION_THRESHOLD_BYTES: usize = 8 * 1024;
 const H1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const H2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -211,79 +205,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RewindIo<S> {
     }
 }
 
-const H2_READ_PASSTHROUGH: u8 = 0;
-const H2_READ_ARM_ONCE: u8 = 1;
-const H2_READ_DRAINED: u8 = 2;
-
-/// HTTP/2 I/O adapter for `serve_h2_connection` that delivers two RFC-preserving optimizations:
-/// 1. Suppresses redundant `EAGAIN` `poll_read` syscalls during multi-stream `poll_accept`
-///    batch draining once the first `poll_accept` has already drained the socket and registered
-///    the task waker with the reactor (`H2_READ_ARM_ONCE` -> `H2_READ_DRAINED`).
-/// 2. Reports `is_write_vectored() == false` so `h2::codec::FramedWrite` uses its 1024-byte
-///    inline coalescing threshold (instead of 256 bytes), packing entire batches of unary gRPC
-///    responses (`HEADERS + DATA + TRAILERS`) into a single `write()` syscall / TLS record!
-struct BatchH2Io<S> {
-    inner: S,
-    read_state: Arc<AtomicU8>,
-}
-
-impl<S> BatchH2Io<S> {
-    fn new(inner: S, read_state: Arc<AtomicU8>) -> Self {
-        Self { inner, read_state }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for BatchH2Io<S> {
-    #[inline]
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let state = self.read_state.load(Ordering::Relaxed);
-        if state == H2_READ_DRAINED {
-            return Poll::Pending;
-        }
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if res.is_pending() && state == H2_READ_ARM_ONCE {
-            self.read_state.store(H2_READ_DRAINED, Ordering::Relaxed);
-        }
-        res
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for BatchH2Io<S> {
-    #[inline]
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    #[inline]
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    #[inline]
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-
-    #[inline]
-    fn is_write_vectored(&self) -> bool {
-        false
-    }
-}
-
 /// Response body wrapper enforcing a `grpc-timeout` deadline across streaming responses by
 /// emitting canonical gRPC `DEADLINE_EXCEEDED` HTTP/2 trailers (instead of `RST_STREAM`).
-struct DeadlineBody {
-    inner: BoxBody,
-    sleep: Pin<Box<tokio::time::Sleep>>,
-    expired: bool,
+pub(crate) struct DeadlineBody {
+    pub(crate) inner: BoxBody,
+    pub(crate) sleep: Pin<Box<tokio::time::Sleep>>,
+    pub(crate) expired: bool,
 }
 
 impl HttpBody for DeadlineBody {
@@ -317,14 +244,14 @@ impl HttpBody for DeadlineBody {
 }
 
 /// Shared admission state lazily allocated ONLY when a request exceeds 8 KiB or trips a limit.
-struct LazyAdmissionState {
-    held_permits: parking_lot::Mutex<SmallVec<[OwnedSemaphorePermit; 4]>>,
-    rejected_oversize: AtomicBool,
-    rejected_inflight: AtomicBool,
+pub(crate) struct LazyAdmissionState {
+    pub(crate) held_permits: parking_lot::Mutex<SmallVec<[OwnedSemaphorePermit; 4]>>,
+    pub(crate) rejected_oversize: AtomicBool,
+    pub(crate) rejected_inflight: AtomicBool,
 }
 
 impl LazyAdmissionState {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             held_permits: parking_lot::Mutex::new(SmallVec::new()),
             rejected_oversize: AtomicBool::new(false),
@@ -415,92 +342,6 @@ impl HttpBody for ByteLimitedIncomingBody {
     }
 }
 
-/// Bridges an `h2::RecvStream` into `http_body::Body` for `tonic::service::Routes` fallback
-/// (streaming RPCs, `gzip` requests, control-plane services, and follower forwarding), enforcing
-/// `max_request_bytes` and `InFlightByteLimiter` BEFORE releasing HTTP/2 receive flow-control window.
-struct H2LimitedBody {
-    recv: h2::RecvStream,
-    limiter: Arc<InFlightByteLimiter>,
-    metrics: Arc<crate::metrics::ServerMetrics>,
-    state: Arc<LazyAdmissionState>,
-    total_bytes: usize,
-    acquired_bytes: usize,
-    max_bytes: usize,
-    is_client_stream: bool,
-    data_done: bool,
-}
-
-impl HttpBody for H2LimitedBody {
-    type Data = Bytes;
-    type Error = Status;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if !self.data_done {
-            match self.recv.poll_data(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(Status::unavailable(e.to_string()))));
-                }
-                Poll::Ready(Some(Ok(chunk))) => {
-                    let len = chunk.len();
-                    if !self.is_client_stream && len > 0 {
-                        self.total_bytes = self.total_bytes.saturating_add(len);
-                        if self.total_bytes > self.max_bytes {
-                            self.state.held_permits.lock().clear();
-                            self.state.rejected_oversize.store(true, Ordering::Release);
-                            return Poll::Ready(Some(Err(Status::resource_exhausted(
-                                "etcdserver: request is too large",
-                            ))));
-                        }
-                        if self.total_bytes >= INFLIGHT_ADMISSION_THRESHOLD_BYTES {
-                            let delta = self.total_bytes.saturating_sub(self.acquired_bytes);
-                            if delta > 0 {
-                                match self.limiter.try_acquire(delta) {
-                                    Some(permit) => {
-                                        self.acquired_bytes = self.total_bytes;
-                                        self.state.held_permits.lock().push(permit);
-                                    }
-                                    None => {
-                                        self.state.held_permits.lock().clear();
-                                        self.state.rejected_inflight.store(true, Ordering::Release);
-                                        self.metrics
-                                            .inflight_rejected_total
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        return Poll::Ready(Some(Err(Status::resource_exhausted(
-                                            "etcdserver: too many in-flight request bytes",
-                                        ))));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if len > 0 {
-                        let _ = self.recv.flow_control().release_capacity(len);
-                    }
-                    return Poll::Ready(Some(Ok(Frame::data(chunk))));
-                }
-                Poll::Ready(None) => {
-                    self.data_done = true;
-                }
-            }
-        }
-
-        match self.recv.poll_trailers(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(Some(tr))) => Poll::Ready(Some(Ok(Frame::trailers(tr)))),
-            Poll::Ready(Ok(None)) => Poll::Ready(None),
-            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(Status::unavailable(e.to_string())))),
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.recv.is_end_stream()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Zero-allocation canonical protobuf wire encoders (100% prost wire-identical)
 // ---------------------------------------------------------------------------
@@ -573,7 +414,7 @@ fn decode_varint_slice(buf: &[u8], pos: &mut usize) -> Option<u64> {
 /// Returns `None` for any complex query, empty key, or malformed wire encoding so the caller
 /// falls back to canonical `prost::Message::decode`.
 #[inline]
-fn parse_simple_range_payload(payload: &[u8]) -> Option<(&[u8], bool, bool)> {
+pub(crate) fn parse_simple_range_payload(payload: &[u8]) -> Option<(&[u8], bool, bool)> {
     let mut pos = 0usize;
     let mut key: &[u8] = &[];
     let mut serializable = false;
@@ -674,7 +515,7 @@ fn encode_kv_fields(kv: &StoredKv, keys_only: bool, dst: &mut BytesMut) {
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn encode_range_single_slice_grpc_frame(
+pub(crate) fn encode_range_single_slice_into(
     cluster_id: u64,
     member_id: u64,
     revision: i64,
@@ -682,7 +523,7 @@ fn encode_range_single_slice_grpc_frame(
     kv: Option<KvSliceRef<'_>>,
     keys_only: bool,
     dst: &mut BytesMut,
-) -> Bytes {
+) {
     let hdr_len = header_encoded_len(cluster_id, member_id, revision, raft_term);
     let mut msg_len = 1 + encoded_len_varint(hdr_len as u64) + hdr_len;
     let kv_len = if let Some(stored) = kv {
@@ -712,7 +553,23 @@ fn encode_range_single_slice_grpc_frame(
         encode_key(4, WireType::Varint, dst);
         encode_varint(1, dst);
     }
+}
 
+#[cfg(test)]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn encode_range_single_slice_grpc_frame(
+    cluster_id: u64,
+    member_id: u64,
+    revision: i64,
+    raft_term: u64,
+    kv: Option<KvSliceRef<'_>>,
+    keys_only: bool,
+    dst: &mut BytesMut,
+) -> Bytes {
+    encode_range_single_slice_into(
+        cluster_id, member_id, revision, raft_term, kv, keys_only, dst,
+    );
     dst.split().freeze()
 }
 
@@ -790,6 +647,23 @@ fn encode_range_output_fields(
 }
 
 #[inline]
+pub(crate) fn encode_range_output_into(
+    cluster_id: u64,
+    member_id: u64,
+    raft_term: u64,
+    out: &RangeOutput,
+    keys_only: bool,
+    dst: &mut BytesMut,
+) {
+    let msg_len = range_output_encoded_len(cluster_id, member_id, raft_term, out, keys_only);
+    dst.reserve(5 + msg_len);
+    dst.put_u8(0);
+    dst.put_u32(msg_len as u32);
+    encode_range_output_fields(cluster_id, member_id, raft_term, out, keys_only, dst);
+}
+
+#[cfg(test)]
+#[inline]
 fn encode_range_output_grpc_frame(
     cluster_id: u64,
     member_id: u64,
@@ -798,11 +672,7 @@ fn encode_range_output_grpc_frame(
     keys_only: bool,
     dst: &mut BytesMut,
 ) -> Bytes {
-    let msg_len = range_output_encoded_len(cluster_id, member_id, raft_term, out, keys_only);
-    dst.reserve(5 + msg_len);
-    dst.put_u8(0);
-    dst.put_u32(msg_len as u32);
-    encode_range_output_fields(cluster_id, member_id, raft_term, out, keys_only, dst);
+    encode_range_output_into(cluster_id, member_id, raft_term, out, keys_only, dst);
     dst.split().freeze()
 }
 
@@ -843,6 +713,22 @@ fn encode_put_output_fields(
 }
 
 #[inline]
+pub(crate) fn encode_put_output_into(
+    cluster_id: u64,
+    member_id: u64,
+    raft_term: u64,
+    out: &PutOutput,
+    dst: &mut BytesMut,
+) {
+    let msg_len = put_output_encoded_len(cluster_id, member_id, raft_term, out);
+    dst.reserve(5 + msg_len);
+    dst.put_u8(0);
+    dst.put_u32(msg_len as u32);
+    encode_put_output_fields(cluster_id, member_id, raft_term, out, dst);
+}
+
+#[cfg(test)]
+#[inline]
 fn encode_put_output_grpc_frame(
     cluster_id: u64,
     member_id: u64,
@@ -850,11 +736,7 @@ fn encode_put_output_grpc_frame(
     out: &PutOutput,
     dst: &mut BytesMut,
 ) -> Bytes {
-    let msg_len = put_output_encoded_len(cluster_id, member_id, raft_term, out);
-    dst.reserve(5 + msg_len);
-    dst.put_u8(0);
-    dst.put_u32(msg_len as u32);
-    encode_put_output_fields(cluster_id, member_id, raft_term, out, dst);
+    encode_put_output_into(cluster_id, member_id, raft_term, out, dst);
     dst.split().freeze()
 }
 
@@ -900,6 +782,22 @@ fn encode_delete_output_fields(
 }
 
 #[inline]
+pub(crate) fn encode_delete_output_into(
+    cluster_id: u64,
+    member_id: u64,
+    raft_term: u64,
+    out: &DeleteRangeOutput,
+    dst: &mut BytesMut,
+) {
+    let msg_len = delete_output_encoded_len(cluster_id, member_id, raft_term, out);
+    dst.reserve(5 + msg_len);
+    dst.put_u8(0);
+    dst.put_u32(msg_len as u32);
+    encode_delete_output_fields(cluster_id, member_id, raft_term, out, dst);
+}
+
+#[cfg(test)]
+#[inline]
 fn encode_delete_output_grpc_frame(
     cluster_id: u64,
     member_id: u64,
@@ -907,11 +805,7 @@ fn encode_delete_output_grpc_frame(
     out: &DeleteRangeOutput,
     dst: &mut BytesMut,
 ) -> Bytes {
-    let msg_len = delete_output_encoded_len(cluster_id, member_id, raft_term, out);
-    dst.reserve(5 + msg_len);
-    dst.put_u8(0);
-    dst.put_u32(msg_len as u32);
-    encode_delete_output_fields(cluster_id, member_id, raft_term, out, dst);
+    encode_delete_output_into(cluster_id, member_id, raft_term, out, dst);
     dst.split().freeze()
 }
 
@@ -1000,6 +894,22 @@ fn encode_txn_output_fields(
 }
 
 #[inline]
+pub(crate) fn encode_txn_output_into(
+    cluster_id: u64,
+    member_id: u64,
+    raft_term: u64,
+    out: &TxnOutput,
+    dst: &mut BytesMut,
+) {
+    let msg_len = txn_output_encoded_len(cluster_id, member_id, raft_term, out);
+    dst.reserve(5 + msg_len);
+    dst.put_u8(0);
+    dst.put_u32(msg_len as u32);
+    encode_txn_output_fields(cluster_id, member_id, raft_term, out, dst);
+}
+
+#[cfg(test)]
+#[inline]
 fn encode_txn_output_grpc_frame(
     cluster_id: u64,
     member_id: u64,
@@ -1007,11 +917,7 @@ fn encode_txn_output_grpc_frame(
     out: &TxnOutput,
     dst: &mut BytesMut,
 ) -> Bytes {
-    let msg_len = txn_output_encoded_len(cluster_id, member_id, raft_term, out);
-    dst.reserve(5 + msg_len);
-    dst.put_u8(0);
-    dst.put_u32(msg_len as u32);
-    encode_txn_output_fields(cluster_id, member_id, raft_term, out, dst);
+    encode_txn_output_into(cluster_id, member_id, raft_term, out, dst);
     dst.split().freeze()
 }
 
@@ -1020,7 +926,7 @@ fn encode_txn_output_grpc_frame(
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct LocalHistBatch {
+pub(crate) struct LocalHistBatch {
     count: u64,
     sum_ns: u64,
     buckets: [u64; 11],
@@ -1029,7 +935,7 @@ struct LocalHistBatch {
 
 impl LocalHistBatch {
     #[inline]
-    fn record_ns(&mut self, ns: u64) {
+    pub(crate) fn record_ns(&mut self, ns: u64) {
         self.count += 1;
         self.sum_ns = self.sum_ns.saturating_add(ns);
         let idx = AtomicLatencyHistogram::bucket_index(ns);
@@ -1053,25 +959,30 @@ impl LocalHistBatch {
 }
 
 #[derive(Default)]
-struct ConnMetricsBatch {
-    grpc_started: u64,
-    grpc_ok: u64,
-    grpc_err: u64,
-    kv_range: u64,
-    lease_hits: u64,
-    read_index_fallbacks: u64,
-    kv_put: u64,
-    kv_delete: u64,
-    kv_txn: u64,
-    range_hist: LocalHistBatch,
-    put_hist: LocalHistBatch,
-    txn_hist: LocalHistBatch,
-    grpc_hist: LocalHistBatch,
+pub(crate) struct ConnMetricsBatch {
+    pub(crate) grpc_started: u64,
+    pub(crate) grpc_ok: u64,
+    pub(crate) grpc_err: u64,
+    pub(crate) kv_range: u64,
+    pub(crate) lease_hits: u64,
+    pub(crate) read_index_fallbacks: u64,
+    pub(crate) kv_put: u64,
+    pub(crate) kv_delete: u64,
+    pub(crate) kv_txn: u64,
+    pub(crate) range_hist: LocalHistBatch,
+    pub(crate) put_hist: LocalHistBatch,
+    pub(crate) txn_hist: LocalHistBatch,
+    pub(crate) grpc_hist: LocalHistBatch,
 }
 
 impl ConnMetricsBatch {
     #[inline]
-    fn flush(&mut self, m: &crate::metrics::ServerMetrics) {
+    pub(crate) fn pending_ops(&self) -> u64 {
+        self.grpc_started
+    }
+
+    #[inline]
+    pub(crate) fn flush(&mut self, m: &crate::metrics::ServerMetrics) {
         if self.grpc_started > 0 {
             m.grpc_started_total
                 .fetch_add(self.grpc_started, Ordering::Relaxed);
@@ -1125,215 +1036,28 @@ impl ConnMetricsBatch {
 // Hot unary fast-path state structs (connection-owned, zero per-RPC spawn)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FastKvMethod {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastKvMethod {
     Range,
     Put,
     DeleteRange,
     Txn,
 }
 
-#[inline]
-fn classify_fast_kv_method(path: &str) -> Option<FastKvMethod> {
-    match path {
-        "/etcdserverpb.KV/Range" => Some(FastKvMethod::Range),
-        "/etcdserverpb.KV/Put" => Some(FastKvMethod::Put),
-        "/etcdserverpb.KV/Txn" => Some(FastKvMethod::Txn),
-        "/etcdserverpb.KV/DeleteRange" => Some(FastKvMethod::DeleteRange),
-        _ => None,
-    }
-}
-
-struct CompletedFastReading {
-    method: FastKvMethod,
-    headers: HeaderMap,
-    raw_frame: Bytes,
-    respond: h2::server::SendResponse<Bytes>,
-    permits: SmallVec<[OwnedSemaphorePermit; 4]>,
-    rpc_t0: Instant,
-    deadline: Option<tokio::time::Instant>,
-}
-
-struct StagedBatchRead {
-    kind: PendingReadKind,
-    respond: h2::server::SendResponse<Bytes>,
-    fallback_req: FallbackKvReq,
-    permits: SmallVec<[OwnedSemaphorePermit; 4]>,
-    rpc_t0: Instant,
-    deadline: Option<tokio::time::Instant>,
-}
-
-struct ReadingFastStream {
-    method: FastKvMethod,
-    headers: HeaderMap,
-    recv: h2::RecvStream,
-    respond: h2::server::SendResponse<Bytes>,
-    buf: BytesMut,
-    held_permits: SmallVec<[OwnedSemaphorePermit; 4]>,
-    total_bytes: usize,
-    acquired_bytes: usize,
-    rpc_t0: Instant,
-    deadline: Option<tokio::time::Instant>,
-}
-
-enum PendingReadKind {
-    SingleKey { key: Bytes, keys_only: bool },
-    Range { cmd: RangeCmd, keys_only: bool },
-    ReadOnlyTxn { cmd: TxnCmd },
-}
-
-enum PendingReadStage {
-    WaitingReadIndex {
-        slot: Arc<ReadBatchSlot>,
-        enroll_term: u64,
-    },
-    WaitingApplied {
-        required_index: u64,
-        term: u64,
-    },
-}
-
-struct PendingH2Read {
-    stage: PendingReadStage,
-    kind: PendingReadKind,
-    respond: h2::server::SendResponse<Bytes>,
-    fallback_req: FallbackKvReq,
-    rpc_t0: Instant,
-    deadline: Option<tokio::time::Instant>,
-    _permits: SmallVec<[OwnedSemaphorePermit; 4]>,
-}
-
-/// Compact zero-copy fallback payload for rare leadership failover / forwarding / quota alarm
-/// paths — avoids cloning decoded proto structs (`RangeRequest`/`PutRequest`/`TxnRequest`) on
-/// every normal request!
-struct FallbackKvReq {
-    method: FastKvMethod,
-    payload: Bytes,
-    creds: AuthCreds,
-}
-
-struct PendingH2Write {
-    respond: h2::server::SendResponse<Bytes>,
-    fallback_req: FallbackKvReq,
-    rpc_t0: Instant,
-    deadline: Option<tokio::time::Instant>,
-    _permits: SmallVec<[OwnedSemaphorePermit; 4]>,
-}
-
-/// Reusable pre-allocated static HTTP/2 response headers and OK trailers templates.
-struct H2StaticHeaders {
-    ok_resp_headers: HeaderMap,
-    ok_trailers: HeaderMap,
-}
-
-impl H2StaticHeaders {
-    fn new() -> Self {
-        let mut ok_resp_headers = HeaderMap::with_capacity(1);
-        ok_resp_headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/grpc"),
-        );
-        let mut ok_trailers = HeaderMap::with_capacity(1);
-        ok_trailers.insert(
-            HeaderName::from_static("grpc-status"),
-            HeaderValue::from_static("0"),
-        );
-        Self {
-            ok_resp_headers,
-            ok_trailers,
+impl FastKvMethod {
+    #[inline]
+    pub(crate) fn as_path(self) -> &'static str {
+        match self {
+            Self::Range => "/etcdserverpb.KV/Range",
+            Self::Put => "/etcdserverpb.KV/Put",
+            Self::DeleteRange => "/etcdserverpb.KV/DeleteRange",
+            Self::Txn => "/etcdserverpb.KV/Txn",
         }
     }
 }
 
 #[inline]
-fn send_grpc_status_h2(mut respond: h2::server::SendResponse<Bytes>, status: Status) {
-    let http_resp = status.into_http();
-    let (parts, _) = http_resp.into_parts();
-    let _ = respond.send_response(HttpResponse::from_parts(parts, ()), true);
-}
-
-#[inline]
-fn send_grpc_unary_frame(
-    mut respond: h2::server::SendResponse<Bytes>,
-    frame: Bytes,
-    static_hdrs: &H2StaticHeaders,
-    deadline: Option<tokio::time::Instant>,
-) {
-    let mut resp = HttpResponse::new(());
-    *resp.headers_mut() = static_hdrs.ok_resp_headers.clone();
-    let Ok(mut send_stream) = respond.send_response(resp, false) else {
-        return;
-    };
-    if frame.len() <= INLINE_SEND_DATA_MAX_BYTES {
-        if send_stream.send_data(frame, false).is_ok() {
-            let _ = send_stream.send_trailers(static_hdrs.ok_trailers.clone());
-        }
-        return;
-    }
-    // Large response (>16 KiB): stream asynchronously under strict RFC 7540 flow control so
-    // the connection event loop never blocks and memory remains O(window).
-    let trailers = static_hdrs.ok_trailers.clone();
-    tokio::spawn(async move {
-        let mut rem = frame;
-        let deadline_sleep = deadline.map(|d| Box::pin(tokio::time::sleep_until(d)));
-        tokio::pin!(deadline_sleep);
-        while !rem.is_empty() {
-            send_stream.reserve_capacity(rem.len());
-            let cap_res = if let Some(sl) = deadline_sleep.as_mut().as_pin_mut() {
-                tokio::select! {
-                    biased;
-                    _ = sl => {
-                        let mut tr = HeaderMap::new();
-                        let _ = Status::deadline_exceeded("grpc-timeout deadline exceeded")
-                            .add_header(&mut tr);
-                        let _ = send_stream.send_trailers(tr);
-                        return;
-                    }
-                    r = std::future::poll_fn(|cx| send_stream.poll_capacity(cx)) => r,
-                }
-            } else {
-                std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await
-            };
-            match cap_res {
-                Some(Ok(cap)) if cap > 0 => {
-                    let chunk = rem.split_to(cap.min(rem.len()));
-                    if send_stream.send_data(chunk, false).is_err() {
-                        return;
-                    }
-                }
-                _ => return,
-            }
-        }
-        let _ = send_stream.send_trailers(trailers);
-    });
-}
-
-#[inline]
-fn extract_auth_creds_if_enabled(
-    node: &KvoxNode,
-    headers: &HeaderMap,
-    peer_cn: Option<&Arc<str>>,
-) -> AuthCreds {
-    if !node.is_auth_enabled() {
-        return AuthCreds::None;
-    }
-    if let Some(tok) = headers
-        .get("token")
-        .or_else(|| headers.get(header::AUTHORIZATION))
-        .and_then(|v| v.to_str().ok())
-    {
-        return AuthCreds::Token(tok.to_owned());
-    }
-    if node.cfg.client_tls.client_cert_auth {
-        if let Some(cn) = peer_cn {
-            return AuthCreds::CertCn(cn.to_string());
-        }
-    }
-    AuthCreds::None
-}
-
-#[inline]
-fn is_learner_allowed_path(path: &str) -> bool {
+pub(crate) fn is_learner_allowed_path(path: &str) -> bool {
     matches!(
         path,
         "/etcdserverpb.KV/Range"
@@ -1346,7 +1070,7 @@ fn is_learner_allowed_path(path: &str) -> bool {
 }
 
 #[inline]
-fn is_pre_append_retryable_err(err: &NodeError) -> bool {
+pub(crate) fn is_pre_append_retryable_err(err: &NodeError) -> bool {
     matches!(
         err,
         NodeError::NoLeader
@@ -1360,296 +1084,8 @@ fn is_pre_append_retryable_err(err: &NodeError) -> bool {
 }
 
 #[inline]
-fn is_read_retryable_err(err: &NodeError) -> bool {
+pub(crate) fn is_read_retryable_err(err: &NodeError) -> bool {
     is_pre_append_retryable_err(err) || matches!(err, NodeError::Canceled)
-}
-
-/// Spawns a rare fallback handler using `GrpcService` directly when a fast-path unary KV RPC
-/// hits leadership handoff (`MoveLeader`), follower forwarding, or write-quota `NOSPACE` alarm
-/// activation — guaranteeing 100% behavioral parity with zero steady-state overhead.
-fn spawn_kv_fallback(
-    svc: GrpcService,
-    node: Arc<KvoxNode>,
-    fallback_req: FallbackKvReq,
-    respond: h2::server::SendResponse<Bytes>,
-    deadline: Option<tokio::time::Instant>,
-    rpc_t0: Instant,
-    permits: SmallVec<[OwnedSemaphorePermit; 4]>,
-) {
-    use kvox_proto::etcdserverpb::kv_server::Kv;
-    tokio::spawn(async move {
-        let _permits = permits;
-        let static_hdrs = H2StaticHeaders::new();
-
-        fn attach_creds<T>(msg: T, creds: AuthCreds) -> tonic::Request<T> {
-            let mut r = tonic::Request::new(msg);
-            match creds {
-                AuthCreds::Token(t) => {
-                    if let Ok(v) = tonic::metadata::MetadataValue::try_from(t.as_str()) {
-                        r.metadata_mut().insert("token", v);
-                    }
-                }
-                AuthCreds::CertCn(cn) => {
-                    r.extensions_mut().insert(PeerCertCn(Arc::from(cn)));
-                }
-                AuthCreds::None => {}
-            }
-            r
-        }
-
-        let exec_fut =
-            async {
-                let mut enc = BytesMut::with_capacity(256);
-                match fallback_req.method {
-                    FastKvMethod::Range => {
-                        let req = etcdserverpb::RangeRequest::decode(fallback_req.payload)
-                            .map_err(|e| {
-                                Status::invalid_argument(format!("invalid RangeRequest: {e}"))
-                            })?;
-                        let resp = svc
-                            .range(attach_creds(req, fallback_req.creds))
-                            .await?
-                            .into_inner();
-                        let len = resp.encoded_len();
-                        enc.reserve(5 + len);
-                        enc.put_u8(0);
-                        enc.put_u32(len as u32);
-                        let _ = resp.encode(&mut enc);
-                        Ok::<Bytes, Status>(enc.freeze())
-                    }
-                    FastKvMethod::Put => {
-                        let req = etcdserverpb::PutRequest::decode(fallback_req.payload).map_err(
-                            |e| Status::invalid_argument(format!("invalid PutRequest: {e}")),
-                        )?;
-                        let resp = svc
-                            .put(attach_creds(req, fallback_req.creds))
-                            .await?
-                            .into_inner();
-                        let len = resp.encoded_len();
-                        enc.reserve(5 + len);
-                        enc.put_u8(0);
-                        enc.put_u32(len as u32);
-                        let _ = resp.encode(&mut enc);
-                        Ok(enc.freeze())
-                    }
-                    FastKvMethod::DeleteRange => {
-                        let req = etcdserverpb::DeleteRangeRequest::decode(fallback_req.payload)
-                            .map_err(|e| {
-                                Status::invalid_argument(format!("invalid DeleteRangeRequest: {e}"))
-                            })?;
-                        let resp = svc
-                            .delete_range(attach_creds(req, fallback_req.creds))
-                            .await?
-                            .into_inner();
-                        let len = resp.encoded_len();
-                        enc.reserve(5 + len);
-                        enc.put_u8(0);
-                        enc.put_u32(len as u32);
-                        let _ = resp.encode(&mut enc);
-                        Ok(enc.freeze())
-                    }
-                    FastKvMethod::Txn => {
-                        let req = etcdserverpb::TxnRequest::decode(fallback_req.payload).map_err(
-                            |e| Status::invalid_argument(format!("invalid TxnRequest: {e}")),
-                        )?;
-                        let resp = svc
-                            .txn(attach_creds(req, fallback_req.creds))
-                            .await?
-                            .into_inner();
-                        let len = resp.encoded_len();
-                        enc.reserve(5 + len);
-                        enc.put_u8(0);
-                        enc.put_u32(len as u32);
-                        let _ = resp.encode(&mut enc);
-                        Ok(enc.freeze())
-                    }
-                }
-            };
-
-        let result = if let Some(dl) = deadline {
-            match tokio::time::timeout_at(dl, exec_fut).await {
-                Ok(r) => r,
-                Err(_) => Err(Status::deadline_exceeded("grpc-timeout deadline exceeded")),
-            }
-        } else {
-            exec_fut.await
-        };
-
-        match result {
-            Ok(frame) => {
-                send_grpc_unary_frame(respond, frame, &static_hdrs, deadline);
-                node.metrics
-                    .grpc_handled_ok_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            Err(st) => {
-                send_grpc_status_h2(respond, st);
-                node.metrics
-                    .grpc_handled_err_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        node.metrics
-            .grpc_handling_latency
-            .observe_ns(rpc_t0.elapsed().as_nanos() as u64);
-    });
-}
-
-/// Bridges any non-fast-path HTTP/2 stream (streaming RPCs, `gzip`-encoded requests, control-plane
-/// services) directly to `tonic::service::Routes` with full `InFlightByteLimiter`, `DeadlineBody`,
-/// and RFC 7540 flow-control backpressure.
-#[allow(clippy::too_many_arguments)]
-fn spawn_tonic_routes_bridge(
-    req: HttpRequest<h2::RecvStream>,
-    mut respond: h2::server::SendResponse<Bytes>,
-    mut routes: Routes,
-    node: Arc<KvoxNode>,
-    peer_cn: Option<Arc<str>>,
-    max_req_bytes: usize,
-    timeout_dur: Option<Duration>,
-    rpc_t0: Instant,
-) {
-    tokio::spawn(async move {
-        let is_client_stream = matches!(
-            req.uri().path(),
-            "/etcdserverpb.Watch/Watch" | "/etcdserverpb.Lease/LeaseKeepAlive"
-        );
-        let state = LazyAdmissionState::new();
-        let (mut parts, recv) = req.into_parts();
-        if let Some(cert_cn) = peer_cn {
-            parts.extensions.insert(PeerCertCn(cert_cn));
-        }
-        let limited_body = H2LimitedBody {
-            recv,
-            limiter: Arc::clone(&node.inflight_limiter),
-            metrics: Arc::clone(&node.metrics),
-            state: Arc::clone(&state),
-            total_bytes: 0,
-            acquired_bytes: 0,
-            max_bytes: max_req_bytes,
-            is_client_stream,
-            data_done: false,
-        };
-        let tonic_req = HttpRequest::from_parts(parts, tonic::body::boxed(limited_body));
-        let call_fut = routes.call(tonic_req);
-
-        let mut out_resp = if let Some(dur) = timeout_dur {
-            let deadline_at = tokio::time::Instant::now() + dur;
-            match tokio::time::timeout_at(deadline_at, call_fut).await {
-                Ok(Ok(resp)) => {
-                    let (rparts, rbody) = resp.into_parts();
-                    let wrapped = tonic::body::boxed(DeadlineBody {
-                        inner: rbody,
-                        sleep: Box::pin(tokio::time::sleep_until(deadline_at)),
-                        expired: false,
-                    });
-                    HttpResponse::from_parts(rparts, wrapped)
-                }
-                Ok(Err(e)) => Status::internal(e.to_string()).into_http(),
-                Err(_) => Status::deadline_exceeded("grpc-timeout deadline exceeded").into_http(),
-            }
-        } else {
-            match call_fut.await {
-                Ok(resp) => resp,
-                Err(e) => Status::internal(e.to_string()).into_http(),
-            }
-        };
-
-        // Release any held in-flight request byte permits once unary decoding/dispatch finishes.
-        state.held_permits.lock().clear();
-        if state.rejected_oversize.load(Ordering::Acquire) {
-            out_resp = Status::resource_exhausted("etcdserver: request is too large").into_http();
-        } else if state.rejected_inflight.load(Ordering::Acquire) {
-            out_resp = Status::resource_exhausted("etcdserver: too many in-flight request bytes")
-                .into_http();
-        }
-        if out_resp
-            .headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok())
-            == Some("11")
-            && out_resp
-                .headers()
-                .get("grpc-message")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|m| {
-                    m.contains("decoded%20message%20length%20too%20large")
-                        || m.contains("decoded message length too large")
-                })
-        {
-            out_resp
-                .headers_mut()
-                .insert("grpc-status", HeaderValue::from_static("8"));
-        }
-
-        let grpc_err = out_resp
-            .headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s != "0");
-        if grpc_err {
-            node.metrics
-                .grpc_handled_err_total
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            node.metrics
-                .grpc_handled_ok_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        node.metrics
-            .grpc_handling_latency
-            .observe_ns(rpc_t0.elapsed().as_nanos() as u64);
-
-        let (rparts, mut rbody) = out_resp.into_parts();
-        if rbody.is_end_stream() {
-            let _ = respond.send_response(HttpResponse::from_parts(rparts, ()), true);
-            return;
-        }
-        let Ok(mut send_stream) =
-            respond.send_response(HttpResponse::from_parts(rparts, ()), false)
-        else {
-            return;
-        };
-
-        let mut sent_trailers = false;
-        while let Some(frame_res) = rbody.frame().await {
-            match frame_res {
-                Ok(frame) => match frame.into_data() {
-                    Ok(mut data) => {
-                        while !data.is_empty() {
-                            send_stream.reserve_capacity(data.len());
-                            match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
-                                Some(Ok(cap)) if cap > 0 => {
-                                    let chunk = data.split_to(cap.min(data.len()));
-                                    if send_stream.send_data(chunk, false).is_err() {
-                                        return;
-                                    }
-                                }
-                                _ => return,
-                            }
-                        }
-                    }
-                    Err(frame) => {
-                        if let Ok(trailers) = frame.into_trailers() {
-                            let _ = send_stream.send_trailers(trailers);
-                            sent_trailers = true;
-                            break;
-                        }
-                    }
-                },
-                Err(status) => {
-                    let mut trailers = HeaderMap::new();
-                    let _ = status.add_header(&mut trailers);
-                    let _ = send_stream.send_trailers(trailers);
-                    sent_trailers = true;
-                    break;
-                }
-            }
-        }
-        if !sent_trailers {
-            let _ = send_stream.send_data(Bytes::new(), true);
-        }
-    });
 }
 
 /// Builds a `tonic::service::Routes` table registering all etcd v3 + CURP services backed by
@@ -1864,8 +1300,9 @@ pub async fn serve_h2_grpc(
                                     None
                                 };
                                 if is_alpn_h2 {
-                                    serve_h2_connection(
+                                    crate::h2core::serve_h2_connection(
                                         tls_stream,
+                                        false,
                                         peer_cn,
                                         conn_node,
                                         conn_svc,
@@ -1976,10 +1413,12 @@ async fn serve_demux_connection<S>(
         }
     }
 
-    let io = RewindIo::new(stream, prefix, filled);
     if is_h2 {
-        serve_h2_connection(
-            io,
+        // Preface was already verified and consumed by `serve_demux_connection`:
+        // pass the raw underlying `stream` directly without a `RewindIo` wrapper!
+        crate::h2core::serve_h2_connection(
+            stream,
+            true,
             peer_cn,
             node,
             svc,
@@ -1991,7 +1430,50 @@ async fn serve_demux_connection<S>(
         )
         .await;
     } else {
-        serve_http1_probe_connection(io, http_probe, shutdown, remote).await;
+        // Only hand off to HTTP/1.1 if the prefix actually starts with a valid HTTP/1.1 request
+        // method (`GET `, `HEAD `, `POST `, `PUT `, `DELETE `, `OPTIONS `, `PATCH `). Invalid
+        // HTTP/2 connection prefaces (RFC 7540 §3.5 / `h2spec` 3.5.2) terminate TCP immediately!
+        const H1_METHODS: [&[u8]; 7] = [
+            b"GET ",
+            b"HEAD ",
+            b"POST ",
+            b"PUT ",
+            b"DELETE ",
+            b"OPTIONS ",
+            b"PATCH ",
+        ];
+        loop {
+            if H1_METHODS.iter().any(|m| prefix[..filled].starts_with(m)) {
+                let io = RewindIo::new(stream, prefix, filled);
+                serve_http1_probe_connection(io, http_probe, shutdown, remote).await;
+                return;
+            }
+            let could_match = H1_METHODS
+                .iter()
+                .any(|m| filled < m.len() && m.starts_with(&prefix[..filled]));
+            if !could_match || filled >= prefix.len() {
+                // Send clean TCP FIN (drain unread invalid-preface bytes first so POSIX/macOS
+                // does not emit TCP RST instead of clean connection close per RFC 7540 §3.5!).
+                let _ = stream.shutdown().await;
+                let mut sink = [0u8; 512];
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(10), stream.read(&mut sink)).await;
+                return;
+            }
+            let read_res = tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+                res = tokio::time::timeout_at(deadline, stream.read(&mut prefix[filled..])) => res,
+            };
+            match read_res {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(n)) => filled += n,
+            }
+        }
     }
 }
 
@@ -2058,931 +1540,12 @@ async fn serve_http1_probe_connection<S>(
     }
 }
 
-/// Drives one RFC 7540/7541 HTTP/2 connection directly on official `h2::server::Connection`,
-/// executing hot unary KV RPCs zero-spawn inline with batched response flushing while bridging
-/// streaming, `gzip`, and control-plane RPCs seamlessly to `tonic::service::Routes`.
-#[allow(clippy::too_many_arguments)]
-async fn serve_h2_connection<S>(
-    stream: S,
-    peer_cn: Option<Arc<str>>,
-    node: Arc<KvoxNode>,
-    svc: GrpcService,
-    routes: Routes,
-    http_probe: HttpProbeFn,
-    max_req_bytes: usize,
-    mut shutdown: tokio_watch::Receiver<bool>,
-    remote: SocketAddr,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let mut h2_builder = h2::server::Builder::new();
-    h2_builder
-        .max_concurrent_streams(MAX_CONCURRENT_STREAMS_PER_CONN)
-        .max_header_list_size(MAX_HEADER_LIST_SIZE)
-        .max_pending_accept_reset_streams(MAX_PENDING_ACCEPT_RESET_STREAMS)
-        .max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESET_STREAMS))
-        .initial_window_size(INITIAL_STREAM_WINDOW_SIZE)
-        .initial_connection_window_size(INITIAL_CONN_WINDOW_SIZE)
-        .max_frame_size(MAX_H2_FRAME_SIZE);
-
-    let h2_read_state = Arc::new(AtomicU8::new(H2_READ_PASSTHROUGH));
-    let batch_io = BatchH2Io::new(stream, Arc::clone(&h2_read_state));
-
-    let mut conn =
-        match tokio::time::timeout(H1_HEADER_READ_TIMEOUT, h2_builder.handshake(batch_io)).await {
-            Ok(Ok(c)) => c,
-            Ok(Err(e)) => {
-                tracing::debug!(%remote, error = %e, "client HTTP/2 handshake failed");
-                return;
-            }
-            Err(_) => {
-                tracing::debug!(%remote, "client HTTP/2 handshake timed out");
-                return;
-            }
-        };
-
-    let mut ping_pong = conn.ping_pong();
-    let has_ping_pong = ping_pong.is_some();
-    let mut ping_interval = tokio::time::interval(H2_KEEPALIVE_INTERVAL);
-    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let _ = ping_interval.tick().await; // skip immediate tick at t=0
-    let mut pending_pong_deadline: Option<tokio::time::Instant> = None;
-
-    let static_hdrs = H2StaticHeaders::new();
-    let mut enc_buf = BytesMut::with_capacity(4096);
-    let mut metrics_batch = ConnMetricsBatch::default();
-
-    let (write_done_tx, mut write_done_rx) = mpsc::channel::<(u32, u64, NodeResult<CommandResult>)>(
-        MAX_CONCURRENT_STREAMS_PER_CONN as usize,
-    );
-    let mut applied_rx = node.subscribe_applied();
-    let mut next_write_token: u32 = 1;
-    let mut pending_writes: FxHashMap<u32, PendingH2Write> = FxHashMap::default();
-    let mut pending_reads: Vec<PendingH2Read> = Vec::with_capacity(64);
-    let mut reading_streams: Vec<ReadingFastStream> = Vec::new();
-    let mut accepted_batch: Vec<(HttpRequest<h2::RecvStream>, h2::server::SendResponse<Bytes>)> =
-        Vec::with_capacity(64);
-    let mut completed_readings: Vec<CompletedFastReading> = Vec::with_capacity(16);
-
-    let cluster_id = node.cfg.cluster_id;
-    let member_id = node.cfg.node_id;
-
-    let mut draining = *shutdown.borrow();
-    let mut drain_deadline: Option<tokio::time::Instant> = None;
-    if draining {
-        conn.graceful_shutdown();
-        drain_deadline = Some(tokio::time::Instant::now() + CONN_DRAIN_TIMEOUT);
-    }
-
-    enum LoopEvent {
-        Shutdown,
-        DrainTimeout,
-        ConnClosed,
-        ConnError(h2::Error),
-        H2Batch,
-        WriteDone(u32, u64, NodeResult<CommandResult>),
-        ReadSlotReady,
-        AppliedAdvanced,
-        DeadlineTick,
-        PingTick,
-        PongReceived,
-        PongTimeout,
-    }
-
-    loop {
-        // 1. Resolve any `pending_reads` whose `ReadBatchSlot` or `applied_index` is already ready!
-        if !pending_reads.is_empty() {
-            let cur_applied = node.applied_index();
-            let cur_term = node.current_term();
-            let now_t = Instant::now();
-            let now_tokio = tokio::time::Instant::now();
-            let mut idx = 0usize;
-            while idx < pending_reads.len() {
-                if pending_reads[idx].deadline.is_some_and(|d| now_tokio >= d) {
-                    let expired = pending_reads.swap_remove(idx);
-                    send_grpc_status_h2(
-                        expired.respond,
-                        Status::deadline_exceeded("grpc-timeout deadline exceeded"),
-                    );
-                    metrics_batch.grpc_err += 1;
-                    metrics_batch.grpc_hist.record_ns(
-                        now_t.saturating_duration_since(expired.rpc_t0).as_nanos() as u64,
-                    );
-                    continue;
-                }
-                let mut transition_to_applied: Option<(u64, u64)> = None;
-                let mut ready_to_exec: Option<u64> = None;
-                let mut err_to_handle: Option<NodeError> = None;
-
-                match &pending_reads[idx].stage {
-                    PendingReadStage::WaitingReadIndex { slot, enroll_term } => {
-                        if let Some(slot_res) = slot.poll_ready() {
-                            match node.interpret_read_slot(slot_res, *enroll_term) {
-                                Ok((t, req_idx)) => {
-                                    if cur_applied >= req_idx {
-                                        ready_to_exec = Some(t);
-                                    } else {
-                                        transition_to_applied = Some((req_idx, t));
-                                    }
-                                }
-                                Err(e) => err_to_handle = Some(e),
-                            }
-                        }
-                    }
-                    PendingReadStage::WaitingApplied {
-                        required_index,
-                        term,
-                    } => {
-                        if node.is_poisoned() {
-                            err_to_handle =
-                                Some(NodeError::Storage(kvox_storage::StorageError::Io(
-                                    io::Error::other("node poisoned after persistence failure"),
-                                )));
-                        } else if cur_applied >= *required_index {
-                            ready_to_exec = Some(*term);
-                        } else if !node.is_leader() || cur_term != *term {
-                            err_to_handle = Some(NodeError::Consensus(
-                                kvox_consensus::ConsensusError::NotLeader {
-                                    leader_id: node.leader_id(),
-                                },
-                            ));
-                        }
-                    }
-                }
-
-                if let Some((req_idx, t)) = transition_to_applied {
-                    pending_reads[idx].stage = PendingReadStage::WaitingApplied {
-                        required_index: req_idx,
-                        term: t,
-                    };
-                    idx += 1;
-                    continue;
-                }
-
-                if let Some(err) = err_to_handle {
-                    let item = pending_reads.swap_remove(idx);
-                    if is_read_retryable_err(&err) {
-                        spawn_kv_fallback(
-                            svc.clone(),
-                            Arc::clone(&node),
-                            item.fallback_req,
-                            item.respond,
-                            item.deadline,
-                            item.rpc_t0,
-                            item._permits,
-                        );
-                    } else {
-                        send_grpc_status_h2(item.respond, map_node_err(err));
-                        metrics_batch.grpc_err += 1;
-                        metrics_batch.grpc_hist.record_ns(
-                            now_t.saturating_duration_since(item.rpc_t0).as_nanos() as u64,
-                        );
-                    }
-                    continue;
-                }
-
-                if let Some(raft_term) = ready_to_exec {
-                    let item = pending_reads.swap_remove(idx);
-                    let elapsed_ns = now_t.saturating_duration_since(item.rpc_t0).as_nanos() as u64;
-                    match item.kind {
-                        PendingReadKind::SingleKey { key, keys_only } => {
-                            match node.mvcc.fast_point_read_with(&key, |rev, kv| {
-                                encode_range_single_slice_grpc_frame(
-                                    cluster_id,
-                                    member_id,
-                                    rev,
-                                    raft_term,
-                                    kv,
-                                    keys_only,
-                                    &mut enc_buf,
-                                )
-                            }) {
-                                Ok(frame) => {
-                                    send_grpc_unary_frame(
-                                        item.respond,
-                                        frame,
-                                        &static_hdrs,
-                                        item.deadline,
-                                    );
-                                    metrics_batch.grpc_ok += 1;
-                                    metrics_batch.range_hist.record_ns(elapsed_ns);
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                                Err(e) => {
-                                    send_grpc_status_h2(
-                                        item.respond,
-                                        map_node_err(NodeError::Mvcc(e)),
-                                    );
-                                    metrics_batch.grpc_err += 1;
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                            }
-                        }
-                        PendingReadKind::Range { cmd, keys_only } => match node.mvcc.range(&cmd) {
-                            Ok(out) => {
-                                let frame = encode_range_output_grpc_frame(
-                                    cluster_id,
-                                    member_id,
-                                    raft_term,
-                                    &out,
-                                    keys_only,
-                                    &mut enc_buf,
-                                );
-                                send_grpc_unary_frame(
-                                    item.respond,
-                                    frame,
-                                    &static_hdrs,
-                                    item.deadline,
-                                );
-                                metrics_batch.grpc_ok += 1;
-                                metrics_batch.range_hist.record_ns(elapsed_ns);
-                                metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                            }
-                            Err(e) => {
-                                send_grpc_status_h2(item.respond, map_node_err(NodeError::Mvcc(e)));
-                                metrics_batch.grpc_err += 1;
-                                metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                            }
-                        },
-                        PendingReadKind::ReadOnlyTxn { cmd } => {
-                            match node.mvcc.eval_readonly_txn(&cmd) {
-                                Ok(out) => {
-                                    let frame = encode_txn_output_grpc_frame(
-                                        cluster_id,
-                                        member_id,
-                                        raft_term,
-                                        &out,
-                                        &mut enc_buf,
-                                    );
-                                    send_grpc_unary_frame(
-                                        item.respond,
-                                        frame,
-                                        &static_hdrs,
-                                        item.deadline,
-                                    );
-                                    metrics_batch.grpc_ok += 1;
-                                    metrics_batch.txn_hist.record_ns(elapsed_ns);
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                                Err(e) => {
-                                    send_grpc_status_h2(
-                                        item.respond,
-                                        map_node_err(NodeError::Mvcc(e)),
-                                    );
-                                    metrics_batch.grpc_err += 1;
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                idx += 1;
-            }
-        }
-
-        // Flush accumulated connection metrics once per batch turn.
-        metrics_batch.flush(&node.metrics);
-
-        // Determine earliest active waiter conditions for `select!`.
-        let wait_read_slot: Option<Arc<ReadBatchSlot>> = pending_reads.iter().find_map(|r| {
-            if let PendingReadStage::WaitingReadIndex { slot, .. } = &r.stage {
-                Some(Arc::clone(slot))
-            } else {
-                None
-            }
-        });
-        let need_applied_watch = pending_reads
-            .iter()
-            .any(|r| matches!(r.stage, PendingReadStage::WaitingApplied { .. }));
-        let has_pending_writes = !pending_writes.is_empty();
-
-        // Compute earliest per-RPC deadline ONLY if any in-flight request actually set `grpc-timeout`.
-        let mut earliest_deadline: Option<tokio::time::Instant> = None;
-        for r in &pending_reads {
-            if let Some(d) = r.deadline {
-                earliest_deadline = Some(earliest_deadline.map_or(d, |cur| cur.min(d)));
-            }
-        }
-        for w in pending_writes.values() {
-            if let Some(d) = w.deadline {
-                earliest_deadline = Some(earliest_deadline.map_or(d, |cur| cur.min(d)));
-            }
-        }
-        for rs in &reading_streams {
-            if let Some(d) = rs.deadline {
-                earliest_deadline = Some(earliest_deadline.map_or(d, |cur| cur.min(d)));
-            }
-        }
-
-        // Wait for the next connection event (driving `h2::Connection` flush + batch accept).
-        let event = {
-            let h2_drive = std::future::poll_fn(|cx| {
-                // First advance `h2::Connection`: flushes ALL queued outbound responses in ONE
-                // coalesced write AND reads all waiting inbound frames in ONE socket drain,
-                // skipping redundant EAGAIN `poll_read` syscalls across `accepted_batch` items!
-                accepted_batch.clear();
-                h2_read_state.store(H2_READ_ARM_ONCE, Ordering::Relaxed);
-                let mut conn_term: Option<LoopEvent> = None;
-                while accepted_batch.len() < 64 {
-                    match conn.poll_accept(cx) {
-                        Poll::Ready(Some(Ok(pair))) => accepted_batch.push(pair),
-                        Poll::Ready(Some(Err(e))) => {
-                            if accepted_batch.is_empty() {
-                                conn_term = Some(LoopEvent::ConnError(e));
-                            }
-                            break;
-                        }
-                        Poll::Ready(None) => {
-                            if accepted_batch.is_empty() {
-                                conn_term = Some(LoopEvent::ConnClosed);
-                            }
-                            break;
-                        }
-                        Poll::Pending => break,
-                    }
-                }
-                h2_read_state.store(H2_READ_PASSTHROUGH, Ordering::Relaxed);
-                if let Some(ev) = conn_term {
-                    return Poll::Ready(ev);
-                }
-
-                // Poll any in-progress multi-frame fast-path streams using the real connection waker.
-                completed_readings.clear();
-                let mut ridx = 0usize;
-                while ridx < reading_streams.len() {
-                    match poll_reading_fast_stream(
-                        &mut reading_streams[ridx],
-                        cx,
-                        &node,
-                        max_req_bytes,
-                    ) {
-                        ReadFastPoll::Pending => {
-                            ridx += 1;
-                        }
-                        ReadFastPoll::Ready(payload) => {
-                            let rs = reading_streams.swap_remove(ridx);
-                            completed_readings.push(CompletedFastReading {
-                                method: rs.method,
-                                headers: rs.headers,
-                                raw_frame: payload,
-                                respond: rs.respond,
-                                permits: rs.held_permits,
-                                rpc_t0: rs.rpc_t0,
-                                deadline: rs.deadline,
-                            });
-                        }
-                        ReadFastPoll::Error(status) => {
-                            let rs = reading_streams.swap_remove(ridx);
-                            send_grpc_status_h2(rs.respond, status);
-                            metrics_batch.grpc_err += 1;
-                            metrics_batch
-                                .grpc_hist
-                                .record_ns(rs.rpc_t0.elapsed().as_nanos() as u64);
-                        }
-                    }
-                }
-
-                if !accepted_batch.is_empty() || !completed_readings.is_empty() {
-                    return Poll::Ready(LoopEvent::H2Batch);
-                }
-
-                // Also poll any outstanding keepalive PONG.
-                if pending_pong_deadline.is_some() {
-                    if let Some(ref mut pp) = ping_pong {
-                        if let Poll::Ready(res) = pp.poll_pong(cx) {
-                            return match res {
-                                Ok(_) => Poll::Ready(LoopEvent::PongReceived),
-                                Err(e) => Poll::Ready(LoopEvent::ConnError(e)),
-                            };
-                        }
-                    }
-                }
-
-                Poll::Pending
-            });
-
-            let read_slot_fut = async {
-                match wait_read_slot {
-                    Some(slot) => {
-                        if slot.poll_ready().is_some() {
-                            return;
-                        }
-                        let notified = slot.notified();
-                        if slot.poll_ready().is_some() {
-                            return;
-                        }
-                        notified.await;
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-
-            let applied_fut = async {
-                if need_applied_watch {
-                    let _ = applied_rx.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
-
-            let write_fut = async {
-                if has_pending_writes {
-                    write_done_rx.recv().await
-                } else {
-                    std::future::pending().await
-                }
-            };
-
-            let deadline_fut = async {
-                match earliest_deadline {
-                    Some(dl) => tokio::time::sleep_until(dl).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-
-            let drain_fut = async {
-                match drain_deadline {
-                    Some(dl) => tokio::time::sleep_until(dl).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-
-            let pong_timeout_fut = async {
-                match pending_pong_deadline {
-                    Some(dl) => tokio::time::sleep_until(dl).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-
-            tokio::select! {
-                biased;
-
-                _ = shutdown.changed(), if !draining => LoopEvent::Shutdown,
-                _ = drain_fut => LoopEvent::DrainTimeout,
-                ev = h2_drive => ev,
-                Some((tok, term, res)) = write_fut => LoopEvent::WriteDone(tok, term, res),
-                _ = read_slot_fut => LoopEvent::ReadSlotReady,
-                _ = applied_fut => LoopEvent::AppliedAdvanced,
-                _ = deadline_fut => LoopEvent::DeadlineTick,
-                _ = ping_interval.tick(), if pending_pong_deadline.is_none() && has_ping_pong => LoopEvent::PingTick,
-                _ = pong_timeout_fut => LoopEvent::PongTimeout,
-            }
-        };
-
-        match event {
-            LoopEvent::Shutdown => {
-                if *shutdown.borrow() && !draining {
-                    draining = true;
-                    conn.graceful_shutdown();
-                    drain_deadline = Some(tokio::time::Instant::now() + CONN_DRAIN_TIMEOUT);
-                }
-            }
-            LoopEvent::DrainTimeout | LoopEvent::ConnClosed => break,
-            LoopEvent::ConnError(e) => {
-                tracing::debug!(%remote, error = %e, "client HTTP/2 connection ended");
-                break;
-            }
-            LoopEvent::PingTick => {
-                if let Some(ref mut pp) = ping_pong {
-                    if pp.send_ping(h2::Ping::opaque()).is_ok() {
-                        pending_pong_deadline =
-                            Some(tokio::time::Instant::now() + H2_KEEPALIVE_TIMEOUT);
-                    }
-                }
-            }
-            LoopEvent::PongReceived => {
-                pending_pong_deadline = None;
-            }
-            LoopEvent::PongTimeout => {
-                tracing::debug!(%remote, "client HTTP/2 PING keepalive timed out");
-                break;
-            }
-            LoopEvent::ReadSlotReady | LoopEvent::AppliedAdvanced => {
-                // Handled immediately at top of loop!
-            }
-            LoopEvent::DeadlineTick => {
-                let now_tokio = tokio::time::Instant::now();
-                let now_t = Instant::now();
-                // Expire any timed-out pending writes or slow-reading streams.
-                let expired_tokens: SmallVec<[u32; 8]> = pending_writes
-                    .iter()
-                    .filter_map(|(&tok, w)| {
-                        w.deadline.is_some_and(|d| now_tokio >= d).then_some(tok)
-                    })
-                    .collect();
-                for tok in expired_tokens {
-                    if let Some(w) = pending_writes.remove(&tok) {
-                        send_grpc_status_h2(
-                            w.respond,
-                            Status::deadline_exceeded("grpc-timeout deadline exceeded"),
-                        );
-                        metrics_batch.grpc_err += 1;
-                        metrics_batch
-                            .grpc_hist
-                            .record_ns(now_t.saturating_duration_since(w.rpc_t0).as_nanos() as u64);
-                    }
-                }
-                let mut ridx = 0usize;
-                while ridx < reading_streams.len() {
-                    if reading_streams[ridx]
-                        .deadline
-                        .is_some_and(|d| now_tokio >= d)
-                    {
-                        let rs = reading_streams.swap_remove(ridx);
-                        send_grpc_status_h2(
-                            rs.respond,
-                            Status::deadline_exceeded("grpc-timeout deadline exceeded"),
-                        );
-                        metrics_batch.grpc_err += 1;
-                        metrics_batch.grpc_hist.record_ns(
-                            now_t.saturating_duration_since(rs.rpc_t0).as_nanos() as u64,
-                        );
-                    } else {
-                        ridx += 1;
-                    }
-                }
-            }
-            LoopEvent::WriteDone(first_tok, first_term, first_res) => {
-                // Drain ALL completed writes for this connection in one tight loop so `h2`
-                // flushes the entire wave's replies in ONE single TCP/TLS write!
-                let now_t = Instant::now();
-                let now_tokio = tokio::time::Instant::now();
-                let mut cur = Some((first_tok, first_term, first_res));
-                while let Some((tok, term, res)) = cur {
-                    if let Some(pw) = pending_writes.remove(&tok) {
-                        let elapsed_ns =
-                            now_t.saturating_duration_since(pw.rpc_t0).as_nanos() as u64;
-                        if pw.deadline.is_some_and(|d| now_tokio >= d) {
-                            send_grpc_status_h2(
-                                pw.respond,
-                                Status::deadline_exceeded("grpc-timeout deadline exceeded"),
-                            );
-                            metrics_batch.grpc_err += 1;
-                            metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                        } else {
-                            match res {
-                                Ok(CommandResult::Put(out)) => {
-                                    let frame = encode_put_output_grpc_frame(
-                                        cluster_id,
-                                        member_id,
-                                        term,
-                                        &out,
-                                        &mut enc_buf,
-                                    );
-                                    send_grpc_unary_frame(
-                                        pw.respond,
-                                        frame,
-                                        &static_hdrs,
-                                        pw.deadline,
-                                    );
-                                    metrics_batch.grpc_ok += 1;
-                                    metrics_batch.put_hist.record_ns(elapsed_ns);
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                                Ok(CommandResult::DeleteRange(out)) => {
-                                    let frame = encode_delete_output_grpc_frame(
-                                        cluster_id,
-                                        member_id,
-                                        term,
-                                        &out,
-                                        &mut enc_buf,
-                                    );
-                                    send_grpc_unary_frame(
-                                        pw.respond,
-                                        frame,
-                                        &static_hdrs,
-                                        pw.deadline,
-                                    );
-                                    metrics_batch.grpc_ok += 1;
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                                Ok(CommandResult::Txn(out)) => {
-                                    let frame = encode_txn_output_grpc_frame(
-                                        cluster_id,
-                                        member_id,
-                                        term,
-                                        &out,
-                                        &mut enc_buf,
-                                    );
-                                    send_grpc_unary_frame(
-                                        pw.respond,
-                                        frame,
-                                        &static_hdrs,
-                                        pw.deadline,
-                                    );
-                                    metrics_batch.grpc_ok += 1;
-                                    metrics_batch.txn_hist.record_ns(elapsed_ns);
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                                Ok(_) => {
-                                    send_grpc_status_h2(
-                                        pw.respond,
-                                        Status::internal("unexpected write command result"),
-                                    );
-                                    metrics_batch.grpc_err += 1;
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                                Err(e) if is_pre_append_retryable_err(&e) => {
-                                    spawn_kv_fallback(
-                                        svc.clone(),
-                                        Arc::clone(&node),
-                                        pw.fallback_req,
-                                        pw.respond,
-                                        pw.deadline,
-                                        pw.rpc_t0,
-                                        pw._permits,
-                                    );
-                                }
-                                Err(e) => {
-                                    send_grpc_status_h2(pw.respond, map_node_err(e));
-                                    metrics_batch.grpc_err += 1;
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                            }
-                        }
-                    }
-                    cur = write_done_rx.try_recv().ok();
-                }
-                let _ = &pending_writes; // keep clippy happy
-            }
-            LoopEvent::H2Batch => {
-                // Batch-process all accepted streams AND any newly completed multi-frame streams!
-                let batch_t0 = Instant::now();
-                let mut staged_batch_reads: SmallVec<[StagedBatchRead; 16]> = SmallVec::new();
-                let mut inline_range_ok: u64 = 0;
-                let mut inline_range_err: u64 = 0;
-
-                // Process previously multi-frame streams that just completed.
-                for item in completed_readings.drain(..) {
-                    dispatch_fast_kv_frame(
-                        item.method,
-                        &item.headers,
-                        item.raw_frame,
-                        item.respond,
-                        item.permits,
-                        item.rpc_t0,
-                        item.deadline,
-                        &node,
-                        &svc,
-                        peer_cn.as_ref(),
-                        &static_hdrs,
-                        &mut enc_buf,
-                        &mut metrics_batch,
-                        &mut inline_range_ok,
-                        &mut inline_range_err,
-                        &mut staged_batch_reads,
-                        &mut pending_writes,
-                        &mut next_write_token,
-                        &write_done_tx,
-                        max_req_bytes,
-                    );
-                }
-
-                // Process newly accepted streams in `accepted_batch`.
-                for (req, mut respond) in accepted_batch.drain(..) {
-                    // 1. HTTP/2 GET/HEAD probe endpoints (/health, /livez, /readyz, /version, /metrics)
-                    if req.method() == Method::GET || req.method() == Method::HEAD {
-                        let is_head = req.method() == Method::HEAD;
-                        let (status, ct, body_str) = http_probe(req.uri().path());
-                        let len = body_str.len();
-                        let resp = HttpResponse::builder()
-                            .status(status)
-                            .header(header::CONTENT_TYPE, ct)
-                            .header(header::CONTENT_LENGTH, len.to_string())
-                            .body(())
-                            .unwrap_or_else(|_| HttpResponse::new(()));
-                        if is_head || body_str.is_empty() {
-                            let _ = respond.send_response(resp, true);
-                        } else if let Ok(mut ss) = respond.send_response(resp, false) {
-                            let _ = ss.send_data(Bytes::from(body_str), true);
-                        }
-                        continue;
-                    }
-
-                    // 2. Enforce etcd `NotSupportedForLearner` at transport boundary.
-                    let path = req.uri().path();
-                    if node.is_learner() && !is_learner_allowed_path(path) {
-                        send_grpc_status_h2(
-                            respond,
-                            Status::failed_precondition(
-                                "etcdserver: rpc not supported for learner",
-                            ),
-                        );
-                        continue;
-                    }
-
-                    // 3. Single-pass header scan for `hasleader`, `grpc-timeout`, and
-                    //    `grpc-encoding` (avoids 3× `HeaderName` parsing + `HeaderMap` hashing!).
-                    let mut require_leader = false;
-                    let mut timeout_val: Option<&HeaderValue> = None;
-                    let mut has_non_identity_encoding = false;
-                    for (name, val) in req.headers() {
-                        match name.as_str() {
-                            "hasleader" => {
-                                if val.as_bytes() == b"true" {
-                                    require_leader = true;
-                                }
-                            }
-                            "grpc-timeout" => {
-                                timeout_val = Some(val);
-                            }
-                            "grpc-encoding" => {
-                                if !val.as_bytes().eq_ignore_ascii_case(b"identity") {
-                                    has_non_identity_encoding = true;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    if require_leader && node.leader_id().is_none() {
-                        send_grpc_status_h2(respond, Status::unavailable("etcdserver: no leader"));
-                        continue;
-                    }
-
-                    let timeout_dur = match timeout_val {
-                        Some(hv) => match hv.to_str().ok().and_then(parse_grpc_timeout) {
-                            Some(d) => Some(d),
-                            None => {
-                                send_grpc_status_h2(
-                                    respond,
-                                    Status::invalid_argument("invalid grpc-timeout header"),
-                                );
-                                continue;
-                            }
-                        },
-                        None => None,
-                    };
-
-                    metrics_batch.grpc_started += 1;
-
-                    let fast_method = if !has_non_identity_encoding {
-                        classify_fast_kv_method(path)
-                    } else {
-                        None
-                    };
-
-                    let Some(method) = fast_method else {
-                        spawn_tonic_routes_bridge(
-                            req,
-                            respond,
-                            routes.clone(),
-                            Arc::clone(&node),
-                            peer_cn.clone(),
-                            max_req_bytes,
-                            timeout_dur,
-                            batch_t0,
-                        );
-                        continue;
-                    };
-
-                    let deadline = timeout_dur.map(|d| tokio::time::Instant::now() + d);
-                    let (parts, mut recv) = req.into_parts();
-
-                    // Try zero-copy single-frame fast drain right now (succeeds 99.99% of the time
-                    // because HEADERS + DATA(END_STREAM) arrive in the same TCP/TLS read!).
-                    match try_drain_single_frame_now(&mut recv, &node, max_req_bytes) {
-                        InlineFrameOutcome::Complete { frame, permits } => {
-                            dispatch_fast_kv_frame(
-                                method,
-                                &parts.headers,
-                                frame,
-                                respond,
-                                permits,
-                                batch_t0,
-                                deadline,
-                                &node,
-                                &svc,
-                                peer_cn.as_ref(),
-                                &static_hdrs,
-                                &mut enc_buf,
-                                &mut metrics_batch,
-                                &mut inline_range_ok,
-                                &mut inline_range_err,
-                                &mut staged_batch_reads,
-                                &mut pending_writes,
-                                &mut next_write_token,
-                                &write_done_tx,
-                                max_req_bytes,
-                            );
-                        }
-                        InlineFrameOutcome::NeedMore {
-                            buf,
-                            permits,
-                            total_bytes,
-                            acquired_bytes,
-                        } => {
-                            reading_streams.push(ReadingFastStream {
-                                method,
-                                headers: parts.headers,
-                                recv,
-                                respond,
-                                buf,
-                                held_permits: permits,
-                                total_bytes,
-                                acquired_bytes,
-                                rpc_t0: batch_t0,
-                                deadline,
-                            });
-                        }
-                        InlineFrameOutcome::Error(status) => {
-                            send_grpc_status_h2(respond, status);
-                            metrics_batch.grpc_err += 1;
-                            inline_range_err += 1;
-                        }
-                    }
-                }
-
-                // Sample batch completion latency ONCE for all inline fast-path completions.
-                if inline_range_ok > 0 || inline_range_err > 0 {
-                    let batch_ns = batch_t0.elapsed().as_nanos() as u64;
-                    if inline_range_ok > 0 {
-                        metrics_batch.grpc_ok += inline_range_ok;
-                        for _ in 0..inline_range_ok {
-                            metrics_batch.range_hist.record_ns(batch_ns);
-                            metrics_batch.grpc_hist.record_ns(batch_ns);
-                        }
-                    }
-                    if inline_range_err > 0 {
-                        for _ in 0..inline_range_err {
-                            metrics_batch.grpc_hist.record_ns(batch_ns);
-                        }
-                    }
-                }
-
-                // Batch-enroll ALL linearizable ReadIndex reads from this TCP read in ONE call!
-                if !staged_batch_reads.is_empty() {
-                    let batch_n = staged_batch_reads.len();
-                    metrics_batch.read_index_fallbacks += batch_n as u64;
-                    match node.enroll_read_index_batch(batch_n) {
-                        Ok((slot, enroll_term)) => {
-                            for sr in staged_batch_reads {
-                                pending_reads.push(PendingH2Read {
-                                    stage: PendingReadStage::WaitingReadIndex {
-                                        slot: Arc::clone(&slot),
-                                        enroll_term,
-                                    },
-                                    kind: sr.kind,
-                                    respond: sr.respond,
-                                    fallback_req: sr.fallback_req,
-                                    rpc_t0: sr.rpc_t0,
-                                    deadline: sr.deadline,
-                                    _permits: sr.permits,
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            for sr in staged_batch_reads {
-                                if is_read_retryable_err(&e) {
-                                    spawn_kv_fallback(
-                                        svc.clone(),
-                                        Arc::clone(&node),
-                                        sr.fallback_req,
-                                        sr.respond,
-                                        sr.deadline,
-                                        sr.rpc_t0,
-                                        sr.permits,
-                                    );
-                                } else {
-                                    send_grpc_status_h2(
-                                        sr.respond,
-                                        map_node_err(NodeError::Canceled),
-                                    );
-                                    metrics_batch.grpc_err += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    metrics_batch.flush(&node.metrics);
-}
-
-enum InlineFrameOutcome {
-    Complete {
-        frame: Bytes,
-        permits: SmallVec<[OwnedSemaphorePermit; 4]>,
-    },
-    NeedMore {
-        buf: BytesMut,
-        permits: SmallVec<[OwnedSemaphorePermit; 4]>,
-        total_bytes: usize,
-        acquired_bytes: usize,
-    },
-    Error(Status),
-}
-
 /// Validates the 5-byte gRPC length prefix as soon as 5 bytes arrive, rejecting oversized
 /// payloads immediately and acquiring the full declared frame size from `InFlightByteLimiter`
 /// up front (BEFORE releasing HTTP/2 flow-control window or allocating a multi-MiB buffer).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn admit_grpc_frame_prefix(
+pub(crate) fn admit_grpc_frame_prefix(
     prefix5: &[u8],
     max_req_bytes: usize,
     node: &KvoxNode,
@@ -3021,927 +1584,6 @@ fn admit_grpc_frame_prefix(
     }
     *expected_total_out = Some(expected_total);
     Ok(())
-}
-
-/// Attempts a zero-copy, non-blocking drain of a unary request body directly from `h2::RecvStream`.
-/// Only falls back to `ReadingFastStream` (which polls with the real connection waker) if the
-/// client split HEADERS and DATA across multiple TCP segments or frames.
-#[inline]
-fn try_drain_single_frame_now(
-    recv: &mut h2::RecvStream,
-    node: &KvoxNode,
-    max_req_bytes: usize,
-) -> InlineFrameOutcome {
-    let waker = futures::task::noop_waker_ref();
-    let mut cx = Context::from_waker(waker);
-
-    let mut first_chunk: Option<Bytes> = None;
-    let mut multi_buf: Option<BytesMut> = None;
-    let mut permits: SmallVec<[OwnedSemaphorePermit; 4]> = SmallVec::new();
-    let mut total_bytes = 0usize;
-    let mut acquired_bytes = 0usize;
-    let mut expected_total: Option<usize> = None;
-
-    loop {
-        match recv.poll_data(&mut cx) {
-            Poll::Ready(Some(Ok(chunk))) => {
-                let len = chunk.len();
-                if len > 0 {
-                    total_bytes = total_bytes.saturating_add(len);
-                    if total_bytes > max_req_bytes {
-                        permits.clear();
-                        return InlineFrameOutcome::Error(Status::resource_exhausted(
-                            "etcdserver: request is too large",
-                        ));
-                    }
-                    // Fast up-front 5-byte gRPC prefix admission on the very first chunk!
-                    if expected_total.is_none()
-                        && first_chunk.is_none()
-                        && multi_buf.is_none()
-                        && len >= 5
-                    {
-                        if let Err(st) = admit_grpc_frame_prefix(
-                            &chunk[..5],
-                            max_req_bytes,
-                            node,
-                            &mut acquired_bytes,
-                            &mut permits,
-                            &mut expected_total,
-                        ) {
-                            return InlineFrameOutcome::Error(st);
-                        }
-                    }
-                    if total_bytes >= INFLIGHT_ADMISSION_THRESHOLD_BYTES
-                        && total_bytes > acquired_bytes
-                    {
-                        let delta = total_bytes - acquired_bytes;
-                        match node.inflight_limiter.try_acquire(delta) {
-                            Some(p) => {
-                                acquired_bytes = total_bytes;
-                                permits.push(p);
-                            }
-                            None => {
-                                permits.clear();
-                                node.metrics
-                                    .inflight_rejected_total
-                                    .fetch_add(1, Ordering::Relaxed);
-                                return InlineFrameOutcome::Error(Status::resource_exhausted(
-                                    "etcdserver: too many in-flight request bytes",
-                                ));
-                            }
-                        }
-                    }
-                    let _ = recv.flow_control().release_capacity(len);
-                    if let Some(ref mut mb) = multi_buf {
-                        mb.extend_from_slice(&chunk);
-                    } else if let Some(prev) = first_chunk.take() {
-                        let cap = expected_total
-                            .unwrap_or(prev.len() + len)
-                            .max(prev.len() + len);
-                        let mut mb = BytesMut::with_capacity(cap);
-                        mb.extend_from_slice(&prev);
-                        mb.extend_from_slice(&chunk);
-                        multi_buf = Some(mb);
-                    } else {
-                        first_chunk = Some(chunk);
-                    }
-                    if expected_total.is_none() {
-                        if let Some(ref mut mb) = multi_buf {
-                            if mb.len() >= 5 {
-                                let p5 = [mb[0], mb[1], mb[2], mb[3], mb[4]];
-                                if let Err(st) = admit_grpc_frame_prefix(
-                                    &p5,
-                                    max_req_bytes,
-                                    node,
-                                    &mut acquired_bytes,
-                                    &mut permits,
-                                    &mut expected_total,
-                                ) {
-                                    return InlineFrameOutcome::Error(st);
-                                }
-                                if let Some(exp) = expected_total {
-                                    if exp > mb.capacity() {
-                                        mb.reserve(exp.saturating_sub(mb.len()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if recv.is_end_stream() {
-                    let frame = match multi_buf {
-                        Some(mb) => mb.freeze(),
-                        None => first_chunk.unwrap_or_default(),
-                    };
-                    return InlineFrameOutcome::Complete { frame, permits };
-                }
-            }
-            Poll::Ready(None) => {
-                let frame = match multi_buf {
-                    Some(mb) => mb.freeze(),
-                    None => first_chunk.unwrap_or_default(),
-                };
-                return InlineFrameOutcome::Complete { frame, permits };
-            }
-            Poll::Ready(Some(Err(e))) => {
-                permits.clear();
-                return InlineFrameOutcome::Error(Status::unavailable(e.to_string()));
-            }
-            Poll::Pending => {
-                let buf = match multi_buf {
-                    Some(mb) => mb,
-                    None => {
-                        let cap = expected_total.unwrap_or(total_bytes).max(total_bytes);
-                        let mut mb = BytesMut::with_capacity(cap);
-                        if let Some(prev) = first_chunk {
-                            mb.extend_from_slice(&prev);
-                        }
-                        mb
-                    }
-                };
-                return InlineFrameOutcome::NeedMore {
-                    buf,
-                    permits,
-                    total_bytes,
-                    acquired_bytes,
-                };
-            }
-        }
-    }
-}
-
-enum ReadFastPoll {
-    Pending,
-    Ready(Bytes),
-    Error(Status),
-}
-
-fn poll_reading_fast_stream(
-    rs: &mut ReadingFastStream,
-    cx: &mut Context<'_>,
-    node: &KvoxNode,
-    max_req_bytes: usize,
-) -> ReadFastPoll {
-    let mut expected_total: Option<usize> = if rs.buf.len() >= 5 {
-        let msg_len = u32::from_be_bytes([rs.buf[1], rs.buf[2], rs.buf[3], rs.buf[4]]) as usize;
-        Some(5usize.saturating_add(msg_len))
-    } else {
-        None
-    };
-    loop {
-        match rs.recv.poll_data(cx) {
-            Poll::Pending => return ReadFastPoll::Pending,
-            Poll::Ready(None) => return ReadFastPoll::Ready(rs.buf.split().freeze()),
-            Poll::Ready(Some(Err(e))) => {
-                rs.held_permits.clear();
-                return ReadFastPoll::Error(Status::unavailable(e.to_string()));
-            }
-            Poll::Ready(Some(Ok(chunk))) => {
-                let len = chunk.len();
-                if len > 0 {
-                    rs.total_bytes = rs.total_bytes.saturating_add(len);
-                    if rs.total_bytes > max_req_bytes {
-                        rs.held_permits.clear();
-                        return ReadFastPoll::Error(Status::resource_exhausted(
-                            "etcdserver: request is too large",
-                        ));
-                    }
-                    if expected_total.is_none() && rs.buf.is_empty() && len >= 5 {
-                        if let Err(st) = admit_grpc_frame_prefix(
-                            &chunk[..5],
-                            max_req_bytes,
-                            node,
-                            &mut rs.acquired_bytes,
-                            &mut rs.held_permits,
-                            &mut expected_total,
-                        ) {
-                            return ReadFastPoll::Error(st);
-                        }
-                        if let Some(exp) = expected_total {
-                            if exp > rs.buf.capacity() {
-                                rs.buf.reserve(exp.saturating_sub(rs.buf.len()));
-                            }
-                        }
-                    }
-                    if rs.total_bytes >= INFLIGHT_ADMISSION_THRESHOLD_BYTES
-                        && rs.total_bytes > rs.acquired_bytes
-                    {
-                        let delta = rs.total_bytes - rs.acquired_bytes;
-                        match node.inflight_limiter.try_acquire(delta) {
-                            Some(p) => {
-                                rs.acquired_bytes = rs.total_bytes;
-                                rs.held_permits.push(p);
-                            }
-                            None => {
-                                rs.held_permits.clear();
-                                node.metrics
-                                    .inflight_rejected_total
-                                    .fetch_add(1, Ordering::Relaxed);
-                                return ReadFastPoll::Error(Status::resource_exhausted(
-                                    "etcdserver: too many in-flight request bytes",
-                                ));
-                            }
-                        }
-                    }
-                    let _ = rs.recv.flow_control().release_capacity(len);
-                    rs.buf.extend_from_slice(&chunk);
-                    if expected_total.is_none() && rs.buf.len() >= 5 {
-                        let p5 = [rs.buf[0], rs.buf[1], rs.buf[2], rs.buf[3], rs.buf[4]];
-                        if let Err(st) = admit_grpc_frame_prefix(
-                            &p5,
-                            max_req_bytes,
-                            node,
-                            &mut rs.acquired_bytes,
-                            &mut rs.held_permits,
-                            &mut expected_total,
-                        ) {
-                            return ReadFastPoll::Error(st);
-                        }
-                        if let Some(exp) = expected_total {
-                            if exp > rs.buf.capacity() {
-                                rs.buf.reserve(exp.saturating_sub(rs.buf.len()));
-                            }
-                        }
-                    }
-                }
-                if rs.recv.is_end_stream() {
-                    return ReadFastPoll::Ready(rs.buf.split().freeze());
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_fast_kv_frame(
-    method: FastKvMethod,
-    headers: &HeaderMap,
-    raw_frame: Bytes,
-    respond: h2::server::SendResponse<Bytes>,
-    permits: SmallVec<[OwnedSemaphorePermit; 4]>,
-    rpc_t0: Instant,
-    deadline: Option<tokio::time::Instant>,
-    node: &Arc<KvoxNode>,
-    svc: &GrpcService,
-    peer_cn: Option<&Arc<str>>,
-    static_hdrs: &H2StaticHeaders,
-    enc_buf: &mut BytesMut,
-    metrics_batch: &mut ConnMetricsBatch,
-    inline_range_ok: &mut u64,
-    inline_range_err: &mut u64,
-    staged_batch_reads: &mut SmallVec<[StagedBatchRead; 16]>,
-    pending_writes: &mut FxHashMap<u32, PendingH2Write>,
-    next_write_token: &mut u32,
-    write_done_tx: &mpsc::Sender<(u32, u64, NodeResult<CommandResult>)>,
-    max_req_bytes: usize,
-) {
-    // Parse standard 5-byte gRPC length-prefixed frame header: [compressed: u8, len: u32 BE].
-    if raw_frame.len() < 5 {
-        send_grpc_status_h2(respond, Status::internal("truncated gRPC frame"));
-        metrics_batch.grpc_err += 1;
-        return;
-    }
-    let compressed = raw_frame[0];
-    let msg_len =
-        u32::from_be_bytes([raw_frame[1], raw_frame[2], raw_frame[3], raw_frame[4]]) as usize;
-    if msg_len > max_req_bytes {
-        send_grpc_status_h2(
-            respond,
-            Status::resource_exhausted("etcdserver: request is too large"),
-        );
-        metrics_batch.grpc_err += 1;
-        return;
-    }
-    if compressed != 0 {
-        send_grpc_status_h2(
-            respond,
-            Status::unimplemented("compressed flag set without grpc-encoding"),
-        );
-        metrics_batch.grpc_err += 1;
-        return;
-    }
-    if raw_frame.len() < 5 + msg_len {
-        send_grpc_status_h2(respond, Status::internal("incomplete gRPC frame payload"));
-        metrics_batch.grpc_err += 1;
-        return;
-    }
-    let payload = raw_frame.slice(5..5 + msg_len);
-    let creds = extract_auth_creds_if_enabled(node, headers, peer_cn);
-
-    match method {
-        FastKvMethod::Range => {
-            // Ultra-fast zero-allocation single-key path (99%+ of GET traffic: zero `RangeRequest`
-            // struct decode, zero `Bytes::clone` refcount atomics, direct wire encoding!).
-            if let Some((key_slice, serializable, keys_only)) = parse_simple_range_payload(&payload)
-            {
-                if !serializable && node.is_learner() {
-                    send_grpc_status_h2(
-                        respond,
-                        Status::failed_precondition("etcdserver: rpc not supported for learner"),
-                    );
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-                if node.is_auth_enabled() {
-                    if let Err(e) = node.check_kv_permission(&creds, key_slice, &[], false) {
-                        send_grpc_status_h2(respond, map_node_err(e));
-                        metrics_batch.grpc_err += 1;
-                        return;
-                    }
-                }
-                if !serializable && (!node.is_leader() || node.is_draining()) {
-                    spawn_kv_fallback(
-                        svc.clone(),
-                        Arc::clone(node),
-                        FallbackKvReq {
-                            method: FastKvMethod::Range,
-                            payload,
-                            creds,
-                        },
-                        respond,
-                        deadline,
-                        rpc_t0,
-                        permits,
-                    );
-                    return;
-                }
-                let cid = node.cfg.cluster_id;
-                let mid = node.cfg.node_id;
-                if let Some(inline_res) =
-                    node.try_inline_fast_get_with(key_slice, serializable, |rev, raft_term, kv| {
-                        encode_range_single_slice_grpc_frame(
-                            cid, mid, rev, raft_term, kv, keys_only, enc_buf,
-                        )
-                    })
-                {
-                    metrics_batch.kv_range += 1;
-                    match inline_res {
-                        Ok((frame, was_lease)) => {
-                            if was_lease {
-                                metrics_batch.lease_hits += 1;
-                            }
-                            send_grpc_unary_frame(respond, frame, static_hdrs, deadline);
-                            *inline_range_ok += 1;
-                        }
-                        Err(e) => {
-                            send_grpc_status_h2(respond, map_node_err(e));
-                            metrics_batch.grpc_err += 1;
-                            *inline_range_err += 1;
-                        }
-                    }
-                    return;
-                }
-                // Batched linearizable ReadIndex (default `--lease-read=false` or degraded lease).
-                metrics_batch.kv_range += 1;
-                let key = payload.slice_ref(key_slice);
-                staged_batch_reads.push(StagedBatchRead {
-                    kind: PendingReadKind::SingleKey { key, keys_only },
-                    respond,
-                    fallback_req: FallbackKvReq {
-                        method: FastKvMethod::Range,
-                        payload,
-                        creds,
-                    },
-                    permits,
-                    rpc_t0,
-                    deadline,
-                });
-                return;
-            }
-
-            let req = match etcdserverpb::RangeRequest::decode(payload.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    send_grpc_status_h2(
-                        respond,
-                        Status::invalid_argument(format!("invalid RangeRequest: {e}")),
-                    );
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-            };
-            if !req.serializable && node.is_learner() {
-                send_grpc_status_h2(
-                    respond,
-                    Status::failed_precondition("etcdserver: rpc not supported for learner"),
-                );
-                metrics_batch.grpc_err += 1;
-                return;
-            }
-            if node.is_auth_enabled() {
-                if let Err(e) = node.check_kv_permission(&creds, &req.key, &req.range_end, false) {
-                    send_grpc_status_h2(respond, map_node_err(e));
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-            }
-            let serializable = req.serializable;
-            let keys_only = req.keys_only;
-            if !serializable && (!node.is_leader() || node.is_draining()) {
-                spawn_kv_fallback(
-                    svc.clone(),
-                    Arc::clone(node),
-                    FallbackKvReq {
-                        method: FastKvMethod::Range,
-                        payload,
-                        creds,
-                    },
-                    respond,
-                    deadline,
-                    rpc_t0,
-                    permits,
-                );
-                return;
-            }
-
-            let is_simple_single = req.range_end.is_empty()
-                && req.revision == 0
-                && !req.count_only
-                && req.min_mod_revision <= 0
-                && req.max_mod_revision <= 0
-                && req.min_create_revision <= 0
-                && req.max_create_revision <= 0;
-
-            if is_simple_single {
-                let cid = node.cfg.cluster_id;
-                let mid = node.cfg.node_id;
-                if let Some(inline_res) =
-                    node.try_inline_fast_get_with(&req.key, serializable, |rev, raft_term, kv| {
-                        encode_range_single_slice_grpc_frame(
-                            cid, mid, rev, raft_term, kv, keys_only, enc_buf,
-                        )
-                    })
-                {
-                    metrics_batch.kv_range += 1;
-                    match inline_res {
-                        Ok((frame, was_lease)) => {
-                            if was_lease {
-                                metrics_batch.lease_hits += 1;
-                            }
-                            send_grpc_unary_frame(respond, frame, static_hdrs, deadline);
-                            *inline_range_ok += 1;
-                        }
-                        Err(e) => {
-                            send_grpc_status_h2(respond, map_node_err(e));
-                            metrics_batch.grpc_err += 1;
-                            *inline_range_err += 1;
-                        }
-                    }
-                    return;
-                }
-                // Batched linearizable ReadIndex (default `--lease-read=false` or degraded lease).
-                metrics_batch.kv_range += 1;
-                staged_batch_reads.push(StagedBatchRead {
-                    kind: PendingReadKind::SingleKey {
-                        key: req.key,
-                        keys_only,
-                    },
-                    respond,
-                    fallback_req: FallbackKvReq {
-                        method: FastKvMethod::Range,
-                        payload,
-                        creds,
-                    },
-                    permits,
-                    rpc_t0,
-                    deadline,
-                });
-                return;
-            }
-
-            // General Range (multi-key LIST, historical revision, count_only, sorted).
-            let cmd = RangeCmd::from_proto(req);
-            if serializable {
-                metrics_batch.kv_range += 1;
-                let elapsed_ns = rpc_t0.elapsed().as_nanos() as u64;
-                match node.mvcc.range(&cmd) {
-                    Ok(out) => {
-                        let frame = encode_range_output_grpc_frame(
-                            node.cfg.cluster_id,
-                            node.cfg.node_id,
-                            node.current_term(),
-                            &out,
-                            keys_only,
-                            enc_buf,
-                        );
-                        send_grpc_unary_frame(respond, frame, static_hdrs, deadline);
-                        metrics_batch.grpc_ok += 1;
-                        metrics_batch.range_hist.record_ns(elapsed_ns);
-                        metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                    }
-                    Err(e) => {
-                        send_grpc_status_h2(respond, map_node_err(NodeError::Mvcc(e)));
-                        metrics_batch.grpc_err += 1;
-                        metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                    }
-                }
-                return;
-            }
-
-            // General linearizable Range: try inline LeaseRead if enabled & valid, else ReadIndex!
-            if node.shared.lease_read_enabled
-                && node.shared.is_leader.load(Ordering::Acquire)
-                && node.shared.term_ready.load(Ordering::Acquire)
-            {
-                let term_before = node.shared.term.load(Ordering::Acquire);
-                let single_node = node.shared.voter_count.load(Ordering::Acquire) == 1;
-                let valid_now = single_node
-                    || node.clock.now_ms()
-                        < node.shared.lease_valid_until_ms.load(Ordering::Acquire);
-                let req_idx = node
-                    .shared
-                    .commit_index
-                    .load(Ordering::Acquire)
-                    .max(node.shared.max_curp_log_index.load(Ordering::Acquire));
-                if valid_now && node.shared.applied_index.load(Ordering::Acquire) >= req_idx {
-                    let res = node.mvcc.range(&cmd);
-                    let still_valid = single_node || {
-                        std::sync::atomic::fence(Ordering::Acquire);
-                        node.shared.is_leader.load(Ordering::Acquire)
-                            && node.shared.term_ready.load(Ordering::Acquire)
-                            && node.shared.term.load(Ordering::Acquire) == term_before
-                            && node.clock.now_ms()
-                                < node.shared.lease_valid_until_ms.load(Ordering::Acquire)
-                    };
-                    if still_valid {
-                        metrics_batch.kv_range += 1;
-                        metrics_batch.lease_hits += 1;
-                        let elapsed_ns = rpc_t0.elapsed().as_nanos() as u64;
-                        match res {
-                            Ok(out) => {
-                                let frame = encode_range_output_grpc_frame(
-                                    node.cfg.cluster_id,
-                                    node.cfg.node_id,
-                                    term_before,
-                                    &out,
-                                    keys_only,
-                                    enc_buf,
-                                );
-                                send_grpc_unary_frame(respond, frame, static_hdrs, deadline);
-                                metrics_batch.grpc_ok += 1;
-                                metrics_batch.range_hist.record_ns(elapsed_ns);
-                                metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                            }
-                            Err(e) => {
-                                send_grpc_status_h2(respond, map_node_err(NodeError::Mvcc(e)));
-                                metrics_batch.grpc_err += 1;
-                                metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                            }
-                        }
-                        return;
-                    }
-                }
-            }
-
-            metrics_batch.kv_range += 1;
-            staged_batch_reads.push(StagedBatchRead {
-                kind: PendingReadKind::Range { cmd, keys_only },
-                respond,
-                fallback_req: FallbackKvReq {
-                    method: FastKvMethod::Range,
-                    payload,
-                    creds,
-                },
-                permits,
-                rpc_t0,
-                deadline,
-            });
-        }
-
-        FastKvMethod::Put => {
-            let req = match etcdserverpb::PutRequest::decode(payload.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    send_grpc_status_h2(
-                        respond,
-                        Status::invalid_argument(format!("invalid PutRequest: {e}")),
-                    );
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-            };
-            if node.is_auth_enabled() {
-                if let Err(e) = node.check_put_permission(&creds, &req.key, req.prev_kv, req.lease)
-                {
-                    send_grpc_status_h2(respond, map_node_err(e));
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-            }
-            let est_cost = 256 + req.key.len() + req.value.len();
-            if !node.is_leader() || node.is_draining() || !node.write_quota_fast_ok(est_cost) {
-                spawn_kv_fallback(
-                    svc.clone(),
-                    Arc::clone(node),
-                    FallbackKvReq {
-                        method: FastKvMethod::Put,
-                        payload,
-                        creds,
-                    },
-                    respond,
-                    deadline,
-                    rpc_t0,
-                    permits,
-                );
-                return;
-            }
-            let cmd = StateMachineCommand::Put(PutCmd {
-                key: req.key,
-                value: req.value,
-                lease: req.lease,
-                prev_kv: req.prev_kv,
-                ignore_value: req.ignore_value,
-                ignore_lease: req.ignore_lease,
-            });
-            let tok = *next_write_token;
-            *next_write_token = next_write_token.wrapping_add(1).max(1);
-            match node.try_propose_direct(cmd, tok, write_done_tx.clone()) {
-                Ok(()) => {
-                    metrics_batch.kv_put += 1;
-                    pending_writes.insert(
-                        tok,
-                        PendingH2Write {
-                            respond,
-                            fallback_req: FallbackKvReq {
-                                method: FastKvMethod::Put,
-                                payload,
-                                creds,
-                            },
-                            rpc_t0,
-                            deadline,
-                            _permits: permits,
-                        },
-                    );
-                }
-                Err(_) => {
-                    spawn_kv_fallback(
-                        svc.clone(),
-                        Arc::clone(node),
-                        FallbackKvReq {
-                            method: FastKvMethod::Put,
-                            payload,
-                            creds,
-                        },
-                        respond,
-                        deadline,
-                        rpc_t0,
-                        permits,
-                    );
-                }
-            }
-        }
-
-        FastKvMethod::DeleteRange => {
-            let req = match etcdserverpb::DeleteRangeRequest::decode(payload.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    send_grpc_status_h2(
-                        respond,
-                        Status::invalid_argument(format!("invalid DeleteRangeRequest: {e}")),
-                    );
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-            };
-            if node.is_auth_enabled() {
-                if let Err(e) =
-                    node.check_delete_permission(&creds, &req.key, &req.range_end, req.prev_kv)
-                {
-                    send_grpc_status_h2(respond, map_node_err(e));
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-            }
-            if !node.is_leader() || node.is_draining() {
-                spawn_kv_fallback(
-                    svc.clone(),
-                    Arc::clone(node),
-                    FallbackKvReq {
-                        method: FastKvMethod::DeleteRange,
-                        payload,
-                        creds,
-                    },
-                    respond,
-                    deadline,
-                    rpc_t0,
-                    permits,
-                );
-                return;
-            }
-            let cmd = StateMachineCommand::DeleteRange(DeleteRangeCmd {
-                key: req.key,
-                range_end: req.range_end,
-                prev_kv: req.prev_kv,
-            });
-            let tok = *next_write_token;
-            *next_write_token = next_write_token.wrapping_add(1).max(1);
-            match node.try_propose_direct(cmd, tok, write_done_tx.clone()) {
-                Ok(()) => {
-                    metrics_batch.kv_delete += 1;
-                    pending_writes.insert(
-                        tok,
-                        PendingH2Write {
-                            respond,
-                            fallback_req: FallbackKvReq {
-                                method: FastKvMethod::DeleteRange,
-                                payload,
-                                creds,
-                            },
-                            rpc_t0,
-                            deadline,
-                            _permits: permits,
-                        },
-                    );
-                }
-                Err(_) => {
-                    spawn_kv_fallback(
-                        svc.clone(),
-                        Arc::clone(node),
-                        FallbackKvReq {
-                            method: FastKvMethod::DeleteRange,
-                            payload,
-                            creds,
-                        },
-                        respond,
-                        deadline,
-                        rpc_t0,
-                        permits,
-                    );
-                }
-            }
-        }
-
-        FastKvMethod::Txn => {
-            let req = match etcdserverpb::TxnRequest::decode(payload.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    send_grpc_status_h2(
-                        respond,
-                        Status::invalid_argument(format!("invalid TxnRequest: {e}")),
-                    );
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-            };
-            let txn_cmd = match TxnCmd::try_from_proto(req) {
-                Ok(c) => c,
-                Err(msg) => {
-                    send_grpc_status_h2(respond, Status::invalid_argument(msg));
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-            };
-            if node.is_auth_enabled() {
-                if let Err(e) = node.check_txn_permission(&creds, &txn_cmd) {
-                    send_grpc_status_h2(respond, map_node_err(e));
-                    metrics_batch.grpc_err += 1;
-                    return;
-                }
-            }
-            if !node.is_leader() || node.is_draining() {
-                spawn_kv_fallback(
-                    svc.clone(),
-                    Arc::clone(node),
-                    FallbackKvReq {
-                        method: FastKvMethod::Txn,
-                        payload,
-                        creds,
-                    },
-                    respond,
-                    deadline,
-                    rpc_t0,
-                    permits,
-                );
-                return;
-            }
-            if txn_cmd.is_readonly() {
-                metrics_batch.kv_txn += 1;
-                // Read-only Txn: execute inline under LeaseRead if valid, else Batched ReadIndex!
-                if node.shared.lease_read_enabled
-                    && node.shared.is_leader.load(Ordering::Acquire)
-                    && node.shared.term_ready.load(Ordering::Acquire)
-                {
-                    let term_before = node.shared.term.load(Ordering::Acquire);
-                    let single_node = node.shared.voter_count.load(Ordering::Acquire) == 1;
-                    let valid_now = single_node
-                        || node.clock.now_ms()
-                            < node.shared.lease_valid_until_ms.load(Ordering::Acquire);
-                    let req_idx = node
-                        .shared
-                        .commit_index
-                        .load(Ordering::Acquire)
-                        .max(node.shared.max_curp_log_index.load(Ordering::Acquire));
-                    if valid_now && node.shared.applied_index.load(Ordering::Acquire) >= req_idx {
-                        let res = node.mvcc.eval_readonly_txn(&txn_cmd);
-                        let still_valid = single_node || {
-                            std::sync::atomic::fence(Ordering::Acquire);
-                            node.shared.is_leader.load(Ordering::Acquire)
-                                && node.shared.term_ready.load(Ordering::Acquire)
-                                && node.shared.term.load(Ordering::Acquire) == term_before
-                                && node.clock.now_ms()
-                                    < node.shared.lease_valid_until_ms.load(Ordering::Acquire)
-                        };
-                        if still_valid {
-                            let elapsed_ns = rpc_t0.elapsed().as_nanos() as u64;
-                            metrics_batch.lease_hits += 1;
-                            match res {
-                                Ok(out) => {
-                                    let frame = encode_txn_output_grpc_frame(
-                                        node.cfg.cluster_id,
-                                        node.cfg.node_id,
-                                        term_before,
-                                        &out,
-                                        enc_buf,
-                                    );
-                                    send_grpc_unary_frame(respond, frame, static_hdrs, deadline);
-                                    metrics_batch.grpc_ok += 1;
-                                    metrics_batch.txn_hist.record_ns(elapsed_ns);
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                                Err(e) => {
-                                    send_grpc_status_h2(respond, map_node_err(NodeError::Mvcc(e)));
-                                    metrics_batch.grpc_err += 1;
-                                    metrics_batch.grpc_hist.record_ns(elapsed_ns);
-                                }
-                            }
-                            return;
-                        }
-                    }
-                }
-                staged_batch_reads.push(StagedBatchRead {
-                    kind: PendingReadKind::ReadOnlyTxn { cmd: txn_cmd },
-                    respond,
-                    fallback_req: FallbackKvReq {
-                        method: FastKvMethod::Txn,
-                        payload,
-                        creds,
-                    },
-                    permits,
-                    rpc_t0,
-                    deadline,
-                });
-                return;
-            }
-
-            let est_cost = txn_cmd.estimated_write_bytes();
-            if est_cost > 0 && !node.write_quota_fast_ok(est_cost) {
-                spawn_kv_fallback(
-                    svc.clone(),
-                    Arc::clone(node),
-                    FallbackKvReq {
-                        method: FastKvMethod::Txn,
-                        payload,
-                        creds,
-                    },
-                    respond,
-                    deadline,
-                    rpc_t0,
-                    permits,
-                );
-                return;
-            }
-            let tok = *next_write_token;
-            *next_write_token = next_write_token.wrapping_add(1).max(1);
-            match node.try_propose_direct(
-                StateMachineCommand::Txn(txn_cmd),
-                tok,
-                write_done_tx.clone(),
-            ) {
-                Ok(()) => {
-                    metrics_batch.kv_txn += 1;
-                    pending_writes.insert(
-                        tok,
-                        PendingH2Write {
-                            respond,
-                            fallback_req: FallbackKvReq {
-                                method: FastKvMethod::Txn,
-                                payload,
-                                creds,
-                            },
-                            rpc_t0,
-                            deadline,
-                            _permits: permits,
-                        },
-                    );
-                }
-                Err(_) => {
-                    spawn_kv_fallback(
-                        svc.clone(),
-                        Arc::clone(node),
-                        FallbackKvReq {
-                            method: FastKvMethod::Txn,
-                            payload,
-                            creds,
-                        },
-                        respond,
-                        deadline,
-                        rpc_t0,
-                        permits,
-                    );
-                }
-            }
-        }
-    }
 }
 
 /// Shared hardened `hyper 1.x` HTTP/1.1 + HTTP/2 + `tonic` gRPC server used by `kvox proxy`.
@@ -4304,6 +1946,7 @@ mod tests {
     use kvox_proto::etcdserverpb::kv_client::KvClient;
     use kvox_proto::etcdserverpb::watch_client::WatchClient;
     use kvox_storage::SyncMode;
+    use prost::Message as ProstMessage;
     use std::process::Command;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;

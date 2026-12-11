@@ -119,16 +119,167 @@ impl AuthCreds {
     }
 }
 
+/// Maximum number of concurrent unbroadcast Raft §6.4 `ReadIndex` rounds pipelined in flight
+/// on a Leader (each round strictly seals BEFORE heartbeat broadcast and assigns a unique
+/// monotonically increasing `read_round` — never reusing an already-sent heartbeat!).
+const MAX_LEADER_INFLIGHT_READ_ROUNDS: usize = 1;
+/// Followers keep 1 in-flight `ReadIndexReq` to coalesce all local follower reads into O(1)
+/// cross-node RPCs per RTT.
+const MAX_FOLLOWER_INFLIGHT_READ_ROUNDS: usize = 1;
+
+const FWD_STATUS_OK: u8 = 0;
+const FWD_STATUS_NOT_LEADER: u8 = 1;
+const FWD_STATUS_NO_SPACE: u8 = 2;
+const FWD_STATUS_RETRYABLE: u8 = 3;
+const FWD_STATUS_LEASE_NOT_FOUND: u8 = 4;
+const FWD_STATUS_KEY_NOT_FOUND: u8 = 5;
+const FWD_STATUS_CODEC: u8 = 6;
+const FWD_STATUS_COMPACTED: u8 = 7;
+const FWD_STATUS_FUTURE_REV: u8 = 8;
+const FWD_STATUS_CANCELED: u8 = 9;
+const FWD_STATUS_EMPTY_KEY: u8 = 10;
+const FWD_STATUS_VALUE_PROVIDED: u8 = 11;
+const FWD_STATUS_LEASE_PROVIDED: u8 = 12;
+const FWD_STATUS_TOO_MANY_OPS: u8 = 13;
+const FWD_STATUS_DUP_KEY_IN_TXN: u8 = 14;
+const FWD_STATUS_INVALID_SORT: u8 = 15;
+const FWD_STATUS_RESPONSE_TOO_LARGE: u8 = 16;
+
+fn encode_forward_resp_fields(res: &NodeResult<CommandResult>) -> (u8, Bytes) {
+    match res {
+        Ok(cmd_res) => match cmd_res.encode_wire() {
+            Some(b) => (FWD_STATUS_OK, b),
+            None => (FWD_STATUS_CANCELED, Bytes::new()),
+        },
+        Err(NodeError::Consensus(ConsensusError::NotLeader { leader_id })) => (
+            FWD_STATUS_NOT_LEADER,
+            Bytes::copy_from_slice(&leader_id.unwrap_or(0).to_le_bytes()),
+        ),
+        Err(NodeError::Consensus(
+            ConsensusError::LeaderNotReady | ConsensusError::TransferInProgress,
+        )) => (FWD_STATUS_RETRYABLE, Bytes::new()),
+        Err(NodeError::Mvcc(MvccError::NoSpace)) => (FWD_STATUS_NO_SPACE, Bytes::new()),
+        Err(NodeError::Mvcc(MvccError::LeaseNotFound(id))) => (
+            FWD_STATUS_LEASE_NOT_FOUND,
+            Bytes::copy_from_slice(&id.to_le_bytes()),
+        ),
+        Err(NodeError::Mvcc(MvccError::KeyNotFound)) => (FWD_STATUS_KEY_NOT_FOUND, Bytes::new()),
+        Err(NodeError::Mvcc(MvccError::Codec(msg))) => {
+            (FWD_STATUS_CODEC, Bytes::copy_from_slice(msg.as_bytes()))
+        }
+        Err(NodeError::Mvcc(MvccError::Compacted(rev))) => (
+            FWD_STATUS_COMPACTED,
+            Bytes::copy_from_slice(&rev.to_le_bytes()),
+        ),
+        Err(NodeError::Mvcc(MvccError::FutureRev(rev))) => (
+            FWD_STATUS_FUTURE_REV,
+            Bytes::copy_from_slice(&rev.to_le_bytes()),
+        ),
+        Err(NodeError::Mvcc(MvccError::EmptyKey)) => (FWD_STATUS_EMPTY_KEY, Bytes::new()),
+        Err(NodeError::Mvcc(MvccError::ValueProvided)) => (FWD_STATUS_VALUE_PROVIDED, Bytes::new()),
+        Err(NodeError::Mvcc(MvccError::LeaseProvided)) => (FWD_STATUS_LEASE_PROVIDED, Bytes::new()),
+        Err(NodeError::Mvcc(MvccError::TooManyOps)) => (FWD_STATUS_TOO_MANY_OPS, Bytes::new()),
+        Err(NodeError::Mvcc(MvccError::DuplicateKeyInTxn)) => {
+            (FWD_STATUS_DUP_KEY_IN_TXN, Bytes::new())
+        }
+        Err(NodeError::Mvcc(MvccError::InvalidSortOption)) => {
+            (FWD_STATUS_INVALID_SORT, Bytes::new())
+        }
+        Err(NodeError::Mvcc(MvccError::ResponseTooLarge(sz))) => (
+            FWD_STATUS_RESPONSE_TOO_LARGE,
+            Bytes::copy_from_slice(&(*sz as u64).to_le_bytes()),
+        ),
+        Err(_) => (FWD_STATUS_CANCELED, Bytes::new()),
+    }
+}
+
+fn decode_forward_resp(status: u8, payload: Bytes) -> NodeResult<CommandResult> {
+    match status {
+        FWD_STATUS_OK => CommandResult::decode_wire(payload).map_err(NodeError::Mvcc),
+        FWD_STATUS_NOT_LEADER => {
+            let lid = if payload.len() >= 8 {
+                let id = u64::from_le_bytes(payload[..8].try_into().unwrap_or([0; 8]));
+                if id == 0 {
+                    None
+                } else {
+                    Some(id)
+                }
+            } else {
+                None
+            };
+            Err(NodeError::Consensus(ConsensusError::NotLeader {
+                leader_id: lid,
+            }))
+        }
+        FWD_STATUS_NO_SPACE => Err(NodeError::Mvcc(MvccError::NoSpace)),
+        FWD_STATUS_RETRYABLE => Err(NodeError::Consensus(ConsensusError::LeaderNotReady)),
+        FWD_STATUS_LEASE_NOT_FOUND => {
+            let id = if payload.len() >= 8 {
+                i64::from_le_bytes(payload[..8].try_into().unwrap_or([0; 8]))
+            } else {
+                0
+            };
+            Err(NodeError::Mvcc(MvccError::LeaseNotFound(id)))
+        }
+        FWD_STATUS_KEY_NOT_FOUND => Err(NodeError::Mvcc(MvccError::KeyNotFound)),
+        FWD_STATUS_CODEC => Err(NodeError::Mvcc(MvccError::Codec(
+            String::from_utf8_lossy(&payload).into_owned(),
+        ))),
+        FWD_STATUS_COMPACTED => {
+            let rev = if payload.len() >= 8 {
+                i64::from_le_bytes(payload[..8].try_into().unwrap_or([0; 8]))
+            } else {
+                0
+            };
+            Err(NodeError::Mvcc(MvccError::Compacted(rev)))
+        }
+        FWD_STATUS_FUTURE_REV => {
+            let rev = if payload.len() >= 8 {
+                i64::from_le_bytes(payload[..8].try_into().unwrap_or([0; 8]))
+            } else {
+                0
+            };
+            Err(NodeError::Mvcc(MvccError::FutureRev(rev)))
+        }
+        FWD_STATUS_EMPTY_KEY => Err(NodeError::Mvcc(MvccError::EmptyKey)),
+        FWD_STATUS_VALUE_PROVIDED => Err(NodeError::Mvcc(MvccError::ValueProvided)),
+        FWD_STATUS_LEASE_PROVIDED => Err(NodeError::Mvcc(MvccError::LeaseProvided)),
+        FWD_STATUS_TOO_MANY_OPS => Err(NodeError::Mvcc(MvccError::TooManyOps)),
+        FWD_STATUS_DUP_KEY_IN_TXN => Err(NodeError::Mvcc(MvccError::DuplicateKeyInTxn)),
+        FWD_STATUS_INVALID_SORT => Err(NodeError::Mvcc(MvccError::InvalidSortOption)),
+        FWD_STATUS_RESPONSE_TOO_LARGE => {
+            let sz = if payload.len() >= 8 {
+                u64::from_le_bytes(payload[..8].try_into().unwrap_or([0; 8])) as usize
+            } else {
+                0
+            };
+            Err(NodeError::Mvcc(MvccError::ResponseTooLarge(sz)))
+        }
+        _ => Err(NodeError::Canceled),
+    }
+}
+
 pub enum DirectProposalReply {
     Oneshot(oneshot::Sender<NodeResult<CommandResult>>),
     Callback {
         stream_id: u32,
         tx: mpsc::Sender<(u32, u64, NodeResult<CommandResult>)>,
     },
+    /// Zero-copy binary peer forward reply emitted directly from Leader's `RaftDriver`.
+    PeerForward {
+        to: NodeId,
+        req_id: u64,
+    },
 }
 
 impl DirectProposalReply {
-    fn send(self, term: u64, res: NodeResult<CommandResult>) {
+    fn send_with_transport(
+        self,
+        self_id: NodeId,
+        term: u64,
+        res: NodeResult<CommandResult>,
+        transport: &PeerTransport,
+    ) {
         match self {
             Self::Oneshot(tx) => {
                 let _ = tx.send(res);
@@ -136,14 +287,41 @@ impl DirectProposalReply {
             Self::Callback { stream_id, tx } => {
                 let _ = tx.try_send((stream_id, term, res));
             }
+            Self::PeerForward { to, req_id } => {
+                let (status, payload) = encode_forward_resp_fields(&res);
+                transport.send(OutboundMessage {
+                    to,
+                    msg: RaftMessage::ForwardProposeResp {
+                        from: self_id,
+                        req_id,
+                        term,
+                        status,
+                        payload,
+                    },
+                });
+            }
         }
     }
 }
 
 struct ProposalReq {
     cmd: StateMachineCommand,
+    pre_encoded: Option<Bytes>,
     propose_id: Option<ProposeId>,
     reply: DirectProposalReply,
+}
+
+struct ForwardWriteReq {
+    cmd: StateMachineCommand,
+    stream_id: u32,
+    tx: mpsc::Sender<(u32, u64, NodeResult<CommandResult>)>,
+}
+
+struct PendingForwardedWrite {
+    stream_id: u32,
+    tx: mpsc::Sender<(u32, u64, NodeResult<CommandResult>)>,
+    term: u64,
+    sent_at: Instant,
 }
 
 /// Per-generation completion slot shared by all concurrent readers coalesced into ONE
@@ -225,6 +403,7 @@ struct ReadHubInner {
     /// and broadcasting the quorum heartbeat for the sealed slot.
     staged_slot: Option<Arc<ReadBatchSlot>>,
     staged_count: usize,
+    staged_enrolls: usize,
     notified: bool,
 }
 
@@ -235,6 +414,8 @@ struct ReadHubInner {
 /// guaranteeing a read arriving AFTER a heartbeat was sent ALWAYS waits for a brand-new round.
 pub struct ReadIndexHub {
     inner: parking_lot::Mutex<ReadHubInner>,
+    staged_count_atomic: AtomicUsize,
+    staged_enrolls_atomic: AtomicUsize,
     driver_notify: tokio::sync::Notify,
 }
 
@@ -244,8 +425,11 @@ impl ReadIndexHub {
             inner: parking_lot::Mutex::new(ReadHubInner {
                 staged_slot: None,
                 staged_count: 0,
+                staged_enrolls: 0,
                 notified: false,
             }),
+            staged_count_atomic: AtomicUsize::new(0),
+            staged_enrolls_atomic: AtomicUsize::new(0),
             driver_notify: tokio::sync::Notify::new(),
         }
     }
@@ -263,6 +447,11 @@ impl ReadIndexHub {
             }
         };
         g.staged_count = g.staged_count.saturating_add(count.max(1));
+        g.staged_enrolls = g.staged_enrolls.saturating_add(1);
+        self.staged_count_atomic
+            .store(g.staged_count, Ordering::Release);
+        self.staged_enrolls_atomic
+            .store(g.staged_enrolls, Ordering::Release);
         let should_notify = !g.notified;
         if should_notify {
             g.notified = true;
@@ -276,7 +465,17 @@ impl ReadIndexHub {
 
     #[inline]
     pub fn has_staged(&self) -> bool {
-        self.inner.lock().staged_count > 0
+        self.staged_count_atomic.load(Ordering::Acquire) > 0
+    }
+
+    #[inline]
+    pub fn staged_count(&self) -> usize {
+        self.staged_count_atomic.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn staged_enrolls(&self) -> usize {
+        self.staged_enrolls_atomic.load(Ordering::Acquire)
     }
 
     /// Atomically seals all reads currently waiting in `staged_slot` and resets `staged_slot`
@@ -287,7 +486,10 @@ impl ReadIndexHub {
         let slot = g.staged_slot.take()?;
         let count = g.staged_count;
         g.staged_count = 0;
+        g.staged_enrolls = 0;
         g.notified = false;
+        self.staged_count_atomic.store(0, Ordering::Release);
+        self.staged_enrolls_atomic.store(0, Ordering::Release);
         Some((slot, count))
     }
 
@@ -295,7 +497,10 @@ impl ReadIndexHub {
         let slot = {
             let mut g = self.inner.lock();
             g.staged_count = 0;
+            g.staged_enrolls = 0;
             g.notified = false;
+            self.staged_count_atomic.store(0, Ordering::Release);
+            self.staged_enrolls_atomic.store(0, Ordering::Release);
             g.staged_slot.take()
         };
         if let Some(s) = slot {
@@ -384,6 +589,12 @@ pub struct SharedRaftState {
     pub is_learner: AtomicBool,
     /// `true` iff this node is Leader AND has committed its `term_start_index` entry in `current_term`.
     pub term_ready: AtomicBool,
+    /// `true` iff this node is a Voting Follower connected to a Leader supporting Raft §6.4
+    /// Follower-local `ReadIndex` (`PEER_FEAT_FOLLOWER_READ_INDEX`).
+    pub follower_read_ready: AtomicBool,
+    /// `true` iff this node is a Voting Follower connected to a Leader supporting zero-copy
+    /// binary proposal forwarding (`PEER_FEAT_PEER_FORWARD`).
+    pub peer_forward_ready: AtomicBool,
     pub voter_count: AtomicUsize,
     pub leader_id: AtomicU64,
     pub term: AtomicU64,
@@ -416,12 +627,14 @@ pub struct KvoxNode {
     pub peer_tls_connector: Option<Arc<ReloadableTlsConnector>>,
 
     proposal_tx: mpsc::Sender<ProposalReq>,
+    forward_tx: mpsc::Sender<ForwardWriteReq>,
     pub read_hub: Arc<ReadIndexHub>,
     curp_tx: mpsc::Sender<CurpReq>,
     cluster_op_tx: mpsc::Sender<ClusterOpReq>,
     defrag_snap_tx: mpsc::Sender<oneshot::Sender<NodeResult<()>>>,
     applied_rx: watch::Receiver<LogIndex>,
     fatal_rx: watch::Receiver<Option<String>>,
+    raft_done_rx: watch::Receiver<bool>,
     next_lease_id: AtomicI64,
     peer_channels: RwLock<FxHashMap<NodeId, Channel>>,
     /// Dedicated isolated Tokio runtime for Raft consensus & peer TCP transport so
@@ -685,10 +898,11 @@ impl KvoxNode {
         let init_is_learner = core.is_learner();
         let init_voter_count = active_cluster_cfg.voter_count();
 
-        // Dedicated 2-thread Tokio runtime isolating Raft consensus & peer TCP I/O
-        // from client gRPC worker threads.
+        // Dedicated single-thread Tokio runtime isolating Raft consensus & peer TCP I/O
+        // from client gRPC worker threads while eliminating cross-thread wakeups between
+        // peer socket readers (`read_peer_stream`) and `RaftDriver` on every heartbeat RTT!
         let raft_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .thread_name("kvox-raft")
             .enable_all()
             .build()
@@ -713,6 +927,7 @@ impl KvoxNode {
         };
 
         let (proposal_tx, proposal_rx) = mpsc::channel(PROPOSAL_CHAN_CAP);
+        let (forward_tx, forward_rx) = mpsc::channel(PROPOSAL_CHAN_CAP);
         let read_hub = Arc::new(ReadIndexHub::new());
         let (curp_tx, curp_rx) = mpsc::channel(CURP_CHAN_CAP);
         let (cluster_op_tx, cluster_op_rx) = mpsc::channel(CLUSTER_OP_CHAN_CAP);
@@ -724,6 +939,8 @@ impl KvoxNode {
             is_leader: AtomicBool::new(false),
             is_learner: AtomicBool::new(init_is_learner),
             term_ready: AtomicBool::new(false),
+            follower_read_ready: AtomicBool::new(false),
+            peer_forward_ready: AtomicBool::new(false),
             voter_count: AtomicUsize::new(init_voter_count),
             leader_id: AtomicU64::new(0),
             term: AtomicU64::new(core.term()),
@@ -744,6 +961,7 @@ impl KvoxNode {
             .max(1);
 
         let raft_handle = raft_rt.handle().clone();
+        let (raft_done_tx, raft_done_rx) = watch::channel(false);
         let node = Arc::new(Self {
             cfg: cfg.clone(),
             clock: Arc::clone(&clock),
@@ -761,12 +979,14 @@ impl KvoxNode {
             peer_tls_acceptor,
             peer_tls_connector,
             proposal_tx,
+            forward_tx,
             read_hub,
             curp_tx,
             cluster_op_tx,
             defrag_snap_tx,
             applied_rx,
             fatal_rx,
+            raft_done_rx,
             next_lease_id: AtomicI64::new(init_lease_base),
             peer_channels: RwLock::new(FxHashMap::default()),
             raft_rt: parking_lot::Mutex::new(Some(raft_rt)),
@@ -972,10 +1192,16 @@ impl KvoxNode {
                 staged_proposals: Vec::with_capacity(512),
                 estimated_concurrency: 1,
                 coalesce_deadline: None,
+                wal_submit_ts: VecDeque::with_capacity(64),
+                avg_wal_sync_us: 5_000,
                 pending_proposals: FxHashMap::default(),
+                pending_forwarded_writes: FxHashMap::default(),
+                next_forward_req_id: 1,
                 pending_conf_changes: FxHashMap::default(),
                 pending_move_leader: None,
-                inflight_read_batches: VecDeque::with_capacity(4),
+                inflight_read_batches: VecDeque::with_capacity(8),
+                est_read_concurrency: 1,
+                unapplied_rev_deltas: VecDeque::new(),
                 pending_curp_fast: FxHashMap::default(),
                 pending_curp_sync: FxHashMap::default(),
                 curp_committed_results: FxHashMap::default(),
@@ -988,6 +1214,7 @@ impl KvoxNode {
             driver
                 .run(
                     proposal_rx,
+                    forward_rx,
                     curp_rx,
                     cluster_op_rx,
                     inbound_rx,
@@ -1000,6 +1227,7 @@ impl KvoxNode {
                     shutdown,
                 )
                 .await;
+            let _ = raft_done_tx.send(true);
         });
 
         Ok(node)
@@ -1017,6 +1245,23 @@ impl KvoxNode {
 
     pub fn subscribe_fatal(&self) -> watch::Receiver<Option<String>> {
         self.fatal_rx.clone()
+    }
+
+    /// Waits up to `timeout` for `RaftDriver` to exit its event loop and flush the cold log
+    /// cleanly during graceful `SIGTERM`/`SIGINT` shutdown.
+    pub async fn wait_raft_shutdown(&self, timeout: Duration) {
+        let mut rx = self.raft_done_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, async {
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    break;
+                }
+            }
+        })
+        .await;
     }
 
     #[inline]
@@ -1642,12 +1887,11 @@ impl KvoxNode {
         }
         let term_before = self.shared.term.load(Ordering::Acquire);
         let single_node = self.shared.voter_count.load(Ordering::Acquire) == 1;
-        if !single_node {
-            let now_ms = self.clock.now_ms();
-            let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
-            if now_ms >= valid_until {
-                return None;
-            }
+        // Skip redundant pre-read `clock.now_ms()` syscall; strict post-read monotonic check
+        // `clock.now_ms() < lease_valid_until_ms` after `fence(Acquire)` guarantees `t_read <=
+        // t_after < lease_valid_until_ms` while cutting clock syscalls in half at 1M+ QPS!
+        if !single_node && self.shared.lease_valid_until_ms.load(Ordering::Acquire) == 0 {
+            return None;
         }
         let req_idx = self
             .shared
@@ -1702,8 +1946,29 @@ impl KvoxNode {
         self.applied_rx.clone()
     }
 
+    /// Returns `true` when this Voting Follower can serve Raft §6.4 linearizable reads locally
+    /// via lightweight `ReadIndexReq/ReadIndexResp` without forwarding large payloads to Leader.
+    #[inline]
+    pub fn can_follower_read_index(&self) -> bool {
+        !self.is_draining()
+            && !self.is_poisoned()
+            && !self.is_learner()
+            && self.shared.follower_read_ready.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when this Voting Follower can forward KV write proposals to Leader over
+    /// the persistent binary `KVPX` peer socket instead of spawning `tonic` HTTP/2 calls.
+    #[inline]
+    pub fn can_peer_forward_writes(&self) -> bool {
+        !self.is_draining()
+            && !self.is_poisoned()
+            && !self.is_learner()
+            && self.shared.peer_forward_ready.load(Ordering::Acquire)
+    }
+
     /// Enrolls a batch of `count` concurrent linearizable reads into the next UNBROADCAST
-    /// Raft §6.4 `ReadIndex` heartbeat generation. Returns `(slot, enroll_term)`.
+    /// Raft §6.4 `ReadIndex` round (supported on both Leader and Voting Followers!).
+    /// Returns `(slot, enroll_term)`.
     #[inline]
     pub fn enroll_read_index_batch(&self, count: usize) -> NodeResult<(Arc<ReadBatchSlot>, u64)> {
         if self.is_poisoned() {
@@ -1711,16 +1976,24 @@ impl KvoxNode {
                 std::io::Error::other("node poisoned after persistence failure"),
             )));
         }
-        if !self.is_leader() {
+        let as_leader = self.is_leader();
+        if as_leader {
+            if !self.shared.term_ready.load(Ordering::Acquire) {
+                return Err(NodeError::Consensus(ConsensusError::LeaderNotReady));
+            }
+        } else if !self.can_follower_read_index() {
             return Err(NodeError::Consensus(ConsensusError::NotLeader {
                 leader_id: self.leader_id(),
             }));
         }
-        if !self.shared.term_ready.load(Ordering::Acquire) {
-            return Err(NodeError::Consensus(ConsensusError::LeaderNotReady));
-        }
         let enroll_term = self.shared.term.load(Ordering::Acquire);
-        if !self.is_leader() {
+        if as_leader {
+            if !self.is_leader() {
+                return Err(NodeError::Consensus(ConsensusError::NotLeader {
+                    leader_id: self.leader_id(),
+                }));
+            }
+        } else if !self.can_follower_read_index() {
             return Err(NodeError::Consensus(ConsensusError::NotLeader {
                 leader_id: self.leader_id(),
             }));
@@ -1743,8 +2016,11 @@ impl KvoxNode {
         }
         match slot_res {
             Ok((confirmed_term, read_index)) if confirmed_term == enroll_term => {
-                let required =
-                    read_index.max(self.shared.max_curp_log_index.load(Ordering::Acquire));
+                let required = if self.is_leader() {
+                    read_index.max(self.shared.max_curp_log_index.load(Ordering::Acquire))
+                } else {
+                    read_index
+                };
                 Ok((confirmed_term, required))
             }
             _ => Err(NodeError::Consensus(ConsensusError::NotLeader {
@@ -1762,9 +2038,9 @@ impl KvoxNode {
         self.interpret_read_slot(res, enroll_term)
     }
 
-    /// Executes closure `f` under strict linearizability (using opt-in `LeaseRead` with
-    /// mandatory `term_ready` + post-read lease re-verification, or quorum Batched `ReadIndex`
-    /// by default).
+    /// Executes closure `f` under strict linearizability (using opt-in `LeaseRead` on Leader,
+    /// quorum Batched `ReadIndex` on Leader by default, OR Raft §6.4 local Follower `ReadIndex`
+    /// on Voting Followers once local `applied_index >= read_index`).
     pub async fn linearizable_read_with<T, F>(&self, f: F) -> NodeResult<T>
     where
         F: Fn() -> NodeResult<T>,
@@ -1774,59 +2050,63 @@ impl KvoxNode {
                 std::io::Error::other("node poisoned after persistence failure"),
             )));
         }
-        if !self.is_leader() {
+        let as_leader = self.is_leader();
+        if !as_leader && !self.can_follower_read_index() {
             return Err(NodeError::Consensus(ConsensusError::NotLeader {
                 leader_id: self.leader_id(),
             }));
         }
 
-        let term_before = self.shared.term.load(Ordering::Acquire);
-        let now_ms = self.clock.now_ms();
-        let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
-        let single_node = self.shared.voter_count.load(Ordering::Acquire) == 1;
-        let lease_ok = self.shared.lease_read_enabled
-            && self.shared.is_leader.load(Ordering::Acquire)
-            && self.shared.term_ready.load(Ordering::Acquire)
-            && (single_node || now_ms < valid_until);
+        if as_leader {
+            let term_before = self.shared.term.load(Ordering::Acquire);
+            let now_ms = self.clock.now_ms();
+            let valid_until = self.shared.lease_valid_until_ms.load(Ordering::Acquire);
+            let single_node = self.shared.voter_count.load(Ordering::Acquire) == 1;
+            let lease_ok = self.shared.lease_read_enabled
+                && self.shared.is_leader.load(Ordering::Acquire)
+                && self.shared.term_ready.load(Ordering::Acquire)
+                && (single_node || now_ms < valid_until);
 
-        if lease_ok {
-            self.metrics
-                .lease_read_hits_total
-                .fetch_add(1, Ordering::Relaxed);
-            let required_index = self
-                .shared
-                .commit_index
-                .load(Ordering::Acquire)
-                .max(self.shared.max_curp_log_index.load(Ordering::Acquire));
-            self.wait_applied_as_leader(required_index, term_before)
-                .await?;
-            let out = f()?;
-            if !single_node {
-                std::sync::atomic::fence(Ordering::Acquire);
-                let still_valid = self.shared.is_leader.load(Ordering::Acquire)
-                    && self.shared.term_ready.load(Ordering::Acquire)
-                    && self.shared.term.load(Ordering::Acquire) == term_before
-                    && self.clock.now_ms()
-                        < self.shared.lease_valid_until_ms.load(Ordering::Acquire);
-                if !still_valid {
-                    let (confirmed_term, ri) = self.request_read_index().await?;
-                    self.wait_applied_as_leader(ri, confirmed_term).await?;
-                    return f();
+            if lease_ok {
+                self.metrics
+                    .lease_read_hits_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let required_index = self
+                    .shared
+                    .commit_index
+                    .load(Ordering::Acquire)
+                    .max(self.shared.max_curp_log_index.load(Ordering::Acquire));
+                self.wait_applied_for_read(required_index, term_before, true)
+                    .await?;
+                let out = f()?;
+                if !single_node {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    let still_valid = self.shared.is_leader.load(Ordering::Acquire)
+                        && self.shared.term_ready.load(Ordering::Acquire)
+                        && self.shared.term.load(Ordering::Acquire) == term_before
+                        && self.clock.now_ms()
+                            < self.shared.lease_valid_until_ms.load(Ordering::Acquire);
+                    if !still_valid {
+                        let (confirmed_term, ri) = self.request_read_index().await?;
+                        self.wait_applied_for_read(ri, confirmed_term, self.is_leader())
+                            .await?;
+                        return f();
+                    }
                 }
+                return Ok(out);
             }
-            return Ok(out);
         }
 
         let (confirmed_term, required_index) = self.request_read_index().await?;
-        self.wait_applied_as_leader(required_index, confirmed_term)
+        self.wait_applied_for_read(required_index, confirmed_term, as_leader)
             .await?;
         f()
     }
 
     /// Executes a `Range` query:
     /// - `serializable`: reads local `MvccStore` directly (zero RTT, zero Raft overhead).
-    /// - `linearizable`: quorum Batched `ReadIndex` by default (or opt-in `LeaseRead` with
-    ///   strict `term_ready` + post-read lease re-verification).
+    /// - `linearizable`: quorum Batched `ReadIndex` (Leader OR local Follower `ReadIndex`) by
+    ///   default, or opt-in `LeaseRead` on Leader with strict `term_ready` + post-read check.
     pub async fn range(&self, req: &RangeCmd, serializable: bool) -> NodeResult<RangeOutput> {
         self.metrics.kv_range_total.fetch_add(1, Ordering::Relaxed);
         if self.is_poisoned() {
@@ -1843,10 +2123,11 @@ impl KvoxNode {
             .await
     }
 
-    async fn wait_applied_as_leader(
+    async fn wait_applied_for_read(
         &self,
         required_index: LogIndex,
         term_before: u64,
+        require_leader: bool,
     ) -> NodeResult<()> {
         if self.shared.applied_index.load(Ordering::Acquire) < required_index {
             let mut watch_rx = self.applied_rx.clone();
@@ -1854,8 +2135,12 @@ impl KvoxNode {
                 .wait_for(|&idx| {
                     idx >= required_index
                         || self.is_poisoned()
-                        || !self.shared.is_leader.load(Ordering::Acquire)
                         || self.shared.term.load(Ordering::Acquire) != term_before
+                        || self.is_learner()
+                        || (require_leader && !self.shared.is_leader.load(Ordering::Acquire))
+                        || (!require_leader
+                            && !self.shared.is_leader.load(Ordering::Acquire)
+                            && self.leader_id().is_none())
                 })
                 .await;
             if self.is_poisoned() {
@@ -1863,7 +2148,9 @@ impl KvoxNode {
                     std::io::Error::other("node poisoned after persistence failure"),
                 )));
             }
-            if self.shared.applied_index.load(Ordering::Acquire) < required_index {
+            if self.shared.applied_index.load(Ordering::Acquire) < required_index
+                || self.shared.term.load(Ordering::Acquire) != term_before
+            {
                 return Err(NodeError::Consensus(ConsensusError::NotLeader {
                     leader_id: self.leader_id(),
                 }));
@@ -2045,10 +2332,32 @@ impl KvoxNode {
         }
         let req = ProposalReq {
             cmd,
+            pre_encoded: None,
             propose_id: None,
             reply: DirectProposalReply::Callback { stream_id, tx },
         };
         match self.proposal_tx.try_send(req) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(r)) | Err(mpsc::error::TrySendError::Closed(r)) => {
+                Err(r.cmd)
+            }
+        }
+    }
+
+    /// Non-blocking zero-spawn Follower-to-Leader binary proposal forward directly from the
+    /// HTTP/2 connection loop over the persistent `KVPX` peer socket.
+    #[inline]
+    pub fn try_forward_propose_direct(
+        &self,
+        cmd: StateMachineCommand,
+        stream_id: u32,
+        tx: mpsc::Sender<(u32, u64, NodeResult<CommandResult>)>,
+    ) -> Result<(), StateMachineCommand> {
+        if !self.can_peer_forward_writes() {
+            return Err(cmd);
+        }
+        let req = ForwardWriteReq { cmd, stream_id, tx };
+        match self.forward_tx.try_send(req) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(r)) | Err(mpsc::error::TrySendError::Closed(r)) => {
                 Err(r.cmd)
@@ -2072,6 +2381,7 @@ impl KvoxNode {
         self.proposal_tx
             .try_send(ProposalReq {
                 cmd,
+                pre_encoded: None,
                 propose_id: None,
                 reply: DirectProposalReply::Oneshot(tx),
             })
@@ -2127,7 +2437,7 @@ impl KvoxNode {
             }));
         }
         let (confirmed_term, required_index) = self.request_read_index().await?;
-        self.wait_applied_as_leader(required_index, confirmed_term)
+        self.wait_applied_for_read(required_index, confirmed_term, true)
             .await?;
         Ok(())
     }
@@ -2327,18 +2637,35 @@ struct RaftDriver {
     /// oscillation while keeping concurrency < 8 at 0µs added delay.
     estimated_concurrency: usize,
     coalesce_deadline: Option<tokio::time::Instant>,
+    /// Submit timestamps of in-flight WAL persist batches for EWMA sync-latency measurement.
+    wal_submit_ts: VecDeque<(u64, Instant)>,
+    /// Smoothed WAL sync latency in microseconds (bypasses `F_FULLFSYNC` coalesce stalls when
+    /// running on fast NVMe or `--wal-sync-mode=fsync`).
+    avg_wal_sync_us: u64,
 
-    pending_proposals: FxHashMap<LogIndex, DirectProposalReply>,
+    /// In-flight Leader proposals indexed by Raft log index: `(reply, cached_decoded_cmd)` so
+    /// Leader `apply_committed_entries` moves the already-decoded command with ZERO second decode!
+    pending_proposals: FxHashMap<LogIndex, (DirectProposalReply, Option<StateMachineCommand>)>,
+    /// In-flight Follower-to-Leader binary forwarded writes keyed by local `req_id`.
+    pending_forwarded_writes: FxHashMap<u64, PendingForwardedWrite>,
+    next_forward_req_id: u64,
     pending_conf_changes: FxHashMap<LogIndex, PendingConfReply>,
     pending_move_leader: Option<(
         NodeId,
         tokio::time::Instant,
         oneshot::Sender<NodeResult<()>>,
     )>,
-    /// Active in-flight coalesced `ReadIndex` rounds `(read_id, slot, term)` in strict FIFO order.
-    /// Capping in-flight rounds at 1 provides natural RTT double-buffering (zero heartbeat storm)
-    /// while `ReadBatchSlot` guarantees zero thundering herd across generations!
-    inflight_read_batches: VecDeque<(u64, Arc<ReadBatchSlot>, u64)>,
+    /// Active in-flight coalesced `ReadIndex` rounds `(read_id, slot, term, batch_count)` in strict FIFO
+    /// order (strictly 1 active round per node -> `O(1)` heartbeats per RTT across all 3 nodes!).
+    inflight_read_batches: VecDeque<(u64, Arc<ReadBatchSlot>, u64, usize)>,
+    /// True active read concurrency (`inflight_read_count + staged_count`, measured cleanly as
+    /// disjoint sets right before `resolve_ready_read_batches` wakes clients), eliminating `C/2`
+    /// two-half-wave oscillation on `conns=16` while keeping `< 16` at strictly `0µs`.
+    est_read_concurrency: usize,
+    /// Per-index deterministic MVCC revision deltas for unapplied Leader log entries
+    /// `(log_index, Some(delta) | None)` — enables concurrent disjoint CURP fast-path
+    /// speculative revisions AND instant self-healing as soon as any conflicting entry commits.
+    unapplied_rev_deltas: VecDeque<(LogIndex, Option<i64>)>,
     pending_curp_fast: FxHashMap<
         ProposeId,
         (
@@ -2362,6 +2689,7 @@ impl RaftDriver {
     async fn run(
         &mut self,
         mut proposal_rx: mpsc::Receiver<ProposalReq>,
+        mut forward_rx: mpsc::Receiver<ForwardWriteReq>,
         mut curp_rx: mpsc::Receiver<CurpReq>,
         mut cluster_op_rx: mpsc::Receiver<ClusterOpReq>,
         mut inbound_rx: mpsc::Receiver<RaftMessage>,
@@ -2424,6 +2752,18 @@ impl RaftDriver {
                             }
                             if max_id > self.last_persisted_batch_id {
                                 self.last_persisted_batch_id = max_id;
+                            }
+                            let mut latest_sync_us: Option<u64> = None;
+                            while let Some(&(bid, ts)) = self.wal_submit_ts.front() {
+                                if bid <= max_id {
+                                    self.wal_submit_ts.pop_front();
+                                    latest_sync_us = Some(ts.elapsed().as_micros() as u64);
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some(us) = latest_sync_us {
+                                self.avg_wal_sync_us = (self.avg_wal_sync_us * 3 + us) / 4;
                             }
                             let now = self.node.clock.now_ms();
                             while self.staged_proposals.len() < 4096 {
@@ -2664,6 +3004,12 @@ impl RaftDriver {
                     self.process_ready(now);
                 }
 
+                Some(first_fwd) = forward_rx.recv() => {
+                    let now = self.node.clock.now_ms();
+                    self.handle_local_forward_writes(first_fwd, &mut forward_rx);
+                    self.process_ready(now);
+                }
+
                 Some(req) = curp_rx.recv() => {
                     let now = self.node.clock.now_ms();
                     self.handle_curp_req(req, now);
@@ -2754,6 +3100,35 @@ impl RaftDriver {
                     let now = self.node.clock.now_ms();
                     self.check_wall_clock_health(now);
                     self.core.tick(now);
+                    if !self.pending_forwarded_writes.is_empty() {
+                        let max_age = Duration::from_millis(
+                            self.node.cfg.election_timeout_max_ms.saturating_mul(2).max(2_000),
+                        );
+                        let cur_term = self.core.term();
+                        let cur_leader = self.core.leader_id();
+                        let still_follower =
+                            self.core.role() == Role::Follower && cur_leader.is_some();
+                        // Allow a brief grace window across leadership handoffs so an already-sent
+                        // `ForwardProposeResp(Ok | NotLeader)` arriving <1ms behind `TimeoutNow` /
+                        // `AppendEntries(term+1)` still resolves cleanly without spurious errors.
+                        let handoff_grace = Duration::from_millis(150);
+                        let mut expired_keys = Vec::new();
+                        for (&rid, pf) in &self.pending_forwarded_writes {
+                            let age = pf.sent_at.elapsed();
+                            if age >= max_age
+                                || ((!still_follower || pf.term != cur_term)
+                                    && age >= handoff_grace)
+                            {
+                                expired_keys.push(rid);
+                            }
+                        }
+                        for rid in expired_keys {
+                            if let Some(pf) = self.pending_forwarded_writes.remove(&rid) {
+                                // Indeterminate after wire transmission -> Canceled (never double-execute!).
+                                let _ = pf.tx.try_send((pf.stream_id, cur_term, Err(NodeError::Canceled)));
+                            }
+                        }
+                    }
 
                     lease_tick_counter += 1;
                     if lease_tick_counter % 20 == 0 && self.core.is_leader() {
@@ -2766,9 +3141,17 @@ impl RaftDriver {
                     }
                     // Evict cold persisted+applied RaftLog payloads to WAL pread if log RAM grows large.
                     if lease_tick_counter % 25 == 0 {
-                        let max_hot_log = (self.node.cfg.snapshot_bytes as usize / 2)
-                            .clamp(4 * 1024 * 1024, 32 * 1024 * 1024);
-                        self.core.evict_cold_log_payloads(self.applied_index, max_hot_log);
+                        let max_hot_log = self.raft_log_hot_budget_bytes();
+                        let freed = self
+                            .core
+                            .evict_cold_log_payloads(self.applied_index, max_hot_log);
+                        if freed > 0
+                            && (self.node.mvcc.is_soft_memory_pressure()
+                                || (self.node.cfg.memory_budget_bytes > 0
+                                    && freed >= 1024 * 1024))
+                        {
+                            kvox_storage::trim_process_allocator();
+                        }
                     }
                     // Periodically announce our human-readable name & client URL to the leader
                     // when joining as a new learner/member or booting from `--initial-cluster`.
@@ -2801,8 +3184,84 @@ impl RaftDriver {
                 }
             }
         }
-        // Wake any remaining read waiters cleanly on shutdown.
+        // Wake any remaining read & forwarded-write waiters cleanly on shutdown,
+        // and drain/sync the background cold-log flusher before process exit so no
+        // unbuffered `F_NOCACHE` tail write is truncated mid-syscall on SIGTERM.
         self.fail_all_read_batches();
+        self.fail_all_forwarded_writes(self.core.term());
+        if let Err(e) = self.node.mvcc.cold_backend().sync() {
+            tracing::warn!(
+                node_id = self.node.cfg.node_id,
+                error = %e,
+                "cold-log sync during graceful shutdown returned error"
+            );
+        }
+    }
+
+    fn handle_local_forward_writes(
+        &mut self,
+        first: ForwardWriteReq,
+        rx: &mut mpsc::Receiver<ForwardWriteReq>,
+    ) {
+        let mut batch = Vec::with_capacity(32);
+        batch.push(first);
+        while batch.len() < 256 {
+            match rx.try_recv() {
+                Ok(r) => batch.push(r),
+                Err(_) => break,
+            }
+        }
+        let self_id = self.node.cfg.node_id;
+        let cur_term = self.core.term();
+        let can_fwd = self.core.role() == Role::Follower
+            && !self.core.is_learner()
+            && self
+                .core
+                .leader_id()
+                .is_some_and(|lid| self.transport.peer_supports_peer_forward(lid));
+        let Some(leader_id) = self.core.leader_id().filter(|_| can_fwd) else {
+            let lid = self.core.leader_id();
+            for req in batch {
+                let _ = req.tx.try_send((
+                    req.stream_id,
+                    cur_term,
+                    Err(NodeError::Consensus(ConsensusError::NotLeader {
+                        leader_id: lid,
+                    })),
+                ));
+            }
+            return;
+        };
+        for req in batch {
+            let req_id = self.next_forward_req_id;
+            self.next_forward_req_id = self.next_forward_req_id.wrapping_add(1).max(1);
+            let data = req.cmd.encode();
+            self.pending_forwarded_writes.insert(
+                req_id,
+                PendingForwardedWrite {
+                    stream_id: req.stream_id,
+                    tx: req.tx,
+                    term: cur_term,
+                    sent_at: Instant::now(),
+                },
+            );
+            self.transport.send(OutboundMessage {
+                to: leader_id,
+                msg: RaftMessage::ForwardProposeReq {
+                    from: self_id,
+                    req_id,
+                    data,
+                },
+            });
+        }
+    }
+
+    fn fail_all_forwarded_writes(&mut self, term: u64) {
+        for (_, pf) in self.pending_forwarded_writes.drain() {
+            let _ = pf
+                .tx
+                .try_send((pf.stream_id, term, Err(NodeError::Canceled)));
+        }
     }
 
     /// Detects OS Wall-Clock jumps relative to monotonic clock and immediately degrades
@@ -3387,17 +3846,33 @@ impl RaftDriver {
         if len == 0 {
             return;
         }
+        // Adaptive WAL latency & concurrency guard:
+        // - When WAL sync completes in < 800µs (fast NVMe / `--wal-sync-mode=fsync`) OR under
+        //   low/moderate concurrency (`< 48`, incl. `c=1`, `WatchFanout`, `Mixed 80R/20W`, and
+        //   `kube-apiserver CREATE c=32`): flush IMMEDIATELY with 0µs hold & 0µs timer wait!
+        // - Under high-concurrency write saturation (`>= 48`, e.g. `Txn CAS c=128`, `Put c=256/512`):
+        //   while Wave #1 awaits Follower `F_FULLFSYNC` commit on local/LAN links, hold tiny
+        //   stragglers dynamically up to `2 * avg_wal_sync_us` (8–20ms) so they never collide with
+        //   the SSD sync lock; once Wave #1 commits, wait at most 600µs (or flush IMMEDIATELY once
+        //   `len >= 7/8 * estimated_concurrency`) to avoid `1 + (C-1)` fragmentation without
+        //   incurring 2ms Tokio timer-wheel overshoot!
         let target = (self.estimated_concurrency * 15 / 16).max(8);
-        if self.estimated_concurrency < 48 || len >= target {
+        if self.avg_wal_sync_us < 800 || self.estimated_concurrency < 48 || len >= target {
             self.coalesce_deadline = None;
             self.flush_staged_proposals(now_ms);
         } else if !self.pending_proposals.is_empty() && self.node.cfg.peer_latency_ms == 0 {
+            let hold_us = self.avg_wal_sync_us.saturating_mul(2).clamp(10_000, 24_000);
             if self.coalesce_deadline.is_none() {
                 self.coalesce_deadline =
-                    Some(tokio::time::Instant::now() + Duration::from_millis(10));
+                    Some(tokio::time::Instant::now() + Duration::from_micros(hold_us));
             }
         } else {
-            let short_dl = tokio::time::Instant::now() + Duration::from_micros(1200);
+            let wait_us = if self.estimated_concurrency >= 256 {
+                1_200
+            } else {
+                1_000
+            };
+            let short_dl = tokio::time::Instant::now() + Duration::from_micros(wait_us);
             self.coalesce_deadline = Some(match self.coalesce_deadline {
                 Some(cur) => cur.min(short_dl),
                 None => short_dl,
@@ -3420,23 +3895,32 @@ impl RaftDriver {
             self.estimated_concurrency = (self.estimated_concurrency + sz) / 2;
         }
 
+        let self_id = self.node.cfg.node_id;
         if !self.core.is_leader() {
             let leader_id = self.core.leader_id();
             let term = self.core.term();
             for r in reqs {
-                r.reply.send(
+                r.reply.send_with_transport(
+                    self_id,
                     term,
                     Err(NodeError::Consensus(ConsensusError::NotLeader {
                         leader_id,
                     })),
+                    &self.transport,
                 );
             }
             return;
         }
 
         let mut payloads = Vec::with_capacity(reqs.len());
+        let mut raw_lens = Vec::with_capacity(reqs.len());
         for r in &reqs {
-            payloads.push((r.propose_id, r.cmd.encode()));
+            let raw = match &r.pre_encoded {
+                Some(b) => b.clone(),
+                None => r.cmd.encode(),
+            };
+            raw_lens.push(raw.len());
+            payloads.push((r.propose_id, raw));
         }
 
         match self.core.propose_batch(payloads, now_ms) {
@@ -3449,76 +3933,194 @@ impl RaftDriver {
                     .metrics
                     .raft_batches_total
                     .fetch_add(1, Ordering::Relaxed);
-                for (idx, req) in indices.into_iter().zip(reqs) {
-                    self.pending_proposals.insert(idx, req.reply);
+                for ((idx, req), rlen) in indices.into_iter().zip(reqs).zip(raw_lens) {
+                    self.unapplied_rev_deltas.push_back((idx, None));
+                    // Cache decoded command on Leader ONLY for small commands (<= 64 KiB) so
+                    // multi-MiB OOM storms never pin duplicate decoded buffers in RAM!
+                    let cached = (rlen <= 64 * 1024).then_some(req.cmd);
+                    self.pending_proposals.insert(idx, (req.reply, cached));
                 }
             }
             Err(e) => {
                 let term = self.core.term();
                 for r in reqs {
-                    r.reply.send(term, Err(NodeError::Consensus(e.clone())));
+                    r.reply.send_with_transport(
+                        self_id,
+                        term,
+                        Err(NodeError::Consensus(e.clone())),
+                        &self.transport,
+                    );
                 }
             }
         }
     }
 
     fn fail_all_read_batches(&mut self) {
-        while let Some((_, slot, _)) = self.inflight_read_batches.pop_front() {
+        while let Some((_, slot, _, _)) = self.inflight_read_batches.pop_front() {
             slot.fail();
         }
         self.node.read_hub.fail_staged();
     }
 
-    /// Resolves any completed `ReadIndex` rounds returned by `RaftCore::take_ready()`.
-    fn resolve_ready_read_batches(&mut self, ready_reads: &[(u64, LogIndex)], cur_term: u64) {
-        for &(read_id, read_idx) in ready_reads {
-            while let Some((front_id, _, _)) = self.inflight_read_batches.front() {
-                match (*front_id).cmp(&read_id) {
-                    std::cmp::Ordering::Less => {
-                        if let Some((_, stale_slot, _)) = self.inflight_read_batches.pop_front() {
-                            stale_slot.fail();
-                        }
-                    }
-                    std::cmp::Ordering::Equal => {
-                        if let Some((_, slot, req_term)) = self.inflight_read_batches.pop_front() {
-                            if req_term == cur_term {
-                                slot.complete_ok(cur_term, read_idx);
-                            } else {
-                                slot.fail();
-                            }
-                        }
-                        break;
-                    }
-                    std::cmp::Ordering::Greater => break,
+    fn fail_read_batches_by_ids(&mut self, failed_ids: &[u64]) {
+        for &fid in failed_ids {
+            if let Some(pos) = self
+                .inflight_read_batches
+                .iter()
+                .position(|(id, _, _, _)| *id == fid)
+            {
+                if let Some((_, slot, _, _)) = self.inflight_read_batches.remove(pos) {
+                    slot.fail();
                 }
             }
         }
     }
 
-    /// Seals all reads currently waiting in `ReadIndexHub`'s UNBROADCAST generation and starts
-    /// ONE quorum heartbeat round (when no ReadIndex round is currently in flight).
-    /// Returns `true` if `RaftCore` has new outbound messages/ready state to flush.
+    /// Resolves any completed `ReadIndex` rounds returned by `RaftCore::take_ready()`.
+    fn resolve_ready_read_batches(&mut self, ready_reads: &[(u64, LogIndex)], cur_term: u64) {
+        // Measure exact disjoint in-system read concurrency (`inflight + staged`) BEFORE
+        // waking completed slots so `C/2 + C/2` half-wave limit cycles are detected and merged!
+        let inflight_n: usize = self
+            .inflight_read_batches
+            .iter()
+            .map(|(_, _, _, c)| *c)
+            .sum();
+        let in_system = inflight_n + self.node.read_hub.staged_count();
+        if in_system >= self.est_read_concurrency {
+            self.est_read_concurrency = in_system;
+        } else {
+            self.est_read_concurrency = (self.est_read_concurrency * 3 + in_system) / 4;
+        }
+        for &(read_id, read_idx) in ready_reads {
+            if let Some(pos) = self
+                .inflight_read_batches
+                .iter()
+                .position(|(id, _, _, _)| *id == read_id)
+            {
+                if let Some((_, slot, req_term, _)) = self.inflight_read_batches.remove(pos) {
+                    if req_term == cur_term {
+                        slot.complete_ok(cur_term, read_idx);
+                    } else {
+                        slot.fail();
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn max_inflight_read_rounds(&self) -> usize {
+        if self.core.is_leader() {
+            MAX_LEADER_INFLIGHT_READ_ROUNDS
+        } else {
+            MAX_FOLLOWER_INFLIGHT_READ_ROUNDS
+        }
+    }
+
+    #[inline]
+    fn raft_log_hot_budget_bytes(&self) -> usize {
+        let mut max_hot =
+            (self.node.cfg.snapshot_bytes as usize / 2).clamp(4 * 1024 * 1024, 16 * 1024 * 1024);
+        if self.node.cfg.memory_budget_bytes > 0 {
+            let mem_cap =
+                (self.node.cfg.memory_budget_bytes / 16).clamp(1024 * 1024, 16 * 1024 * 1024);
+            max_hot = max_hot.min(mem_cap);
+        }
+        max_hot
+    }
+
+    #[inline]
+    fn can_launch_read_index_now(&self) -> bool {
+        if self.core.is_leader() {
+            return true;
+        }
+        self.core.role() == Role::Follower
+            && !self.core.is_learner()
+            && self
+                .core
+                .leader_id()
+                .is_some_and(|lid| self.transport.peer_supports_follower_read_index(lid))
+    }
+
+    /// Immediately seals all reads currently waiting in `ReadIndexHub`'s UNBROADCAST
+    /// generation and starts a quorum heartbeat round (Leader) or lightweight `ReadIndexReq`
+    /// (Voting Follower), strictly sealing BEFORE broadcast (Raft §6.4).
+    ///
+    /// Under multi-connection read concurrency (`est_read_concurrency >= 16`, e.g. `conns=16`
+    /// waking across 8 worker cores after the prior `ReadBatchSlot` completes), measures exact
+    /// disjoint `in_system = inflight + staged` to break `C/2 + C/2` half-wave limit cycles:
+    /// allows up to 75µs for sibling connections already on the other cores to enroll before
+    /// sealing so all 16 connections ride ONE single heartbeat round. Low-concurrency clients
+    /// (`< 16`, incl. `c=1`) pay strictly `0µs`.
     fn maybe_launch_staged_reads(&mut self, now_ms: u64) -> bool {
-        if !self.inflight_read_batches.is_empty() {
+        if self.inflight_read_batches.len() >= self.max_inflight_read_rounds() {
             return false;
         }
-        let Some((slot, _count)) = self.node.read_hub.seal_staged() else {
+        if self.core.is_leader() && self.est_read_concurrency >= 12 {
+            // Chunk-aware adaptive micro-coalesce:
+            // - For staggered 1-to-4-RPC-per-read clients (e.g. `grpc-go` `Go benchmark` &
+            //   `kube-apiserver` across 16 connections), wait up to 65µs for sibling connections
+            //   to enroll so they share one heartbeat round (halving peer traffic & tail latency).
+            // - For pipelined burst clients (`cur > enrolls * 4`, e.g. 8–32 pipelined streams/conn),
+            //   skip spinning completely (`0µs`) so minimum round-trip latency is preserved!
+            let cur = self.node.read_hub.staged_count();
+            let enrolls = self.node.read_hub.staged_enrolls().max(1);
+            if cur > 0 && cur <= enrolls.saturating_mul(4) {
+                let target = (self.est_read_concurrency * 3 / 4).clamp(16, 80);
+                if cur < target {
+                    let dl = Instant::now() + Duration::from_micros(65);
+                    while self.node.read_hub.staged_count() < target && Instant::now() < dl {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+        let Some((slot, count)) = self.node.read_hub.seal_staged() else {
             return false;
         };
+        if count > self.est_read_concurrency {
+            self.est_read_concurrency = count;
+        } else if self.inflight_read_batches.is_empty() && count < 16 {
+            self.est_read_concurrency = (self.est_read_concurrency + count) / 2;
+        }
         let term = self.core.term();
-        match self.core.request_linearizable_read(now_ms) {
-            Ok(LinearizableReadDecision::LeaseImmediate { read_index }) => {
-                slot.complete_ok(term, read_index);
-                false
+        if self.core.is_leader() {
+            match self.core.request_linearizable_read(now_ms) {
+                Ok(LinearizableReadDecision::LeaseImmediate { read_index }) => {
+                    slot.complete_ok(term, read_index);
+                    false
+                }
+                Ok(LinearizableReadDecision::ReadIndexPending { read_id }) => {
+                    self.inflight_read_batches
+                        .push_back((read_id, slot, term, count));
+                    true
+                }
+                Err(_) => {
+                    slot.fail();
+                    false
+                }
             }
-            Ok(LinearizableReadDecision::ReadIndexPending { read_id }) => {
-                self.inflight_read_batches.push_back((read_id, slot, term));
-                true
+        } else if self.core.role() == Role::Follower
+            && !self.core.is_learner()
+            && self
+                .core
+                .leader_id()
+                .is_some_and(|lid| self.transport.peer_supports_follower_read_index(lid))
+        {
+            match self.core.request_follower_read_index(now_ms) {
+                Ok(req_id) => {
+                    self.inflight_read_batches
+                        .push_back((req_id, slot, term, count));
+                    true
+                }
+                Err(_) => {
+                    slot.fail();
+                    false
+                }
             }
-            Err(_) => {
-                slot.fail();
-                false
-            }
+        } else {
+            slot.fail();
+            false
         }
     }
 
@@ -3531,20 +4133,60 @@ impl RaftDriver {
                 reply,
             } => {
                 let data = cmd.encode();
-                // Speculative MVCC revision safety invariant: ONLY emit a speculative
-                // `CommandResult` with a predicted MVCC `revision` when ZERO unapplied entries
-                // and ZERO other uncommitted CURP commands exist ahead of this command!
-                // Otherwise concurrent writes could receive duplicate speculative revisions
-                // or mismatch committed MVCC revisions if recovered out-of-order after crash.
+                // Concurrent non-conflicting CURP speculative MVCC revision invariant:
+                // When `!stream_restore_in_progress`, `applied_index == commit_index`, and
+                // `applied_index >= last_non_curp_index`, EVERY unapplied log entry in
+                // `(applied_index..=prev_last_index]` is a live uncommitted `spec_pool` entry!
+                // If `applied_index == prev_last_index`, `base_rev` is live `mvcc.current_revision()`;
+                // otherwise if `unapplied_rev_deltas` tracks every `(applied_index..=prev_last_index]`,
+                // unapplied entry was a mutually-disjoint predictable CURP command ending at
+                // `cur_rev`. Since `propose_curp` returns `FastPending(prev_last_index + 1)` ONLY
+                // when `spans` is disjoint from ALL of `spec_pool`, this command commutes with
+                // every unapplied entry and receives its exact sequential MVCC revision!
                 let prev_last_index = self.core.last_log_index();
-                let prev_spec_len = self.core.spec_pool_len();
-                let spec_exact = self.applied_index == prev_last_index
-                    && self.applied_index >= self.core.last_non_curp_index()
-                    && prev_spec_len == 0;
+                while self
+                    .unapplied_rev_deltas
+                    .front()
+                    .is_some_and(|&(idx, _)| idx <= self.applied_index)
+                {
+                    self.unapplied_rev_deltas.pop_front();
+                }
+                let all_committed_applied = !self.stream_restore_in_progress
+                    && self.applied_index == self.core.commit_index()
+                    && self.applied_index >= self.core.last_non_curp_index();
+                let rev = self.node.mvcc.current_revision();
+                let spec_base_rev = if !all_committed_applied {
+                    None
+                } else if self.applied_index == prev_last_index {
+                    Some(rev)
+                } else {
+                    let expected_len = (prev_last_index - self.applied_index) as usize;
+                    if self.unapplied_rev_deltas.len() == expected_len {
+                        let mut acc = rev;
+                        let mut expected_idx = self.applied_index + 1;
+                        let mut ok = true;
+                        for &(idx, delta) in &self.unapplied_rev_deltas {
+                            if idx != expected_idx {
+                                ok = false;
+                                break;
+                            }
+                            match delta {
+                                Some(d) => acc += d,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            expected_idx += 1;
+                        }
+                        ok.then_some(acc)
+                    } else {
+                        None
+                    }
+                };
                 let outcome = self.core.propose_curp(id, data, spans, now_ms);
                 let leader_id = self.core.leader_id().unwrap_or(0);
                 let node_id = self.node.cfg.node_id;
-                let rev = self.node.mvcc.current_revision();
 
                 match outcome {
                     CurpProposeOutcome::FastPending {
@@ -3563,7 +4205,46 @@ impl RaftDriver {
                                 .metrics
                                 .curp_fast_path_total
                                 .fetch_add(1, Ordering::Relaxed);
-                            self.compute_curp_spec_result(&cmd, rev, spec_exact)
+                            let is_fresh_append = log_index == Some(prev_last_index + 1);
+                            if is_fresh_append {
+                                let res = spec_base_rev
+                                    .and_then(|br| self.compute_curp_spec_result(&cmd, br, true));
+                                let delta = match (spec_base_rev, &res) {
+                                    (Some(br), Some(CommandResult::Put(po))) => {
+                                        Some(po.revision - br)
+                                    }
+                                    (Some(br), Some(CommandResult::DeleteRange(do_))) => {
+                                        Some(do_.revision - br)
+                                    }
+                                    (Some(br), Some(CommandResult::Txn(to))) => {
+                                        Some(to.revision - br)
+                                    }
+                                    // Even while an earlier conflicting entry is still committing,
+                                    // a simple unconditional Put always advances MVCC revision by
+                                    // +1 so `unapplied_rev_deltas` self-heals immediately once the
+                                    // single conflicting entry pops off!
+                                    _ => match &cmd {
+                                        StateMachineCommand::Put(p)
+                                            if !p.key.is_empty()
+                                                && !p.prev_kv
+                                                && !p.ignore_value
+                                                && !p.ignore_lease
+                                                && p.lease == 0 =>
+                                        {
+                                            Some(1)
+                                        }
+                                        _ => None,
+                                    },
+                                };
+                                if let Some(idx) = log_index {
+                                    self.unapplied_rev_deltas.push_back((idx, delta));
+                                }
+                                res
+                            } else {
+                                // Idempotent duplicate retry of an already-logged CURP entry:
+                                // preserve existing deltas and let proxy WaitSynced cleanly.
+                                None
+                            }
                         } else {
                             None
                         };
@@ -3575,6 +4256,9 @@ impl RaftDriver {
                         log_index,
                     } => {
                         if let Some(idx) = log_index {
+                            if idx > prev_last_index {
+                                self.unapplied_rev_deltas.push_back((idx, None));
+                            }
                             self.node
                                 .shared
                                 .max_curp_log_index
@@ -3783,6 +4467,19 @@ impl RaftDriver {
                             .shared
                             .lease_valid_until_ms
                             .store(0, Ordering::Release);
+                        // Reject not-yet-appended staged proposals immediately as pre-append
+                        // `TransferInProgress` so clients/Followers retry cleanly on the new Leader.
+                        let self_id = self.node.cfg.node_id;
+                        let term = self.core.term();
+                        self.coalesce_deadline = None;
+                        for r in self.staged_proposals.drain(..) {
+                            r.reply.send_with_transport(
+                                self_id,
+                                term,
+                                Err(NodeError::Consensus(ConsensusError::TransferInProgress)),
+                                &self.transport,
+                            );
+                        }
                         if let Some((_, _, prev)) = self.pending_move_leader.take() {
                             let _ = prev.send(Err(NodeError::Canceled));
                         }
@@ -3809,6 +4506,17 @@ impl RaftDriver {
                             .shared
                             .lease_valid_until_ms
                             .store(0, Ordering::Release);
+                        let self_id = self.node.cfg.node_id;
+                        let term = self.core.term();
+                        self.coalesce_deadline = None;
+                        for r in self.staged_proposals.drain(..) {
+                            r.reply.send_with_transport(
+                                self_id,
+                                term,
+                                Err(NodeError::Consensus(ConsensusError::TransferInProgress)),
+                                &self.transport,
+                            );
+                        }
                         if let Some((_, _, prev)) = self.pending_move_leader.take() {
                             let _ = prev.send(Err(NodeError::Canceled));
                         }
@@ -3841,6 +4549,17 @@ impl RaftDriver {
                             .shared
                             .lease_valid_until_ms
                             .store(0, Ordering::Release);
+                        let self_id = self.node.cfg.node_id;
+                        let term = self.core.term();
+                        self.coalesce_deadline = None;
+                        for r in self.staged_proposals.drain(..) {
+                            r.reply.send_with_transport(
+                                self_id,
+                                term,
+                                Err(NodeError::Consensus(ConsensusError::TransferInProgress)),
+                                &self.transport,
+                            );
+                        }
                         if let Some((_, _, prev)) = self.pending_move_leader.take() {
                             let _ = prev.send(Err(NodeError::Canceled));
                         }
@@ -3973,6 +4692,23 @@ impl RaftDriver {
         } else if !self.core.has_inflight_snapshots() {
             self.core.clear_cached_snapshot();
         }
+        // Early ReadIndex drain + re-stage BEFORE `take_ready()` so Leader's newly accumulated
+        // `ReadIndexHub` batch coalesces with Follower `staged_remote_reads` into ONE heartbeat round!
+        let (early_ready_reads, early_failed_reads) = self.core.drain_ready_reads();
+        if !early_ready_reads.is_empty() {
+            let t = self.core.term();
+            self.resolve_ready_read_batches(&early_ready_reads, t);
+        }
+        if !early_failed_reads.is_empty() {
+            self.fail_read_batches_by_ids(&early_failed_reads);
+        }
+        if self.inflight_read_batches.len() < self.max_inflight_read_rounds()
+            && self.can_launch_read_index_now()
+            && self.node.read_hub.has_staged()
+        {
+            self.maybe_launch_staged_reads(now_ms);
+        }
+
         let ready = self.core.take_ready();
 
         // 0. Reconcile dynamic PeerTransport & shared ClusterConfig BEFORE sending outbound msgs!
@@ -3981,9 +4717,17 @@ impl RaftDriver {
             self.node.update_cluster_config(cc);
         }
 
-        // 1. Send outbound peer messages IMMEDIATELY (parallel with local WAL fsync!).
+        // 1. Send outbound peer messages IMMEDIATELY (parallel with local WAL fsync!),
+        // EXCEPT defer `TimeoutNow` until right after Step 4 (`apply_committed_entries`)
+        // so any committed `ForwardProposeResp(Ok)` hits the ordered peer TCP stream
+        // strictly BEFORE `TimeoutNow` triggers election on the transferee.
+        let mut deferred_timeout_nows: SmallVec<[OutboundMessage; 2]> = SmallVec::new();
         for msg in ready.messages {
-            self.transport.send(msg);
+            if matches!(msg.msg, RaftMessage::TimeoutNow { .. }) {
+                deferred_timeout_nows.push(msg);
+            } else {
+                self.transport.send(msg);
+            }
         }
 
         // 2. Submit WAL/Snapshot persistence batch to dedicated Group-Commit I/O thread.
@@ -4008,6 +4752,7 @@ impl RaftDriver {
                 self.last_full_snap_index = snap_idx;
                 self.deltas_since_full = 0;
                 self.core.clear_cached_snapshot();
+                self.unapplied_rev_deltas.clear();
                 let _ = self.applied_tx.send(snap_idx);
             }
         }
@@ -4020,6 +4765,12 @@ impl RaftDriver {
             self.paused_apply_entries.extend(ready.committed_entries);
         } else {
             self.apply_committed_entries(ready.committed_entries);
+        }
+
+        // 4a. Now that all committed entries (and their `ForwardProposeResp` replies) have been
+        // enqueued on the peer sockets, transmit any deferred `TimeoutNow` leadership transfers.
+        for msg in deferred_timeout_nows {
+            self.transport.send(msg);
         }
 
         // 4b. Process member attribute announcements from newly joined peers (leader only).
@@ -4073,10 +4824,100 @@ impl RaftDriver {
             }
         }
 
-        // 5. Resolve Batched ReadIndex waiters via zero-thundering-herd `ReadBatchSlot`.
+        // 4d. Process Follower->Leader binary forwarded write proposals (Leader) and responses (Follower).
+        if !ready.forwarded_proposes.is_empty() {
+            let self_id = self.node.cfg.node_id;
+            let cur_term = self.core.term();
+            let mut staged_any = false;
+            for (from, req_id, data) in ready.forwarded_proposes {
+                if !self.core.is_leader() || self.node.is_draining() {
+                    let lid = self.core.leader_id();
+                    let (status, payload) = encode_forward_resp_fields(&Err(NodeError::Consensus(
+                        ConsensusError::NotLeader { leader_id: lid },
+                    )));
+                    self.transport.send(OutboundMessage {
+                        to: from,
+                        msg: RaftMessage::ForwardProposeResp {
+                            from: self_id,
+                            req_id,
+                            term: cur_term,
+                            status,
+                            payload,
+                        },
+                    });
+                    continue;
+                }
+                let cmd = match StateMachineCommand::decode(data.clone()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let (status, payload) =
+                            encode_forward_resp_fields(&Err(NodeError::Mvcc(e)));
+                        self.transport.send(OutboundMessage {
+                            to: from,
+                            msg: RaftMessage::ForwardProposeResp {
+                                from: self_id,
+                                req_id,
+                                term: cur_term,
+                                status,
+                                payload,
+                            },
+                        });
+                        continue;
+                    }
+                };
+                let est_cost = match &cmd {
+                    StateMachineCommand::Put(p) => 256 + p.key.len() + p.value.len(),
+                    StateMachineCommand::Txn(t) => t.estimated_write_bytes(),
+                    _ => 0,
+                };
+                if est_cost > 0 && !self.node.write_quota_fast_ok(est_cost) {
+                    let (status, payload) =
+                        encode_forward_resp_fields(&Err(NodeError::Mvcc(MvccError::NoSpace)));
+                    self.transport.send(OutboundMessage {
+                        to: from,
+                        msg: RaftMessage::ForwardProposeResp {
+                            from: self_id,
+                            req_id,
+                            term: cur_term,
+                            status,
+                            payload,
+                        },
+                    });
+                    continue;
+                }
+                self.staged_proposals.push(ProposalReq {
+                    cmd,
+                    pre_encoded: Some(data),
+                    propose_id: None,
+                    reply: DirectProposalReply::PeerForward { to: from, req_id },
+                });
+                staged_any = true;
+            }
+            if staged_any {
+                if self.staged_proposals.len() >= 2048 {
+                    self.coalesce_deadline = None;
+                    self.flush_staged_proposals(now_ms);
+                } else if self.last_persisted_batch_id >= self.last_submitted_batch_id {
+                    self.maybe_flush_or_arm_coalesce(now_ms);
+                }
+            }
+        }
+        if !ready.forwarded_responses.is_empty() {
+            for (_from, req_id, resp_term, status, payload) in ready.forwarded_responses {
+                if let Some(pf) = self.pending_forwarded_writes.remove(&req_id) {
+                    let res = decode_forward_resp(status, payload);
+                    let _ = pf.tx.try_send((pf.stream_id, resp_term, res));
+                }
+            }
+        }
+
+        // 5. Resolve Batched ReadIndex waiters (Leader + Follower) via zero-thundering-herd `ReadBatchSlot`.
         let cur_term = self.core.term();
         if !ready.ready_reads.is_empty() {
             self.resolve_ready_read_batches(&ready.ready_reads, cur_term);
+        }
+        if !ready.failed_reads.is_empty() {
+            self.fail_read_batches_by_ids(&ready.failed_reads);
         }
 
         // 6. Release CURP 1-RTT FastAcks (local WAL fsync completed!).
@@ -4101,28 +4942,34 @@ impl RaftDriver {
         // 7. Handle leadership transitions & refresh shared lock-free hot-path atomics.
         let is_leader = self.core.is_leader();
         if is_leader && !self.was_leader {
+            self.unapplied_rev_deltas.clear();
             self.node
                 .lease_tracker
                 .reset_all_from_store(&self.node.mvcc.list_leases_with_remaining());
         } else if !is_leader && self.was_leader {
             // Stepped down: fail in-flight leader proposals/reads/conf-changes cleanly so clients retry.
+            let self_id = self.node.cfg.node_id;
             let lid = self.core.leader_id();
             let term = self.core.term();
+            self.unapplied_rev_deltas.clear();
             for r in self.staged_proposals.drain(..) {
-                r.reply.send(
+                r.reply.send_with_transport(
+                    self_id,
                     term,
                     Err(NodeError::Consensus(ConsensusError::NotLeader {
                         leader_id: lid,
                     })),
+                    &self.transport,
                 );
             }
-            for (_, reply) in self.pending_proposals.drain() {
-                reply.send(
-                    term,
-                    Err(NodeError::Consensus(ConsensusError::NotLeader {
-                        leader_id: lid,
-                    })),
-                );
+            for (_, (reply, _)) in self.pending_proposals.drain() {
+                // For already-appended PeerForward entries, emit `Canceled` (indeterminate)
+                // so Follower NEVER double-executes an entry that might still commit!
+                let err = match &reply {
+                    DirectProposalReply::PeerForward { .. } => NodeError::Canceled,
+                    _ => NodeError::Consensus(ConsensusError::NotLeader { leader_id: lid }),
+                };
+                reply.send_with_transport(self_id, term, Err(err), &self.transport);
             }
             for (_, waiter) in self.pending_conf_changes.drain() {
                 let err = NodeError::Consensus(ConsensusError::NotLeader { leader_id: lid });
@@ -4154,11 +5001,11 @@ impl RaftDriver {
 
         self.sync_shared_state();
 
-        // 7b. Double-buffered ReadIndex pipelining: if the previous quorum heartbeat just
-        // resolved AND new reads accumulated in the next unbroadcast generation while it was in
-        // flight, immediately launch the next quorum heartbeat round in the same driver turn!
-        if self.inflight_read_batches.is_empty()
-            && self.core.is_leader()
+        // 7b. Pipelined ReadIndex (Leader + Voting Follower): if capacity remains under
+        // `max_inflight_read_rounds()` AND new reads accumulated in the next unbroadcast generation,
+        // immediately seal & launch the next round in the same driver turn!
+        if self.inflight_read_batches.len() < self.max_inflight_read_rounds()
+            && self.can_launch_read_index_now()
             && self.node.read_hub.has_staged()
             && self.maybe_launch_staged_reads(now_ms)
         {
@@ -4171,18 +5018,38 @@ impl RaftDriver {
                 let t = self.core.term();
                 self.resolve_ready_read_batches(&next_ready.ready_reads, t);
             }
+            if !next_ready.failed_reads.is_empty() {
+                self.fail_read_batches_by_ids(&next_ready.failed_reads);
+            }
+        }
+        // Flush any newly proposed Leader entries produced by `forwarded_proposes` above!
+        if self.core.has_ready_work_hint_for_proposals() {
+            let extra = self.core.take_ready();
+            for msg in extra.messages {
+                self.transport.send(msg);
+            }
+            if let Some(batch) = extra.persist {
+                self.last_submitted_batch_id = batch.batch_id;
+                self.submit_persist_batch(batch);
+            }
+            if !extra.committed_entries.is_empty() && !self.stream_restore_in_progress {
+                self.apply_committed_entries(extra.committed_entries);
+            }
+            self.sync_shared_state();
         }
 
         // 8. Immediate cold RaftLog payload eviction to WAL pread whenever in-memory log bytes
-        // exceed half the byte-snapshot threshold (eliminating 250ms burst accumulation!).
-        if self.node.cfg.snapshot_bytes > 0 {
-            let max_hot_log = (self.node.cfg.snapshot_bytes as usize / 2)
-                .clamp(4 * 1024 * 1024, 32 * 1024 * 1024);
+        // exceed the dynamic hot-log budget (eliminating 250ms burst accumulation & OOM spikes!).
+        if self.node.cfg.snapshot_bytes > 0 || self.node.cfg.memory_budget_bytes > 0 {
+            let max_hot_log = self.raft_log_hot_budget_bytes();
             if self.core.log_in_memory_bytes() > max_hot_log {
                 let freed = self
                     .core
                     .evict_cold_log_payloads(self.applied_index, max_hot_log);
-                if freed > 0 && self.node.mvcc.is_soft_memory_pressure() {
+                if freed > 0
+                    && (self.node.mvcc.is_soft_memory_pressure()
+                        || (self.node.cfg.memory_budget_bytes > 0 && freed >= 1024 * 1024))
+                {
                     kvox_storage::trim_process_allocator();
                 }
             }
@@ -4230,6 +5097,21 @@ impl RaftDriver {
                 } else if entry.data.is_empty() {
                     decoded_slots.push(DecodedSlot::Normal);
                     valid_cmds.push(StateMachineCommand::Noop);
+                } else if let Some(cached_cmd) = self
+                    .pending_proposals
+                    .get_mut(&entry.index)
+                    .and_then(|(_, cmd_opt)| cmd_opt.take())
+                {
+                    // Leader zero-double-decode fast path: consume the already-decoded command!
+                    let slot = match &cached_cmd {
+                        StateMachineCommand::LeaseRevoke { id } => DecodedSlot::LeaseRevoke(*id),
+                        StateMachineCommand::LeaseCheckpoint { checkpoints } => {
+                            DecodedSlot::LeaseCheckpoint(checkpoints.clone())
+                        }
+                        _ => DecodedSlot::Normal,
+                    };
+                    valid_cmds.push(cached_cmd);
+                    decoded_slots.push(slot);
                 } else {
                     match StateMachineCommand::decode(entry.data.clone()) {
                         Ok(cmd) => {
@@ -4360,13 +5242,13 @@ impl RaftDriver {
                 self.applied_index = entry.index;
 
                 if let Some(pid) = entry.propose_id {
-                    if let Some(reply) = self.pending_proposals.remove(&entry.index) {
+                    if let Some((reply, _)) = self.pending_proposals.remove(&entry.index) {
                         let res_for_prop = match &result {
                             Ok(r) => Ok(r.clone()),
                             Err(NodeError::Mvcc(e)) => Err(NodeError::Mvcc(e.clone())),
                             Err(_) => Err(NodeError::Canceled),
                         };
-                        reply.send(term, res_for_prop);
+                        reply.send_with_transport(member_id, term, res_for_prop, &self.transport);
                     }
                     if let Ok(ref ok_res) = result {
                         self.record_curp_committed(pid, term, ok_res.clone());
@@ -4381,9 +5263,9 @@ impl RaftDriver {
                             let _ = w.send(r);
                         }
                     }
-                } else if let Some(reply) = self.pending_proposals.remove(&entry.index) {
+                } else if let Some((reply, _)) = self.pending_proposals.remove(&entry.index) {
                     // Standard Raft write path: move `result` directly with ZERO clone!
-                    reply.send(term, result);
+                    reply.send_with_transport(member_id, term, result, &self.transport);
                 }
             }
 
@@ -4394,7 +5276,14 @@ impl RaftDriver {
             }
         }
 
-        // Notify read waiters of updated `applied_index`.
+        // Notify read waiters of updated `applied_index` & prune applied CURP revision deltas.
+        while self
+            .unapplied_rev_deltas
+            .front()
+            .is_some_and(|&(idx, _)| idx <= self.applied_index)
+        {
+            self.unapplied_rev_deltas.pop_front();
+        }
         if *self.applied_tx.borrow() < self.applied_index {
             let _ = self.applied_tx.send(self.applied_index);
         }
@@ -4738,6 +5627,7 @@ impl RaftDriver {
         self.node.metrics.raft_is_leader.store(0, Ordering::Release);
         self.applied_tx.send_modify(|_| {});
 
+        let self_id = self.node.cfg.node_id;
         let term = self.core.term();
         let make_err = || {
             NodeError::Storage(kvox_storage::StorageError::Io(std::io::Error::other(
@@ -4745,11 +5635,13 @@ impl RaftDriver {
             )))
         };
         for r in self.staged_proposals.drain(..) {
-            r.reply.send(term, Err(make_err()));
+            r.reply
+                .send_with_transport(self_id, term, Err(make_err()), &self.transport);
         }
-        for (_, reply) in self.pending_proposals.drain() {
-            reply.send(term, Err(make_err()));
+        for (_, (reply, _)) in self.pending_proposals.drain() {
+            reply.send_with_transport(self_id, term, Err(make_err()), &self.transport);
         }
+        self.fail_all_forwarded_writes(term);
         for (_, waiter) in self.pending_conf_changes.drain() {
             match waiter {
                 PendingConfReply::Add { reply, .. } => {
@@ -4819,6 +5711,8 @@ impl RaftDriver {
         let wal_ack_rx = if records.is_empty() {
             None
         } else {
+            self.wal_submit_ts
+                .push_back((batch.batch_id, Instant::now()));
             match self.wal.submit(records) {
                 Ok(rx) => Some(rx),
                 Err(e) => {
@@ -4914,6 +5808,16 @@ impl RaftDriver {
         let prev_is_leader = store_bool_if_changed(&self.node.shared.is_leader, is_leader);
         let _ = store_bool_if_changed(&self.node.shared.term_ready, term_ready);
         let cur_leader_id = self.core.leader_id().unwrap_or(0);
+        let is_voting_follower =
+            self.core.role() == Role::Follower && !self.core.is_learner() && cur_leader_id != 0;
+        let follower_read_ready = is_voting_follower
+            && self
+                .transport
+                .peer_supports_follower_read_index(cur_leader_id);
+        let peer_forward_ready =
+            is_voting_follower && self.transport.peer_supports_peer_forward(cur_leader_id);
+        let _ = store_bool_if_changed(&self.node.shared.follower_read_ready, follower_read_ready);
+        let _ = store_bool_if_changed(&self.node.shared.peer_forward_ready, peer_forward_ready);
         let prev_leader_id = store_u64_if_changed(&self.node.shared.leader_id, cur_leader_id);
         if prev_leader_id != cur_leader_id && cur_leader_id != 0 {
             self.node
@@ -4933,8 +5837,8 @@ impl RaftDriver {
             &self.node.shared.max_curp_log_index,
             self.core.max_curp_log_index(),
         );
-        if (prev_is_leader && !is_leader) || prev_term != term {
-            // Wake any reader awaiting `applied_index >= required_index` so it immediately returns NotLeader.
+        if (prev_is_leader && !is_leader) || prev_term != term || prev_leader_id != cur_leader_id {
+            // Wake any reader awaiting `applied_index >= required_index` so it immediately handles transitions.
             self.applied_tx.send_modify(|_| {});
         }
 
@@ -5592,6 +6496,110 @@ mod tests {
             second_id, first_id,
             "restarted node must not collide with persisted lease ID {first_id}"
         );
+        let _ = sd_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn test_r16_concurrent_disjoint_curp_speculative_revisions_match_mvcc() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = ServerConfig {
+            node_id: 1,
+            data_dir: dir.path().to_path_buf(),
+            listen_client_addr: "127.0.0.1:0".parse().expect("addr"),
+            listen_peer_addr: "127.0.0.1:0".parse().expect("addr"),
+            peers: vec![PeerSpec {
+                id: 1,
+                name: "kvox-curp".into(),
+                peer_addr: "127.0.0.1:0".parse().expect("addr"),
+                client_addr: "127.0.0.1:0".parse().expect("addr"),
+            }],
+            wal_sync_mode: kvox_storage::SyncMode::Fsync,
+            enable_curp: true,
+            ..Default::default()
+        };
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let node = KvoxNode::start(cfg, sd_rx).expect("start node");
+        for _ in 0..100 {
+            if node.is_leader() && node.shared.term_ready.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(node.is_leader());
+
+        // Launch 8 concurrent disjoint CURP fast-path Puts in parallel!
+        let mut futs = Vec::with_capacity(8);
+        for i in 1..=8u64 {
+            let n = Arc::clone(&node);
+            futs.push(tokio::spawn(async move {
+                let key = Bytes::from(format!("curp/disjoint/{i:02}"));
+                let val = Bytes::from(format!("val-{i:02}"));
+                let cmd = StateMachineCommand::Put(kvox_mvcc::PutCmd {
+                    key: key.clone(),
+                    value: val,
+                    lease: 0,
+                    prev_kv: false,
+                    ignore_value: false,
+                    ignore_lease: false,
+                });
+                let pid = ProposeId {
+                    client_id: 777,
+                    seq_num: i,
+                };
+                let reply = n.curp_propose(pid, cmd).await.expect("curp propose");
+                (key, reply)
+            }));
+        }
+
+        let mut results = Vec::with_capacity(8);
+        for h in futs {
+            results.push(h.await.expect("join"));
+        }
+
+        let mut seen_revs = std::collections::HashSet::new();
+        for (key, reply) in &results {
+            assert!(
+                reply.fast_ok && !reply.conflict,
+                "disjoint concurrent CURP write must hit fast path: fast_ok={} conflict={}",
+                reply.fast_ok,
+                reply.conflict
+            );
+            let spec_rev = match reply.spec_result.as_ref() {
+                Some(CommandResult::Put(po)) => po.revision,
+                other => panic!("expected exact speculative PutOutput, got {other:?}"),
+            };
+            assert!(
+                seen_revs.insert(spec_rev),
+                "speculative revision {spec_rev} must be unique across concurrent CURP writes"
+            );
+            // Verify committed MVCC state matches the exact speculative revision!
+            let range_out = node
+                .linearizable_read_with(|| {
+                    node.mvcc
+                        .range(&kvox_mvcc::RangeCmd {
+                            key: key.clone(),
+                            range_end: Bytes::new(),
+                            limit: 0,
+                            revision: 0,
+                            sort_order: 0,
+                            sort_target: 0,
+                            keys_only: false,
+                            count_only: false,
+                            min_mod_revision: 0,
+                            max_mod_revision: 0,
+                            min_create_revision: 0,
+                            max_create_revision: 0,
+                        })
+                        .map_err(NodeError::Mvcc)
+                })
+                .await
+                .expect("linearizable read");
+            assert_eq!(range_out.kvs.len(), 1);
+            assert_eq!(
+                range_out.kvs[0].mod_revision, spec_rev,
+                "committed MVCC mod_revision MUST equal CURP speculative revision!"
+            );
+        }
         let _ = sd_tx.send(true);
     }
 }

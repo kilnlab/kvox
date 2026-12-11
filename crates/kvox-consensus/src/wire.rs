@@ -17,8 +17,13 @@ pub const PEER_WIRE_MAX_VERSION: u16 = 2;
 pub const PEER_FEAT_MEMBER_ATTRS: u64 = 1 << 0;
 pub const PEER_FEAT_PEER_CLOCK_ECHO: u64 = 1 << 1;
 pub const PEER_FEAT_STREAM_SNAPSHOT: u64 = 1 << 2;
-pub const PEER_FEAT_ALL: u64 =
-    PEER_FEAT_MEMBER_ATTRS | PEER_FEAT_PEER_CLOCK_ECHO | PEER_FEAT_STREAM_SNAPSHOT;
+pub const PEER_FEAT_FOLLOWER_READ_INDEX: u64 = 1 << 3;
+pub const PEER_FEAT_PEER_FORWARD: u64 = 1 << 4;
+pub const PEER_FEAT_ALL: u64 = PEER_FEAT_MEMBER_ATTRS
+    | PEER_FEAT_PEER_CLOCK_ECHO
+    | PEER_FEAT_STREAM_SNAPSHOT
+    | PEER_FEAT_FOLLOWER_READ_INDEX
+    | PEER_FEAT_PEER_FORWARD;
 
 /// Explicit internal Peer connection version & capability handshake frame (32 bytes fixed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +106,16 @@ impl NegotiatedPeerCaps {
     #[inline]
     pub fn supports_peer_clock_echo(&self) -> bool {
         (self.features & PEER_FEAT_PEER_CLOCK_ECHO) != 0
+    }
+
+    #[inline]
+    pub fn supports_follower_read_index(&self) -> bool {
+        (self.features & PEER_FEAT_FOLLOWER_READ_INDEX) != 0
+    }
+
+    #[inline]
+    pub fn supports_peer_forward(&self) -> bool {
+        (self.features & PEER_FEAT_PEER_FORWARD) != 0
     }
 }
 
@@ -347,6 +362,48 @@ pub fn encode_message(msg: &RaftMessage, dst: &mut BytesMut) {
             dst.put_u8(u8::from(*activate));
             dst.put_u8(*alarm);
         }
+        RaftMessage::ReadIndexReq { term, from, req_id } => {
+            dst.put_u8(14);
+            dst.put_u64_le(*term);
+            dst.put_u64_le(*from);
+            dst.put_u64_le(*req_id);
+        }
+        RaftMessage::ReadIndexResp {
+            term,
+            from,
+            req_id,
+            ok,
+            read_index,
+        } => {
+            dst.put_u8(15);
+            dst.put_u64_le(*term);
+            dst.put_u64_le(*from);
+            dst.put_u64_le(*req_id);
+            dst.put_u8(u8::from(*ok));
+            dst.put_u64_le(*read_index);
+        }
+        RaftMessage::ForwardProposeReq { from, req_id, data } => {
+            dst.put_u8(16);
+            dst.put_u64_le(*from);
+            dst.put_u64_le(*req_id);
+            dst.put_u32_le(data.len() as u32);
+            dst.put_slice(data);
+        }
+        RaftMessage::ForwardProposeResp {
+            from,
+            req_id,
+            term,
+            status,
+            payload,
+        } => {
+            dst.put_u8(17);
+            dst.put_u64_le(*from);
+            dst.put_u64_le(*req_id);
+            dst.put_u64_le(*term);
+            dst.put_u8(*status);
+            dst.put_u32_le(payload.len() as u32);
+            dst.put_slice(payload);
+        }
     }
 }
 
@@ -511,6 +568,18 @@ pub fn decode_message_slice(raw: &[u8]) -> Result<RaftMessage, ConsensusError> {
             from: read_u64(raw, &mut pos)?,
             activate: read_u8(raw, &mut pos)? != 0,
             alarm: read_u8(raw, &mut pos)?,
+        }),
+        14 => Ok(RaftMessage::ReadIndexReq {
+            term: read_u64(raw, &mut pos)?,
+            from: read_u64(raw, &mut pos)?,
+            req_id: read_u64(raw, &mut pos)?,
+        }),
+        15 => Ok(RaftMessage::ReadIndexResp {
+            term: read_u64(raw, &mut pos)?,
+            from: read_u64(raw, &mut pos)?,
+            req_id: read_u64(raw, &mut pos)?,
+            ok: read_u8(raw, &mut pos)? != 0,
+            read_index: read_u64(raw, &mut pos)?,
         }),
         _ => decode_message(Bytes::copy_from_slice(raw)),
     }
@@ -706,6 +775,30 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
             activate: c.u8()? != 0,
             alarm: c.u8()?,
         }),
+        14 => Ok(RaftMessage::ReadIndexReq {
+            term: c.u64()?,
+            from: c.u64()?,
+            req_id: c.u64()?,
+        }),
+        15 => Ok(RaftMessage::ReadIndexResp {
+            term: c.u64()?,
+            from: c.u64()?,
+            req_id: c.u64()?,
+            ok: c.u8()? != 0,
+            read_index: c.u64()?,
+        }),
+        16 => Ok(RaftMessage::ForwardProposeReq {
+            from: c.u64()?,
+            req_id: c.u64()?,
+            data: c.bytes()?,
+        }),
+        17 => Ok(RaftMessage::ForwardProposeResp {
+            from: c.u64()?,
+            req_id: c.u64()?,
+            term: c.u64()?,
+            status: c.u8()?,
+            payload: c.bytes()?,
+        }),
         other => Err(ConsensusError::Wire(format!("unknown message tag {other}"))),
     }
 }
@@ -874,5 +967,44 @@ mod tests {
             negotiate_handshake(local, spoof).is_err(),
             "remote cluster_id == 0 must be rejected when local cluster_id != 0"
         );
+    }
+
+    #[test]
+    fn test_r16_follower_read_index_and_forward_wire_roundtrip() {
+        let msgs = [
+            RaftMessage::ReadIndexReq {
+                term: 7,
+                from: 2,
+                req_id: 99,
+            },
+            RaftMessage::ReadIndexResp {
+                term: 7,
+                from: 1,
+                req_id: 99,
+                ok: true,
+                read_index: 12345,
+            },
+            RaftMessage::ForwardProposeReq {
+                from: 3,
+                req_id: 555,
+                data: Bytes::from_static(b"\x01hello"),
+            },
+            RaftMessage::ForwardProposeResp {
+                from: 1,
+                req_id: 555,
+                term: 7,
+                status: 0,
+                payload: Bytes::from_static(b"ok-res"),
+            },
+        ];
+        for m in msgs {
+            let mut buf = BytesMut::new();
+            encode_message(&m, &mut buf);
+            let raw = buf.freeze();
+            let d1 = decode_message_slice(&raw).expect("slice decode");
+            let d2 = decode_message(raw).expect("bytes decode");
+            assert_eq!(d1, m);
+            assert_eq!(d2, m);
+        }
     }
 }

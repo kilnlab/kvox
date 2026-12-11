@@ -95,6 +95,21 @@ struct PendingRead {
 }
 
 #[derive(Debug)]
+struct PendingRemoteRead {
+    from: NodeId,
+    req_id: u64,
+    read_index: LogIndex,
+    required_round: u64,
+}
+
+#[derive(Debug)]
+struct PendingFollowerRead {
+    req_id: u64,
+    term: Term,
+    sent_ms: u64,
+}
+
+#[derive(Debug)]
 struct PendingPersistEntry {
     batch_id: u64,
     log_epoch: u64,
@@ -163,12 +178,15 @@ pub struct RaftCore {
     transfer_started_ms: u64,
     next_read_id: u64,
     current_read_round: u64,
-    /// Unbroadcast ReadIndex round awaiting `take_ready()` so reads arriving before the
-    /// heartbeat hits the wire batch together, while reads arriving after ALWAYS trigger
-    /// a fresh quorum heartbeat round (Raft §6.4 linearizability).
-    pending_read_round_to_broadcast: Option<u64>,
-    pending_read_broadcast_ms: u64,
+    /// Staged ReadIndex requests (Leader local + Follower `ReadIndexReq`) waiting for the
+    /// active quorum heartbeat round to complete so ALL 3 nodes coalesce into O(1) heartbeats
+    /// per RTT while strictly upholding Raft §6.4 (never reusing an already-broadcast round!).
+    staged_local_reads: Vec<u64>,
+    staged_remote_reads: Vec<(NodeId, u64)>,
+    staged_read_ms: u64,
     pending_reads: VecDeque<PendingRead>,
+    pending_remote_reads: VecDeque<PendingRemoteRead>,
+    pending_follower_reads: VecDeque<PendingFollowerRead>,
 
     // CURP speculative pool
     spec_pool: SpecPool,
@@ -215,10 +233,13 @@ pub struct RaftCore {
     out_messages: Vec<OutboundMessage>,
     out_installed_snapshot: Option<(LogIndex, Term, Bytes)>,
     out_ready_reads: Vec<(u64, LogIndex)>,
+    out_failed_reads: Vec<u64>,
     out_curp_fast_acks: Vec<CurpFastAck>,
     out_conf_changed: Option<ClusterConfig>,
     out_attr_announces: Vec<(NodeId, String, Vec<String>)>,
     out_alarm_reports: Vec<(NodeId, bool, u8)>,
+    out_forwarded_proposes: Vec<(NodeId, u64, Bytes)>,
+    out_forwarded_responses: Vec<(NodeId, u64, Term, u8, Bytes)>,
 }
 
 impl RaftCore {
@@ -394,9 +415,12 @@ impl RaftCore {
             transfer_started_ms: 0,
             next_read_id: 1,
             current_read_round: 0,
-            pending_read_round_to_broadcast: None,
-            pending_read_broadcast_ms: 0,
+            staged_local_reads: Vec::new(),
+            staged_remote_reads: Vec::new(),
+            staged_read_ms: 0,
             pending_reads: VecDeque::new(),
+            pending_remote_reads: VecDeque::new(),
+            pending_follower_reads: VecDeque::new(),
             spec_pool,
             persisted_curp_specs,
             in_log_curp: FxHashMap::default(),
@@ -420,10 +444,13 @@ impl RaftCore {
             out_messages: Vec::new(),
             out_installed_snapshot: None,
             out_ready_reads: Vec::new(),
+            out_failed_reads: Vec::new(),
             out_curp_fast_acks: Vec::new(),
             out_conf_changed: None,
             out_attr_announces: Vec::new(),
             out_alarm_reports: Vec::new(),
+            out_forwarded_proposes: Vec::new(),
+            out_forwarded_responses: Vec::new(),
         };
 
         // Single-voter cluster can elect itself cleanly on first tick.
@@ -808,6 +835,12 @@ impl RaftCore {
         self.log.entry_at(index)
     }
 
+    /// Returns `true` when new entries or outbound messages are staged for immediate `take_ready()`.
+    #[inline]
+    pub fn has_ready_work_hint_for_proposals(&self) -> bool {
+        !self.pending_entries.is_empty() || !self.out_messages.is_empty()
+    }
+
     pub fn config(&self) -> &RaftConfig {
         &self.cfg
     }
@@ -866,12 +899,10 @@ impl RaftCore {
                     {
                         self.lead_transferee = None;
                     } else if now_ms >= self.next_heartbeat_ms {
-                        // Retry TimeoutNow if transferee is already caught up (guards against packet drop).
-                        if self
-                            .progress
-                            .get(&target)
-                            .is_some_and(|p| p.match_index >= self.log.last_index())
-                        {
+                        // Retry TimeoutNow once all appended entries are committed and replicated
+                        // to the transferee (guards against packet drop without aborting in-flight
+                        // leader writes before they commit and reply!).
+                        if self.transferee_ready_for_timeout_now(target) {
                             self.out_messages.push(OutboundMessage {
                                 to: target,
                                 msg: RaftMessage::TimeoutNow {
@@ -897,6 +928,19 @@ impl RaftCore {
                 }
             }
             Role::Follower | Role::PreCandidate | Role::Candidate => {
+                // Fail stale follower ReadIndex requests promptly if leader is unreachable
+                // or a packet was dropped, so callers fall back cleanly.
+                while let Some(front) = self.pending_follower_reads.front() {
+                    if front.term != self.current_term
+                        || now_ms.saturating_sub(front.sent_ms) >= self.cfg.election_timeout_min_ms
+                    {
+                        if let Some(r) = self.pending_follower_reads.pop_front() {
+                            self.out_failed_reads.push(r.req_id);
+                        }
+                    } else {
+                        break;
+                    }
+                }
                 // Learners and removed members NEVER start elections!
                 if !self.cluster_config.is_voter(self.cfg.node_id) {
                     return;
@@ -1131,11 +1175,7 @@ impl RaftCore {
         self.lease_valid_until_ms = 0;
         self.term_lease_disabled = true;
 
-        let caught_up = self
-            .progress
-            .get(&target_id)
-            .is_some_and(|p| p.match_index >= self.log.last_index());
-        if caught_up {
+        if self.transferee_ready_for_timeout_now(target_id) {
             self.out_messages.push(OutboundMessage {
                 to: target_id,
                 msg: RaftMessage::TimeoutNow {
@@ -1147,6 +1187,20 @@ impl RaftCore {
             self.send_append_to(target_id, now_ms, false);
         }
         Ok(())
+    }
+
+    /// Returns `true` only when every already-appended entry on the Leader is both
+    /// quorum-committed (`commit_index >= last_index`) AND replicated to `target`.
+    /// Waiting for `commit_index >= last_index` ensures in-flight writes finish
+    /// committing & replying before `TimeoutNow` triggers step-down (zero-error MoveLeader).
+    #[inline]
+    fn transferee_ready_for_timeout_now(&self, target: NodeId) -> bool {
+        let last = self.log.last_index();
+        self.commit_index >= last
+            && self
+                .progress
+                .get(&target)
+                .is_some_and(|p| p.match_index >= last)
     }
 
     /// Handles a CURP 1-RTT Fast Path proposal on ANY replica (Leader or Witness).
@@ -1328,29 +1382,56 @@ impl RaftCore {
             return Ok(LinearizableReadDecision::LeaseImmediate { read_index });
         }
 
-        // Batched ReadIndex fallback (Raft §6.4): ONLY coalesce concurrent reads arriving
-        // BEFORE the next heartbeat round is broadcast onto the wire. Never reuse a round
-        // whose heartbeat was already sent (which could have been acked before a new leader
-        // took over and committed newer writes!).
+        // Batched ReadIndex fallback (Raft §6.4): stage into the UNBROADCAST next-generation
+        // queue. Never reuse a round whose heartbeat was already sent (which could have been
+        // acked before a new leader took over and committed newer writes!). Once any active
+        // round resolves (or immediately in `take_ready()` if idle), ALL staged Leader +
+        // Follower reads seal together into ONE fresh quorum heartbeat round.
         let read_id = self.next_read_id;
         self.next_read_id += 1;
-
-        let required_round = match self.pending_read_round_to_broadcast {
-            Some(unbroadcast_round) => unbroadcast_round,
-            None => {
-                self.current_read_round += 1;
-                let r = self.current_read_round;
-                self.pending_read_round_to_broadcast = Some(r);
-                self.pending_read_broadcast_ms = now_ms;
-                r
-            }
-        };
-        self.pending_reads.push_back(PendingRead {
-            read_id,
-            read_index,
-            required_round,
-        });
+        self.staged_local_reads.push(read_id);
+        self.staged_read_ms = now_ms;
         Ok(LinearizableReadDecision::ReadIndexPending { read_id })
+    }
+
+    /// Raft §6.4 Follower-local linearizable `ReadIndex` barrier: sends a lightweight
+    /// `ReadIndexReq` to the known Leader to obtain a quorum-confirmed `read_index`.
+    ///
+    /// Strictly voting Followers only (Learners return `NotSupportedForLearner`). The caller
+    /// MUST wait until local `applied_index >= read_index` before serving from local MVCC!
+    pub fn request_follower_read_index(&mut self, now_ms: u64) -> Result<u64, ConsensusError> {
+        if !self.cluster_config.is_voter(self.cfg.node_id) {
+            return Err(ConsensusError::NotSupportedForLearner);
+        }
+        if self.role != Role::Follower {
+            return Err(ConsensusError::NotLeader {
+                leader_id: self.leader_id,
+            });
+        }
+        let Some(leader) = self.leader_id else {
+            return Err(ConsensusError::NotLeader { leader_id: None });
+        };
+        if leader == self.cfg.node_id {
+            return Err(ConsensusError::NotLeader {
+                leader_id: Some(leader),
+            });
+        }
+        let req_id = self.next_read_id;
+        self.next_read_id += 1;
+        self.pending_follower_reads.push_back(PendingFollowerRead {
+            req_id,
+            term: self.current_term,
+            sent_ms: now_ms,
+        });
+        self.out_messages.push(OutboundMessage {
+            to: leader,
+            msg: RaftMessage::ReadIndexReq {
+                term: self.current_term,
+                from: self.cfg.node_id,
+                req_id,
+            },
+        });
+        Ok(req_id)
     }
 
     /// Processes an incoming peer consensus message.
@@ -1551,6 +1632,35 @@ impl RaftCore {
                     self.out_alarm_reports.push((from, activate, alarm));
                 }
             }
+            RaftMessage::ReadIndexReq { term, from, req_id } => {
+                self.handle_read_index_req(term, from, req_id, now_ms);
+            }
+            RaftMessage::ReadIndexResp {
+                term,
+                from,
+                req_id,
+                ok,
+                read_index,
+            } => {
+                self.handle_read_index_resp(term, from, req_id, ok, read_index, now_ms);
+            }
+            RaftMessage::ForwardProposeReq { from, req_id, data } => {
+                if self.cluster_config.is_voter(from) {
+                    self.out_forwarded_proposes.push((from, req_id, data));
+                }
+            }
+            RaftMessage::ForwardProposeResp {
+                from,
+                req_id,
+                term,
+                status,
+                payload,
+            } => {
+                if self.cluster_config.contains(from) {
+                    self.out_forwarded_responses
+                        .push((from, req_id, term, status, payload));
+                }
+            }
         }
     }
 
@@ -1600,6 +1710,17 @@ impl RaftCore {
             self.resolve_pending_reads();
             if self.commit_index > old_commit && self.role == Role::Leader {
                 self.notify_commit_to_idle_peers(now_ms);
+                if let Some(target) = self.lead_transferee {
+                    if self.transferee_ready_for_timeout_now(target) {
+                        self.out_messages.push(OutboundMessage {
+                            to: target,
+                            msg: RaftMessage::TimeoutNow {
+                                term: self.current_term,
+                                leader_id: self.cfg.node_id,
+                            },
+                        });
+                    }
+                }
             }
         } else {
             self.advance_follower_commit(now_ms);
@@ -1814,10 +1935,7 @@ impl RaftCore {
                 echo_send_ms: send_ms,
             },
         };
-        if !self.is_hard_state_persisted()
-            || self.dirty_cluster_config.is_some()
-            || !self.pending_curp_removes.is_empty()
-        {
+        if !self.is_hard_state_persisted() || self.dirty_cluster_config.is_some() {
             self.pending_deferred_msgs.push(resp);
         } else {
             self.out_messages.push(resp);
@@ -1864,28 +1982,45 @@ impl RaftCore {
         Some(enveloped)
     }
 
+    /// Returns `true` while a Leader quorum ReadIndex heartbeat round is currently in flight.
+    #[inline]
+    pub fn has_inflight_read_round(&self) -> bool {
+        !self.pending_reads.is_empty() || !self.pending_remote_reads.is_empty()
+    }
+
+    /// Drains ready/failed ReadIndex handles early so `RaftDriver` can resolve completed
+    /// local batches and stage the next Leader `ReadIndexHub` batch BEFORE `take_ready()`
+    /// broadcasts the single coalesced Leader + Follower heartbeat round.
+    pub fn drain_ready_reads(&mut self) -> (Vec<(u64, LogIndex)>, Vec<u64>) {
+        (
+            std::mem::take(&mut self.out_ready_reads),
+            std::mem::take(&mut self.out_failed_reads),
+        )
+    }
+
     /// Extracts all pending persistence batches, outbound messages, committed entries,
     /// ready ReadIndex handles, CURP fast acks, and applied cluster config changes.
     pub fn take_ready(&mut self) -> Ready {
-        // Flush any queued ReadIndex heartbeat round now (coalescing all reads received
-        // before this `take_ready()` into one quorum heartbeat, while guaranteeing reads
-        // received AFTER this `take_ready()` always get a fresh round).
-        if self.pending_read_round_to_broadcast.take().is_some() && self.role == Role::Leader {
-            if self.cluster_config.voter_count() <= 1 {
-                self.resolve_pending_reads();
-            } else {
-                self.broadcast_append(self.pending_read_broadcast_ms, true);
-            }
+        // Launch a coalesced ReadIndex quorum heartbeat round if idle (at most ONE active
+        // round at a time across Leader + all Followers -> O(1) heartbeats per RTT while
+        // strictly never reusing an already-broadcast round per Raft §6.4!).
+        if !self.staged_local_reads.is_empty() || !self.staged_remote_reads.is_empty() {
+            let ms = self.staged_read_ms.max(self.last_tick_ms);
+            self.maybe_launch_staged_read_round(ms);
         }
 
         let mut persist = None;
         let need_hard_state = self.hard_state_needs_submit();
+        // `pending_curp_removes` tombstones piggyback onto any real WAL persist batch (entries,
+        // HardState, CURP inserts, snapshot, conf change) and only force a standalone flush if
+        // >= 1024 tombstones accumulate — eliminating redundant 3rd F_FULLFSYNCs per CURP wave
+        // while `become_leader` + snapshots remain 100% crash-recovery idempotent.
         let has_persist = need_hard_state
             || self.dirty_cluster_config.is_some()
             || self.pending_truncate_to.is_some()
             || !self.pending_entries.is_empty()
             || !self.pending_curp_inserts.is_empty()
-            || !self.pending_curp_removes.is_empty()
+            || self.pending_curp_removes.len() >= 1024
             || self.pending_snapshot_persist.is_some();
 
         if has_persist {
@@ -1980,10 +2115,13 @@ impl RaftCore {
             committed_entries,
             installed_snapshot: self.out_installed_snapshot.take(),
             ready_reads: std::mem::take(&mut self.out_ready_reads),
+            failed_reads: std::mem::take(&mut self.out_failed_reads),
             curp_fast_acks: std::mem::take(&mut self.out_curp_fast_acks),
             conf_changed: self.out_conf_changed.take(),
             attr_announces: std::mem::take(&mut self.out_attr_announces),
             alarm_reports: std::mem::take(&mut self.out_alarm_reports),
+            forwarded_proposes: std::mem::take(&mut self.out_forwarded_proposes),
+            forwarded_responses: std::mem::take(&mut self.out_forwarded_responses),
         }
     }
 
@@ -2006,8 +2144,46 @@ impl RaftCore {
             && now_ms < self.last_leader_contact_ms + self.cfg.election_timeout_min_ms
     }
 
+    fn fail_pending_reads_on_transition(&mut self) {
+        while let Some(r) = self.pending_reads.pop_front() {
+            self.out_failed_reads.push(r.read_id);
+        }
+        for read_id in self.staged_local_reads.drain(..) {
+            self.out_failed_reads.push(read_id);
+        }
+        while let Some(rr) = self.pending_remote_reads.pop_front() {
+            self.out_messages.push(OutboundMessage {
+                to: rr.from,
+                msg: RaftMessage::ReadIndexResp {
+                    term: self.current_term,
+                    from: self.cfg.node_id,
+                    req_id: rr.req_id,
+                    ok: false,
+                    read_index: 0,
+                },
+            });
+        }
+        for (from, req_id) in self.staged_remote_reads.drain(..) {
+            self.out_messages.push(OutboundMessage {
+                to: from,
+                msg: RaftMessage::ReadIndexResp {
+                    term: self.current_term,
+                    from: self.cfg.node_id,
+                    req_id,
+                    ok: false,
+                    read_index: 0,
+                },
+            });
+        }
+        while let Some(fr) = self.pending_follower_reads.pop_front() {
+            self.out_failed_reads.push(fr.req_id);
+        }
+    }
+
     fn become_follower(&mut self, term: Term, leader_id: Option<NodeId>, now_ms: u64) {
         let term_changed = term > self.current_term;
+        let role_or_leader_changed =
+            term_changed || self.role != Role::Follower || self.leader_id != leader_id;
         if term_changed {
             self.current_term = term;
             self.voted_for = None;
@@ -2023,8 +2199,9 @@ impl RaftCore {
         self.pre_votes_granted.clear();
         self.votes_granted.clear();
         self.recovered_spec_entries.clear();
-        self.pending_reads.clear();
-        self.pending_read_round_to_broadcast = None;
+        if role_or_leader_changed {
+            self.fail_pending_reads_on_transition();
+        }
         self.reset_election_deadline(now_ms);
     }
 
@@ -2032,6 +2209,7 @@ impl RaftCore {
         if !self.cluster_config.is_voter(self.cfg.node_id) {
             return;
         }
+        self.fail_pending_reads_on_transition();
         self.role = Role::PreCandidate;
         self.leader_id = None;
         self.pre_votes_granted.clear();
@@ -2064,6 +2242,7 @@ impl RaftCore {
         if !self.cluster_config.is_voter(self.cfg.node_id) {
             return;
         }
+        self.fail_pending_reads_on_transition();
         self.role = Role::Candidate;
         self.current_term += 1;
         self.voted_for = Some(self.cfg.node_id);
@@ -2111,6 +2290,7 @@ impl RaftCore {
     }
 
     fn become_leader(&mut self, now_ms: u64) {
+        self.fail_pending_reads_on_transition();
         self.role = Role::Leader;
         self.leader_id = Some(self.cfg.node_id);
         self.last_leader_contact_ms = self.last_leader_contact_ms.max(now_ms);
@@ -2118,7 +2298,6 @@ impl RaftCore {
         self.term_lease_disabled = false;
         self.lead_transferee = None;
         self.max_curp_log_index = 0;
-        self.pending_read_round_to_broadcast = None;
         self.next_heartbeat_ms = now_ms + self.cfg.heartbeat_interval_ms;
         self.next_check_quorum_ms = now_ms + self.cfg.election_timeout_min_ms;
 
@@ -2864,8 +3043,6 @@ impl RaftCore {
             let peer_needs_commit = prog.inflight.is_empty()
                 && prog.match_index >= self.commit_index
                 && prog.last_sent_commit < self.commit_index;
-            let trigger_timeout_now =
-                self.lead_transferee == Some(from) && prog.match_index >= self.log.last_index();
             let old_commit = self.commit_index;
             self.maybe_advance_commit_index(now_ms);
             self.recompute_lease(now_ms);
@@ -2873,6 +3050,8 @@ impl RaftCore {
             if self.role != Role::Leader {
                 return;
             }
+            let trigger_timeout_now =
+                self.lead_transferee == Some(from) && self.transferee_ready_for_timeout_now(from);
             if trigger_timeout_now {
                 self.out_messages.push(OutboundMessage {
                     to: from,
@@ -3054,7 +3233,6 @@ impl RaftCore {
         if self.role != Role::Leader || term != self.current_term {
             return;
         }
-        let mut trigger_timeout_now = false;
         if let Some(prog) = self.progress.get_mut(&from) {
             prog.snapshot_inflight = false;
             prog.last_active_ms = now_ms;
@@ -3066,9 +3244,6 @@ impl RaftCore {
                 prog.next_index = match_index + 1;
                 prog.inflight.clear();
             }
-            if self.lead_transferee == Some(from) && prog.match_index >= self.log.last_index() {
-                trigger_timeout_now = true;
-            }
         }
         self.refresh_leader_contact_from_quorum(now_ms);
         self.maybe_advance_commit_index(now_ms);
@@ -3076,7 +3251,7 @@ impl RaftCore {
         if self.role != Role::Leader {
             return;
         }
-        if trigger_timeout_now {
+        if self.lead_transferee == Some(from) && self.transferee_ready_for_timeout_now(from) {
             self.out_messages.push(OutboundMessage {
                 to: from,
                 msg: RaftMessage::TimeoutNow {
@@ -3390,8 +3565,178 @@ impl RaftCore {
         }
     }
 
+    fn handle_read_index_req(&mut self, term: Term, from: NodeId, req_id: u64, now_ms: u64) {
+        if term > self.current_term {
+            self.become_follower(term, None, now_ms);
+            self.out_messages.push(OutboundMessage {
+                to: from,
+                msg: RaftMessage::ReadIndexResp {
+                    term: self.current_term,
+                    from: self.cfg.node_id,
+                    req_id,
+                    ok: false,
+                    read_index: 0,
+                },
+            });
+            return;
+        }
+        if self.role != Role::Leader
+            || term != self.current_term
+            || self.term_start_index == 0
+            || self.commit_index < self.term_start_index
+            || !self.cluster_config.is_voter(from)
+        {
+            self.out_messages.push(OutboundMessage {
+                to: from,
+                msg: RaftMessage::ReadIndexResp {
+                    term: self.current_term,
+                    from: self.cfg.node_id,
+                    req_id,
+                    ok: false,
+                    read_index: 0,
+                },
+            });
+            return;
+        }
+
+        let read_index = self.commit_index.max(self.max_curp_log_index);
+        if self.has_valid_lease(now_ms) {
+            self.out_messages.push(OutboundMessage {
+                to: from,
+                msg: RaftMessage::ReadIndexResp {
+                    term: self.current_term,
+                    from: self.cfg.node_id,
+                    req_id,
+                    ok: true,
+                    read_index,
+                },
+            });
+            // Ensure the follower has received the latest `leader_commit` so its local
+            // `applied_index` catches up to `read_index` in the exact same turn!
+            if self.progress.get(&from).is_some_and(|p| {
+                p.inflight.is_empty()
+                    && !p.snapshot_inflight
+                    && p.last_sent_commit < self.commit_index
+            }) {
+                self.send_append_to(from, now_ms, true);
+            }
+            return;
+        }
+
+        // Strict Raft §6.4: stage into the UNBROADCAST next-generation queue (never reusing
+        // an already-broadcast heartbeat!). Coalesces Leader local + all Follower `ReadIndexReq`s
+        // into ONE single quorum heartbeat round (`O(1)` heartbeats/RTT across the cluster).
+        self.staged_remote_reads.push((from, req_id));
+        self.staged_read_ms = now_ms;
+    }
+
+    fn maybe_launch_staged_read_round(&mut self, now_ms: u64) {
+        if self.role != Role::Leader
+            || self.term_start_index == 0
+            || self.commit_index < self.term_start_index
+            || (self.staged_local_reads.is_empty() && self.staged_remote_reads.is_empty())
+        {
+            return;
+        }
+        // Single-active-round coalescing for remote Follower `ReadIndexReq`s: while any
+        // quorum heartbeat round is already in flight and no direct local read forced a
+        // fresh round, hold Follower requests in `staged_remote_reads` until the active
+        // round resolves so Leader + F2 + F3 coalesce into O(1) heartbeats per RTT!
+        if self.staged_local_reads.is_empty()
+            && (!self.pending_reads.is_empty() || !self.pending_remote_reads.is_empty())
+        {
+            return;
+        }
+
+        let read_index = self.commit_index.max(self.max_curp_log_index);
+        if self.has_valid_lease(now_ms) {
+            for read_id in self.staged_local_reads.drain(..) {
+                self.out_ready_reads.push((read_id, read_index));
+            }
+            let remotes: smallvec::SmallVec<[(NodeId, u64); 4]> =
+                self.staged_remote_reads.drain(..).collect();
+            for (from, req_id) in remotes {
+                self.out_messages.push(OutboundMessage {
+                    to: from,
+                    msg: RaftMessage::ReadIndexResp {
+                        term: self.current_term,
+                        from: self.cfg.node_id,
+                        req_id,
+                        ok: true,
+                        read_index,
+                    },
+                });
+                if self.progress.get(&from).is_some_and(|p| {
+                    p.inflight.is_empty()
+                        && !p.snapshot_inflight
+                        && p.last_sent_commit < self.commit_index
+                }) {
+                    self.send_append_to(from, now_ms, true);
+                }
+            }
+            return;
+        }
+
+        self.current_read_round += 1;
+        let required_round = self.current_read_round;
+        for read_id in self.staged_local_reads.drain(..) {
+            self.pending_reads.push_back(PendingRead {
+                read_id,
+                read_index,
+                required_round,
+            });
+        }
+        for (from, req_id) in self.staged_remote_reads.drain(..) {
+            self.pending_remote_reads.push_back(PendingRemoteRead {
+                from,
+                req_id,
+                read_index,
+                required_round,
+            });
+        }
+        if self.cluster_config.voter_count() <= 1 {
+            self.resolve_pending_reads();
+        } else {
+            self.broadcast_append(now_ms, true);
+        }
+    }
+
+    fn handle_read_index_resp(
+        &mut self,
+        term: Term,
+        from: NodeId,
+        req_id: u64,
+        ok: bool,
+        read_index: LogIndex,
+        now_ms: u64,
+    ) {
+        if term > self.current_term {
+            self.become_follower(term, None, now_ms);
+            return;
+        }
+        if self.role != Role::Follower || term != self.current_term || self.leader_id != Some(from)
+        {
+            return;
+        }
+        let Some(pos) = self
+            .pending_follower_reads
+            .iter()
+            .position(|r| r.req_id == req_id && r.term == term)
+        else {
+            return;
+        };
+        self.pending_follower_reads.remove(pos);
+        if ok {
+            self.out_ready_reads.push((req_id, read_index));
+        } else {
+            self.out_failed_reads.push(req_id);
+        }
+    }
+
     fn resolve_pending_reads(&mut self) {
-        if self.role != Role::Leader || self.pending_reads.is_empty() {
+        if self.role != Role::Leader
+            || (self.pending_reads.is_empty() && self.pending_remote_reads.is_empty())
+        {
             return;
         }
         if self.commit_index < self.term_start_index || self.term_start_index == 0 {
@@ -3422,6 +3767,27 @@ impl RaftCore {
                 break;
             }
         }
+        while let Some(front) = self.pending_remote_reads.front() {
+            if front.required_round <= confirmed_round {
+                if let Some(req) = self.pending_remote_reads.pop_front() {
+                    self.out_messages.push(OutboundMessage {
+                        to: req.from,
+                        msg: RaftMessage::ReadIndexResp {
+                            term: self.current_term,
+                            from: self.cfg.node_id,
+                            req_id: req.req_id,
+                            ok: true,
+                            read_index: req.read_index,
+                        },
+                    });
+                }
+            } else {
+                break;
+            }
+        }
+        // Staged Leader + Follower reads launch cleanly inside `take_ready()` so `RaftDriver`
+        // can coalesce newly sealed Leader `ReadIndexHub` reads with `staged_remote_reads`
+        // into ONE single quorum heartbeat round!
     }
 
     fn check_quorum(&self, now_ms: u64) -> bool {
@@ -5017,5 +5383,81 @@ mod tests {
         assert!(nodes[leader_idx]
             .propose_conf_change(ConfChange::RemoveNode { id: dead_id }, now)
             .is_ok());
+    }
+
+    #[test]
+    fn test_r16_follower_read_index_strict_quorum_and_stepdown_safety() {
+        let mut nodes = make_3node_cores();
+        let mut now = 0u64;
+        for _ in 0..40 {
+            now += 25;
+            for n in &mut nodes {
+                n.tick(now);
+            }
+            deliver_all(&mut nodes, now);
+            if nodes.iter().any(|n| n.is_leader() && n.commit_index() >= 1) {
+                break;
+            }
+        }
+        let leader_idx = nodes.iter().position(|n| n.is_leader()).expect("leader");
+        let follower_idx = (leader_idx + 1) % 3;
+        let _ = nodes[leader_idx]
+            .propose_batch(vec![(None, Bytes::from_static(b"k=v"))], now)
+            .expect("propose");
+        deliver_all(&mut nodes, now);
+        let committed = nodes[leader_idx].commit_index();
+        assert!(committed >= 2);
+
+        // 1. Voting follower requests local ReadIndex under strict --lease-read=false!
+        let req_id = nodes[follower_idx]
+            .request_follower_read_index(now)
+            .expect("follower read index req");
+        let follower_id = nodes[follower_idx].node_id();
+        // Drive 1 round of ReadIndexReq -> Leader heartbeat -> AppendEntriesResp -> ReadIndexResp
+        let mut got_ready = None;
+        for _ in 0..6 {
+            let mut msgs = Vec::new();
+            for n in &mut nodes {
+                let r = n.take_ready();
+                if let Some(b) = r.persist {
+                    n.on_persisted(b.batch_id, now);
+                }
+                if n.node_id() == follower_id {
+                    for (rid, ridx) in r.ready_reads {
+                        if rid == req_id {
+                            got_ready = Some(ridx);
+                        }
+                    }
+                }
+                msgs.extend(r.messages);
+            }
+            for m in msgs {
+                if let Some(dst) = nodes.iter_mut().find(|n| n.node_id() == m.to) {
+                    dst.step(m.msg, now);
+                }
+            }
+        }
+        assert_eq!(
+            got_ready,
+            Some(committed),
+            "follower ReadIndex must return exact quorum-confirmed leader commit_index"
+        );
+        assert!(
+            nodes[follower_idx].commit_index() >= committed,
+            "follower must also have received leader_commit >= read_index"
+        );
+
+        // 2. Partitioned follower request MUST time out via `failed_reads` (never hang!).
+        let req2 = nodes[follower_idx]
+            .request_follower_read_index(now)
+            .expect("follower read req 2");
+        let _ = nodes[follower_idx].take_ready(); // drop outbound ReadIndexReq!
+        now += nodes[follower_idx].config().election_timeout_min_ms + 10;
+        nodes[follower_idx].tick(now);
+        let r2 = nodes[follower_idx].take_ready();
+        assert!(
+            r2.failed_reads.contains(&req2),
+            "stale follower ReadIndex must fail cleanly on timeout"
+        );
     }
 }

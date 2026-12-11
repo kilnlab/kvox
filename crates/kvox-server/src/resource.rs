@@ -218,7 +218,7 @@ pub struct InFlightByteLimiter {
 
 impl InFlightByteLimiter {
     pub fn new(memory_budget_bytes: usize) -> Self {
-        let max_bytes = (memory_budget_bytes / 6).clamp(8 * 1024 * 1024, 256 * 1024 * 1024);
+        let max_bytes = (memory_budget_bytes / 8).clamp(8 * 1024 * 1024, 256 * 1024 * 1024);
         let total_units = max_bytes.div_ceil(1024).max(1024);
         Self {
             sem: Arc::new(Semaphore::new(total_units)),

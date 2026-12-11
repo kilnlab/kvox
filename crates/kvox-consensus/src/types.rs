@@ -709,6 +709,35 @@ pub enum RaftMessage {
         activate: bool,
         alarm: u8,
     },
+    /// Raft §6.4 Follower-to-Leader linearizable ReadIndex request (v0.6.0 R16+).
+    ReadIndexReq {
+        term: Term,
+        from: NodeId,
+        req_id: u64,
+    },
+    /// Raft §6.4 Leader-to-Follower linearizable ReadIndex response carrying quorum-confirmed
+    /// `read_index` (Follower MUST wait until `applied_index >= read_index` before serving).
+    ReadIndexResp {
+        term: Term,
+        from: NodeId,
+        req_id: u64,
+        ok: bool,
+        read_index: LogIndex,
+    },
+    /// Zero-copy Follower-to-Leader binary proposal forward over persistent `KVPX` peer socket.
+    ForwardProposeReq {
+        from: NodeId,
+        req_id: u64,
+        data: Bytes,
+    },
+    /// Leader-to-Follower binary proposal result response (`status == 0` => encoded `CommandResult`).
+    ForwardProposeResp {
+        from: NodeId,
+        req_id: u64,
+        term: Term,
+        status: u8,
+        payload: Bytes,
+    },
 }
 
 impl RaftMessage {
@@ -729,7 +758,11 @@ impl RaftMessage {
             | Self::InstallSnapshotResp { from, .. }
             | Self::MemberAttrsAnnounce { from, .. }
             | Self::InstallSnapshotChunkResp { from, .. }
-            | Self::AlarmReport { from, .. } => *from,
+            | Self::AlarmReport { from, .. }
+            | Self::ReadIndexReq { from, .. }
+            | Self::ReadIndexResp { from, .. }
+            | Self::ForwardProposeReq { from, .. }
+            | Self::ForwardProposeResp { from, .. } => *from,
         }
     }
 
@@ -739,7 +772,10 @@ impl RaftMessage {
     pub fn is_control_priority(&self) -> bool {
         match self {
             Self::AppendEntriesReq { entries, .. } => entries.is_empty(),
-            Self::InstallSnapshotReq { .. } | Self::InstallSnapshotChunkReq { .. } => false,
+            Self::InstallSnapshotReq { .. }
+            | Self::InstallSnapshotChunkReq { .. }
+            | Self::ForwardProposeReq { .. } => false,
+            Self::ForwardProposeResp { payload, .. } => payload.len() <= 4096,
             Self::PreVoteReq { .. }
             | Self::PreVoteResp { .. }
             | Self::RequestVoteReq { .. }
@@ -749,7 +785,9 @@ impl RaftMessage {
             | Self::TimeoutNow { .. }
             | Self::MemberAttrsAnnounce { .. }
             | Self::InstallSnapshotChunkResp { .. }
-            | Self::AlarmReport { .. } => true,
+            | Self::AlarmReport { .. }
+            | Self::ReadIndexReq { .. }
+            | Self::ReadIndexResp { .. } => true,
         }
     }
 }
@@ -839,10 +877,13 @@ pub struct Ready {
     pub committed_entries: Vec<LogEntry>,
     pub installed_snapshot: Option<(LogIndex, Term, Bytes)>,
     pub ready_reads: Vec<(u64, LogIndex)>,
+    pub failed_reads: Vec<u64>,
     pub curp_fast_acks: Vec<CurpFastAck>,
     pub conf_changed: Option<ClusterConfig>,
     pub attr_announces: Vec<(NodeId, String, Vec<String>)>,
     pub alarm_reports: Vec<(NodeId, bool, u8)>,
+    pub forwarded_proposes: Vec<(NodeId, u64, Bytes)>,
+    pub forwarded_responses: Vec<(NodeId, u64, Term, u8, Bytes)>,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]

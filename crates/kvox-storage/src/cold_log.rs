@@ -513,14 +513,20 @@ impl DiskColdLog {
         for (i, &seg_id) in seg_ids.iter().enumerate() {
             let path = cold_seg_path(&cfg.dir, seg_id);
             let is_last = i + 1 == seg_count;
-            let must_strict_validate = match referenced_segs {
-                Some(refs) => refs.contains(&seg_id),
+            let is_referenced = referenced_segs.is_some_and(|refs| refs.contains(&seg_id));
+            // Closed non-last segments referenced by a durable snapshot (or all non-last segments
+            // when `referenced_segs` is `None`) undergo strict closed-segment validation.
+            // The active tail segment (`is_last`) continues receiving post-snapshot appends, so it
+            // tolerates genuine power-loss / interrupted-write torn or zero-filled EOF tails while
+            // STILL strictly refusing any bit-rot inside complete frames of referenced segments!
+            let must_strict_closed = match referenced_segs {
+                Some(_) => !is_last && is_referenced,
                 None => !is_last,
             };
-            let valid_len = if must_strict_validate {
+            let valid_len = if must_strict_closed {
                 validate_closed_segment(&path)?
             } else {
-                validate_and_truncate_tail(&path, cfg.sync_mode)?
+                validate_and_truncate_tail(&path, cfg.sync_mode, is_referenced)?
             };
             let reader = Arc::new(File::open(&path)?);
             total_bytes += valid_len;
@@ -1341,10 +1347,17 @@ fn validate_closed_segment(path: &Path) -> Result<u64> {
     Ok(raw.len() as u64)
 }
 
-/// Scans the tail segment on startup:
-/// - Rejects mid-segment bit-rot (corrupt CRC when complete frames/bytes follow after it).
-/// - Cleanly truncates a genuine partial/torn uncommitted tail frame at EOF.
-fn validate_and_truncate_tail(path: &Path, sync_mode: SyncMode) -> Result<u64> {
+/// Scans the tail (or unreferenced post-snapshot) segment on startup:
+/// - Rejects mid-segment bit-rot (non-zero bytes after bad magic or bad CRC before EOF).
+/// - When `is_referenced` is `true`, ALSO rejects bad CRC on the final complete frame so bit-rot
+///   in a snapshot-pinned frame on the active segment still fails closed!
+/// - Cleanly truncates a genuine partial/torn uncommitted tail frame or an all-zero unwritten
+///   extent left at EOF after an interrupted write / power loss.
+fn validate_and_truncate_tail(
+    path: &Path,
+    sync_mode: SyncMode,
+    is_referenced: bool,
+) -> Result<u64> {
     let mut raw = Vec::new();
     {
         let mut f = File::open(path)?;
@@ -1353,7 +1366,12 @@ fn validate_and_truncate_tail(path: &Path, sync_mode: SyncMode) -> Result<u64> {
     let mut pos = 0usize;
     while pos + COLD_HEADER_LEN <= raw.len() {
         if raw[pos..pos + 2] != COLD_MAGIC {
-            // If bytes after pos contain a valid magic/header, this is mid-segment bit-rot!
+            // An all-zero suffix at EOF can occur when an unbuffered (`F_NOCACHE`) append extends
+            // EOF right before process termination / power loss. Any non-zero byte past bad magic
+            // indicates mid-segment corruption and MUST refuse startup!
+            if raw[pos..].iter().all(|&b| b == 0) {
+                break;
+            }
             if pos + COLD_HEADER_LEN < raw.len() {
                 return Err(StorageError::Corruption {
                     offset: pos as u64,
@@ -1374,7 +1392,7 @@ fn validate_and_truncate_tail(path: &Path, sync_mode: SyncMode) -> Result<u64> {
             break;
         }
         if compute_cold_crc(len, &raw[pos + COLD_HEADER_LEN..end]) != crc {
-            if end < raw.len() {
+            if end < raw.len() || is_referenced {
                 return Err(StorageError::Corruption {
                     offset: pos as u64,
                     reason: format!("CRC32C bit-rot detected mid-segment in {}", path.display()),
@@ -1568,6 +1586,52 @@ mod tests {
         assert!(
             matches!(err, Err(StorageError::Corruption { .. })),
             "bit-rot in snapshot-referenced cold segment MUST refuse startup"
+        );
+    }
+
+    #[test]
+    fn test_p0_cold_log_referenced_active_tail_zero_tail_recovers_while_bitrot_refuses() {
+        let dir = tempdir().expect("tempdir");
+        let cfg = ColdLogConfig::new(dir.path(), SyncMode::Fsync);
+
+        let p1;
+        {
+            let log = DiskColdLog::open(cfg.clone()).expect("open");
+            p1 = log
+                .append(b"snapshot-referenced-active-tail-payload-xyz")
+                .expect("p1");
+            log.sync().expect("sync");
+        }
+
+        // Simulate interrupted unbuffered append leaving an all-zero tail at EOF of the active
+        // (only) segment which is ALSO referenced by the latest snapshot.
+        let seg1_path = cold_seg_path(dir.path(), p1.seg_id);
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&seg1_path)
+                .expect("open seg1");
+            f.write_all(&vec![0u8; 5115]).expect("zero tail");
+        }
+        let mut referenced = FxHashSet::default();
+        referenced.insert(p1.seg_id);
+
+        let log = DiskColdLog::open_with_referenced_segs(cfg.clone(), Some(&referenced))
+            .expect("zero-filled uncommitted tail on referenced active segment must recover");
+        assert_eq!(
+            log.read(p1).expect("read p1").as_ref(),
+            b"snapshot-referenced-active-tail-payload-xyz"
+        );
+        drop(log);
+
+        // Now flip a bit inside the complete snapshot-referenced frame -> MUST refuse startup!
+        let mut raw = fs::read(&seg1_path).expect("read seg1");
+        raw[14] ^= 0x20;
+        fs::write(&seg1_path, raw).expect("corrupt seg1");
+        let err = DiskColdLog::open_with_referenced_segs(cfg, Some(&referenced));
+        assert!(
+            matches!(err, Err(StorageError::Corruption { .. })),
+            "bit-rot in complete frame of referenced active segment MUST refuse startup"
         );
     }
 

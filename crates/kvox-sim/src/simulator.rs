@@ -738,6 +738,9 @@ pub struct SimConfig {
     /// Exercise Lease (`Grant`/`Checkpoint`/`Revoke`), Auth/RBAC replication, and Watch
     /// `events_batch` monotonicity + `Compacted` invariants.
     pub enable_watch_lease_auth: bool,
+    /// Exercise Raft §6.4 local Follower `ReadIndex` reads under partitions, crashes, lagging
+    /// followers, clock jumps, and snapshots — verifying 0 Wing & Gong linearizability violations!
+    pub enable_follower_read_index: bool,
     pub drop_rate_pct: u32,
     pub max_net_delay_ms: u64,
     pub max_disk_delay_ms: u64,
@@ -774,6 +777,7 @@ impl SimConfig {
             enable_follower_clock_jumps: false,
             extreme_clock_drift: false,
             enable_watch_lease_auth: false,
+            enable_follower_read_index: false,
             drop_rate_pct: 4,
             max_net_delay_ms: 25,
             max_disk_delay_ms: 25,
@@ -794,6 +798,7 @@ pub struct SimReport {
     pub curp_txn_ops: usize,
     pub lease_reads: usize,
     pub read_index_reads: usize,
+    pub follower_read_index_reads: usize,
     pub elections_observed: u64,
     pub partitions_injected: usize,
     pub crashes_injected: usize,
@@ -883,6 +888,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
     let mut curp_txn_ops = 0usize;
     let mut lease_reads = 0usize;
     let mut read_index_reads = 0usize;
+    let mut follower_read_index_reads = 0usize;
     let mut partitions_injected = 0usize;
     let mut crashes_injected = 0usize;
     let mut snapshots_full = 0usize;
@@ -1958,46 +1964,86 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                         );
                     }
                 } else if op_roll < 52 {
-                    // Linearizable Get (exercises 0-RTT LeaseRead, ReadIndex fallback, and Cold/Hot reads!)
-                    let n = &mut nodes[leader_idx];
-                    let lnow = n.local_now_ms(now_ms);
-                    let span = [KeySpan::Single(key.clone())];
-                    if !n.core.spec_pool_conflicts(&span) {
-                        match n.core.request_linearizable_read(lnow) {
-                            Ok(LinearizableReadDecision::LeaseImmediate { read_index }) => {
-                                lease_reads += 1;
-                                if n.applied_index >= read_index {
-                                    let val = read_key_value(&n.mvcc, &key);
-                                    history.push(HistoryEvent {
+                    // Linearizable Get (exercises Leader 0-RTT LeaseRead, Leader ReadIndex, AND
+                    // Raft §6.4 local Follower ReadIndex!)
+                    let try_follower = cfg.enable_follower_read_index && rng.gen_bool(0.55);
+                    let mut issued_follower = false;
+                    if try_follower {
+                        let follower_candidates: SmallVec<[usize; 8]> = nodes
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, node)| {
+                                if !node.crashed
+                                    && node.core.role() == Role::Follower
+                                    && node.core.leader_id().is_some()
+                                    && !node.core.is_learner()
+                                {
+                                    Some(i)
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        if !follower_candidates.is_empty() {
+                            let fidx =
+                                follower_candidates[rng.gen_range(0..follower_candidates.len())];
+                            let fn_node = &mut nodes[fidx];
+                            let fnow = fn_node.local_now_ms(now_ms);
+                            if let Ok(req_id) = fn_node.core.request_follower_read_index(fnow) {
+                                follower_read_index_reads += 1;
+                                fn_node.pending_read_index.insert(
+                                    req_id,
+                                    PendingClientOp {
                                         op_id,
                                         call_time: now_ms,
-                                        return_time: now_ms,
-                                        kind: OpKind::Get { key },
-                                        result: OpResult::GetOk(val),
-                                    });
-                                } else {
-                                    n.pending_read_apply.push((
-                                        read_index,
+                                        kind: OpKind::Get { key: key.clone() },
+                                    },
+                                );
+                                issued_follower = true;
+                            }
+                        }
+                    }
+                    if !issued_follower {
+                        let n = &mut nodes[leader_idx];
+                        let lnow = n.local_now_ms(now_ms);
+                        let span = [KeySpan::Single(key.clone())];
+                        if !n.core.spec_pool_conflicts(&span) {
+                            match n.core.request_linearizable_read(lnow) {
+                                Ok(LinearizableReadDecision::LeaseImmediate { read_index }) => {
+                                    lease_reads += 1;
+                                    if n.applied_index >= read_index {
+                                        let val = read_key_value(&n.mvcc, &key);
+                                        history.push(HistoryEvent {
+                                            op_id,
+                                            call_time: now_ms,
+                                            return_time: now_ms,
+                                            kind: OpKind::Get { key },
+                                            result: OpResult::GetOk(val),
+                                        });
+                                    } else {
+                                        n.pending_read_apply.push((
+                                            read_index,
+                                            PendingClientOp {
+                                                op_id,
+                                                call_time: now_ms,
+                                                kind: OpKind::Get { key },
+                                            },
+                                        ));
+                                    }
+                                }
+                                Ok(LinearizableReadDecision::ReadIndexPending { read_id }) => {
+                                    read_index_reads += 1;
+                                    n.pending_read_index.insert(
+                                        read_id,
                                         PendingClientOp {
                                             op_id,
                                             call_time: now_ms,
                                             kind: OpKind::Get { key },
                                         },
-                                    ));
+                                    );
                                 }
+                                Err(_) => {}
                             }
-                            Ok(LinearizableReadDecision::ReadIndexPending { read_id }) => {
-                                read_index_reads += 1;
-                                n.pending_read_index.insert(
-                                    read_id,
-                                    PendingClientOp {
-                                        op_id,
-                                        call_time: now_ms,
-                                        kind: OpKind::Get { key },
-                                    },
-                                );
-                            }
-                            Err(_) => {}
                         }
                     }
                 } else if op_roll < 78 {
@@ -2307,11 +2353,14 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 }
             }
 
-            // Resolve ReadIndex barriers
+            // Resolve ReadIndex barriers (Leader + Follower)
             for (read_id, read_idx) in ready.ready_reads {
                 if let Some(op) = n.pending_read_index.remove(&read_id) {
                     n.pending_read_apply.push((read_idx, op));
                 }
+            }
+            for failed_id in ready.failed_reads {
+                n.pending_read_index.remove(&failed_id);
             }
 
             // Complete reads whose required applied_index has been reached
@@ -2928,6 +2977,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         curp_txn_ops,
         lease_reads,
         read_index_reads,
+        follower_read_index_reads,
         elections_observed: leaders_by_term.len() as u64,
         partitions_injected,
         crashes_injected,
@@ -3751,5 +3801,80 @@ mod tests {
         );
         assert!(total_wal_purged > 20);
         assert!(total_watch_ev > 500);
+    }
+
+    /// 150 randomized chaos seeds exercising **Raft §6.4 local Follower `ReadIndex`**
+    /// (both default `--lease-read=false` and opt-in `--lease-read=true`) under partitions,
+    /// Leader crashes, lagging Followers, clock jumps, and snapshots — asserting 0 Wing & Gong
+    /// linearizability violations!
+    #[test]
+    fn dst_150_seeds_follower_read_index_linearizability_under_chaos() {
+        let mut total_ops = 0usize;
+        let mut total_follower_reads = 0usize;
+        let mut total_crashes = 0usize;
+        let mut total_parts = 0usize;
+
+        for seed in 13001..=13150u64 {
+            let mut cfg = SimConfig::default_for_seed(seed);
+            cfg.duration_ms = 12_000;
+            cfg.lease_read_enabled = seed % 2 == 0;
+            cfg.enable_follower_read_index = true;
+            cfg.enable_clock_jumps = true;
+            cfg.enable_follower_clock_jumps = true;
+            cfg.enable_curp_ops = true;
+            let rep = run_simulation(cfg)
+                .unwrap_or_else(|err| panic!("FOLLOWER READINDEX DST seed {seed} failed: {err}"));
+            assert!(rep.completed_ops > 0);
+            total_ops += rep.completed_ops;
+            total_follower_reads += rep.follower_read_index_reads;
+            total_crashes += rep.crashes_injected;
+            total_parts += rep.partitions_injected;
+        }
+
+        println!(
+            "FOLLOWER READINDEX DST PASSED 150/150 seeds! completed_ops={total_ops}, \
+             follower_read_index_reads={total_follower_reads}, crashes={total_crashes}, \
+             partitions={total_parts}"
+        );
+        assert!(
+            total_follower_reads > 1_500,
+            "expected >1500 Follower ReadIndex reads across 150 chaos seeds"
+        );
+    }
+
+    /// 150 randomized multi-client out-of-order concurrent CURP + Follower ReadIndex DST seeds
+    /// (with real crash recovery, partitions, and async message reordering) — asserting 0
+    /// linearizability violations and high concurrent fast-path completion!
+    #[test]
+    fn dst_150_seeds_concurrent_ooo_curp_and_follower_reads() {
+        let mut total_ops = 0usize;
+        let mut total_fast = 0usize;
+        let mut total_follower_reads = 0usize;
+        let mut total_crashes = 0usize;
+
+        for seed in 13151..=13300u64 {
+            let mut cfg = SimConfig::default_for_seed(seed);
+            cfg.duration_ms = 12_000;
+            cfg.lease_read_enabled = false;
+            cfg.enable_follower_read_index = true;
+            cfg.enable_curp_ops = true;
+            cfg.enable_async_multi_client_curp = true;
+            cfg.enable_streaming_snapshots = seed % 3 == 0;
+            let rep = run_simulation(cfg).unwrap_or_else(|err| {
+                panic!("CONCURRENT OOO CURP + FOLLOWER READ DST seed {seed} failed: {err}")
+            });
+            assert!(rep.completed_ops > 0);
+            total_ops += rep.completed_ops;
+            total_fast += rep.curp_fast_commits;
+            total_follower_reads += rep.follower_read_index_reads;
+            total_crashes += rep.crashes_injected;
+        }
+
+        println!(
+            "CONCURRENT OOO CURP + FOLLOWER READ DST PASSED 150/150 seeds! completed_ops={total_ops}, \
+             curp_fast_commits={total_fast}, follower_reads={total_follower_reads}, crashes={total_crashes}"
+        );
+        assert!(total_fast > 50);
+        assert!(total_follower_reads > 1_000);
     }
 }

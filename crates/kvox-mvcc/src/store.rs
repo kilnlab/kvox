@@ -2215,12 +2215,31 @@ impl MvccStore {
                 let bounds = kr.bounds();
                 if inner.paged.is_empty() {
                     for (stored_k, hist) in inner.keys.range(bounds) {
-                        let kv_opt = if target_rev == cur_rev {
-                            hist.latest().cloned()
-                        } else {
-                            hist.at_revision(target_rev, cold)?
-                        };
-                        if let Some(kv) = kv_opt {
+                        if target_rev == cur_rev {
+                            if let Some(kv) = hist.latest() {
+                                total_count += 1;
+                                if matches_filters(kv) {
+                                    filtered_count += 1;
+                                    if !req.count_only
+                                        && (needs_sort
+                                            || limit.is_none_or(|lim| matched.len() < lim))
+                                    {
+                                        let stored =
+                                            kv.to_stored(stored_k, keys_only_load, cold)?;
+                                        resp_bytes += stored.key.len() + stored.value.len() + 48;
+                                        matched.push(stored);
+                                        if max_response_bytes > 0
+                                            && matched.len() > 1
+                                            && resp_bytes > max_response_bytes
+                                        {
+                                            return Err(MvccError::ResponseTooLarge(
+                                                max_response_bytes,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(kv) = hist.at_revision(target_rev, cold)? {
                             total_count += 1;
                             if matches_filters(&kv) {
                                 filtered_count += 1;

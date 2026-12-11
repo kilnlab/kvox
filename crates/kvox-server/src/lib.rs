@@ -4,7 +4,9 @@
 
 pub mod config;
 pub mod grpc;
+pub mod h2core;
 pub mod h2grpc;
+pub mod hpack;
 pub mod lease;
 pub mod metrics;
 pub mod migrate;
@@ -140,6 +142,7 @@ pub async fn run_server(
         fatal_reason
     });
 
+    let node_for_shutdown = Arc::clone(&node);
     // Bind ALL comma-separated `--listen-client-urls` addresses concurrently!
     let mut serve_res: std::io::Result<()> = Ok(());
     if client_addrs.len() <= 1 {
@@ -175,6 +178,9 @@ pub async fn run_server(
         }
     }
     let _ = raft_sd_tx.send(true);
+    node_for_shutdown
+        .wait_raft_shutdown(Duration::from_secs(3))
+        .await;
     let fatal_reason = sd_coord.await.ok().flatten();
     if let Some(reason) = fatal_reason {
         return Err(format!("fatal storage persistence failure: {reason}").into());
