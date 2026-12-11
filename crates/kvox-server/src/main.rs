@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use kvox_server::config::TlsConfig;
-use kvox_server::{run_server, ServerConfig};
+use kvox_server::proxy::parse_wan_delays;
+use kvox_server::{run_proxy, run_server, ProxyConfig, ServerConfig};
 use kvox_storage::SyncMode;
 use tokio::sync::watch;
 
@@ -17,9 +18,83 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[command(
     name = "kvox",
     version,
-    about = "High-performance etcd v3 wire-compatible distributed KV store"
+    about = "High-performance etcd v3 wire-compatible distributed KV store and CURP 1-RTT accelerator proxy"
 )]
-struct Args {
+struct Cli {
+    #[command(subcommand)]
+    command: Option<KvoxSubcommand>,
+
+    #[command(flatten)]
+    server: ServerArgs,
+}
+
+#[derive(Debug, Subcommand)]
+enum KvoxSubcommand {
+    /// Run a transparent etcd v3 gRPC accelerator proxy using CURP 1-RTT Fast Path.
+    Proxy(ProxyArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+struct ProxyArgs {
+    /// Local etcd v3 gRPC listen address for unmodified clients (`etcdctl`, `clientv3`, `kube-apiserver`).
+    #[arg(long, default_value = "127.0.0.1:23790")]
+    listen_addr: SocketAddr,
+
+    /// Comma-separated backend `kvox` cluster client endpoints (e.g. `127.0.0.1:2379,127.0.0.1:22379,127.0.0.1:32379`).
+    #[arg(long)]
+    endpoints: String,
+
+    /// Optional HTTP address for Prometheus `/metrics` and `/health`.
+    #[arg(long)]
+    metrics_addr: Option<SocketAddr>,
+
+    /// Periodic interval (ms) to refresh backend cluster membership and leadership via `Curp.FetchCluster`.
+    #[arg(long, default_value_t = 2_000)]
+    topology_refresh_ms: u64,
+
+    /// Path to inbound client TLS server certificate file (PEM).
+    #[arg(long)]
+    cert_file: Option<PathBuf>,
+
+    /// Path to inbound client TLS server private key file (PEM).
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+
+    /// Path to inbound client TLS trusted CA certificate file (PEM) for mTLS.
+    #[arg(long)]
+    trusted_ca_file: Option<PathBuf>,
+
+    /// Enable client certificate authentication (mTLS) on the proxy listen port.
+    #[arg(long, default_value_t = false)]
+    client_cert_auth: bool,
+
+    /// Path to backend cluster trusted CA certificate file (PEM) for outbound TLS/mTLS.
+    #[arg(long)]
+    backend_cacert: Option<PathBuf>,
+
+    /// Path to backend client certificate file (PEM) for outbound mTLS to `kvox` nodes.
+    #[arg(long)]
+    backend_cert: Option<PathBuf>,
+
+    /// Path to backend client private key file (PEM) for outbound mTLS to `kvox` nodes.
+    #[arg(long)]
+    backend_key: Option<PathBuf>,
+
+    /// Periodic interval (seconds) to check inbound TLS cert/key/CA files for zero-downtime hot reload.
+    #[arg(long, default_value_t = kvox_server::config::DEFAULT_TLS_RELOAD_INTERVAL_SECS)]
+    tls_reload_interval_secs: u64,
+
+    /// Optional comma-separated simulated per-node one-way WAN latencies (ms), e.g. `20,20,20` (40ms RTT).
+    #[arg(long)]
+    wan_one_way_ms: Option<String>,
+
+    /// Bypass CURP 1-RTT Fast Path and forward writes over standard 2-RTT Raft (for A/B WAN benchmarks).
+    #[arg(long, default_value_t = false)]
+    disable_curp: bool,
+}
+
+#[derive(Debug, ClapArgs)]
+struct ServerArgs {
     /// Unique numeric node ID in the cluster (decimal or `0x`-prefixed hex, e.g. 1, 2, 3, 0x4).
     #[arg(long, default_value = "1", value_parser = kvox_server::config::parse_node_id)]
     id: u64,
@@ -145,6 +220,32 @@ struct Args {
     tls_reload_interval_secs: u64,
 }
 
+fn spawn_shutdown_signal() -> watch::Receiver<bool> {
+    let (sd_tx, sd_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let ctrl_c = tokio::signal::ctrl_c();
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut term) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            } else {
+                let _ = ctrl_c.await;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = ctrl_c.await;
+        }
+        tracing::info!("received shutdown signal, draining gracefully");
+        let _ = sd_tx.send(true);
+    });
+    sd_rx
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -154,7 +255,46 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let args = Args::parse();
+    let cli = Cli::parse();
+    let sd_rx = spawn_shutdown_signal();
+
+    if let Some(KvoxSubcommand::Proxy(p)) = cli.command {
+        let endpoints: Vec<String> = p
+            .endpoints
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let wan_one_way_ms =
+            parse_wan_delays(p.wan_one_way_ms.as_deref()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let pcfg = ProxyConfig {
+            listen_addr: p.listen_addr,
+            endpoints,
+            client_tls: TlsConfig {
+                cert_file: p.cert_file,
+                key_file: p.key_file,
+                trusted_ca_file: p.trusted_ca_file,
+                client_cert_auth: p.client_cert_auth,
+            },
+            backend_tls: TlsConfig {
+                cert_file: p.backend_cert,
+                key_file: p.backend_key,
+                trusted_ca_file: p.backend_cacert,
+                client_cert_auth: false,
+            },
+            metrics_addr: p.metrics_addr,
+            topology_refresh_ms: p.topology_refresh_ms,
+            tls_reload_interval_secs: p.tls_reload_interval_secs,
+            wan_one_way_ms,
+            disable_curp: p.disable_curp,
+        };
+        run_proxy(pcfg, sd_rx)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(());
+    }
+
+    let args = cli.server;
     let peers_str = args.peers.unwrap_or_else(|| {
         format!(
             "{}={}|{}",
@@ -210,29 +350,6 @@ async fn main() -> anyhow::Result<()> {
         },
         tls_reload_interval_secs: args.tls_reload_interval_secs,
     };
-
-    let (sd_tx, sd_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let ctrl_c = tokio::signal::ctrl_c();
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            if let Ok(mut term) = signal(SignalKind::terminate()) {
-                tokio::select! {
-                    _ = ctrl_c => {}
-                    _ = term.recv() => {}
-                }
-            } else {
-                let _ = ctrl_c.await;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = ctrl_c.await;
-        }
-        tracing::info!("received shutdown signal, draining gracefully");
-        let _ = sd_tx.send(true);
-    });
 
     run_server(cfg, sd_rx)
         .await

@@ -196,6 +196,125 @@ pub fn server_name_for_addr(addr: SocketAddr) -> ServerName<'static> {
     ServerName::IpAddress(addr.ip().into())
 }
 
+/// Pure-Rust, zero-unsafe ASN.1 DER extractor for the Subject `CommonName (CN)` (OID `2.5.4.3`)
+/// of an X.509 certificate (`CertificateDer`).
+///
+/// Follows Go `crypto/x509.Certificate.Subject.CommonName` semantics (used by etcd
+/// `--client-cert-auth` RBAC mapping): parses `Certificate -> TBSCertificate -> subject`
+/// and returns the non-empty UTF-8 `CN` attribute string if present.
+pub fn extract_cert_common_name(der: &[u8]) -> Option<String> {
+    // OID 2.5.4.3 (id-at-commonName) DER value bytes
+    const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+
+    fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let &tag = input.first()?;
+        let &len_byte = input.get(1)?;
+        let (val_start, val_len) = if (len_byte & 0x80) == 0 {
+            (2usize, len_byte as usize)
+        } else {
+            let num_len_bytes = (len_byte & 0x7f) as usize;
+            if num_len_bytes == 0 || num_len_bytes > 4 || input.len() < 2 + num_len_bytes {
+                return None;
+            }
+            let mut l = 0usize;
+            for &b in &input[2..2 + num_len_bytes] {
+                l = (l << 8) | (b as usize);
+            }
+            (2 + num_len_bytes, l)
+        };
+        let end = val_start.checked_add(val_len)?;
+        if end > input.len() {
+            return None;
+        }
+        Some((tag, &input[val_start..end], &input[end..]))
+    }
+
+    // 1. Outer Certificate SEQUENCE
+    let (cert_tag, cert_body, _) = read_tlv(der)?;
+    if cert_tag != 0x30 {
+        return None;
+    }
+    // 2. First element: TBSCertificate SEQUENCE
+    let (tbs_tag, mut tbs, _) = read_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+
+    // 3. Optional version [0] EXPLICIT (tag 0xA0)
+    if tbs.first() == Some(&0xA0) {
+        let (_, _, rest) = read_tlv(tbs)?;
+        tbs = rest;
+    }
+    // serialNumber (INTEGER 0x02)
+    let (tag, _, rest) = read_tlv(tbs)?;
+    if tag != 0x02 {
+        return None;
+    }
+    // signature (AlgorithmIdentifier SEQUENCE 0x30)
+    let (tag, _, rest) = read_tlv(rest)?;
+    if tag != 0x30 {
+        return None;
+    }
+    // issuer (Name SEQUENCE 0x30)
+    let (tag, _, rest) = read_tlv(rest)?;
+    if tag != 0x30 {
+        return None;
+    }
+    // validity (Validity SEQUENCE 0x30)
+    let (tag, _, rest) = read_tlv(rest)?;
+    if tag != 0x30 {
+        return None;
+    }
+    // subject (Name SEQUENCE 0x30)
+    let (tag, mut subject, _) = read_tlv(rest)?;
+    if tag != 0x30 {
+        return None;
+    }
+
+    // 4. Walk RelativeDistinguishedName (SET 0x31) -> AttributeTypeAndValue (SEQUENCE 0x30)
+    let mut found_cn: Option<String> = None;
+    while !subject.is_empty() {
+        let (rdn_tag, mut rdn_body, next_subj) = read_tlv(subject)?;
+        subject = next_subj;
+        if rdn_tag != 0x31 {
+            continue;
+        }
+        while !rdn_body.is_empty() {
+            let (atv_tag, atv_body, next_rdn) = read_tlv(rdn_body)?;
+            rdn_body = next_rdn;
+            if atv_tag != 0x30 {
+                continue;
+            }
+            let (oid_tag, oid_val, after_oid) = read_tlv(atv_body)?;
+            if oid_tag != 0x06 || oid_val != OID_COMMON_NAME {
+                continue;
+            }
+            let (val_tag, val_bytes, _) = read_tlv(after_oid)?;
+            let parsed = match val_tag {
+                // UTF8String (0x0C), PrintableString (0x13), TeletexString (0x14), IA5String (0x16)
+                0x0C | 0x13 | 0x14 | 0x16 => {
+                    std::str::from_utf8(val_bytes).ok().map(str::to_string)
+                }
+                // BMPString (0x1E, UTF-16BE)
+                0x1E if val_bytes.len() % 2 == 0 => {
+                    let units: Vec<u16> = val_bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16(&units).ok()
+                }
+                _ => None,
+            };
+            if let Some(s) = parsed {
+                if !s.is_empty() {
+                    found_cn = Some(s);
+                }
+            }
+        }
+    }
+    found_cn
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
     mtime: Option<SystemTime>,
@@ -983,5 +1102,72 @@ mod tests {
         drop(persistent);
         drop(v2_stream);
         srv_task.await.expect("srv shutdown");
+    }
+
+    #[test]
+    fn test_extract_cert_common_name_from_openssl_x509() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_ssl = |args: &[&str]| {
+            let out = Command::new("openssl")
+                .args(args)
+                .output()
+                .expect("run openssl");
+            assert!(
+                out.status.success(),
+                "openssl failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let p = |path: &std::path::Path| path.to_str().expect("utf8").to_string();
+
+        let k1 = dir.path().join("alice.key");
+        let c1 = dir.path().join("alice.crt");
+        run_ssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            &p(&k1),
+            "-out",
+            &p(&c1),
+            "-days",
+            "1",
+            "-subj",
+            "/O=kvox-org/OU=platform/CN=alice",
+        ]);
+        let certs1 = load_certs(&c1).expect("load alice cert");
+        assert_eq!(
+            extract_cert_common_name(certs1[0].as_ref()).as_deref(),
+            Some("alice")
+        );
+
+        let k2 = dir.path().join("nocn.key");
+        let c2 = dir.path().join("nocn.crt");
+        run_ssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            &p(&k2),
+            "-out",
+            &p(&c2),
+            "-days",
+            "1",
+            "-subj",
+            "/O=kvox-org/OU=no-cn",
+        ]);
+        let certs2 = load_certs(&c2).expect("load nocn cert");
+        assert_eq!(extract_cert_common_name(certs2[0].as_ref()), None);
+
+        assert_eq!(extract_cert_common_name(&[]), None);
+        assert_eq!(extract_cert_common_name(&[0x30, 0x82, 0xff, 0xff]), None);
     }
 }

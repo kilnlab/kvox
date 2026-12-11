@@ -58,6 +58,29 @@ pub enum NodeError {
 
 pub type NodeResult<T> = std::result::Result<T, NodeError>;
 
+/// Verified caller credentials for Auth/RBAC enforcement (zero-cost when Auth is disabled).
+#[derive(Debug, Clone, Default)]
+pub enum AuthCreds {
+    #[default]
+    None,
+    /// Explicit Bearer / etcd gRPC `token` metadata header.
+    Token(String),
+    /// X.509 `CommonName (CN)` extracted from a verified mTLS client certificate (`--client-cert-auth`).
+    CertCn(String),
+}
+
+impl AuthCreds {
+    pub fn from_optional(token: Option<&str>, cert_cn: Option<&str>) -> Self {
+        if let Some(t) = token {
+            Self::Token(t.to_string())
+        } else if let Some(cn) = cert_cn {
+            Self::CertCn(cn.to_string())
+        } else {
+            Self::None
+        }
+    }
+}
+
 pub enum DirectProposalReply {
     Oneshot(oneshot::Sender<NodeResult<CommandResult>>),
     Callback {
@@ -97,6 +120,7 @@ pub struct CurpProposeReply {
     pub conflict: bool,
     pub fast_ok: bool,
     pub revision: i64,
+    pub spec_result: Option<CommandResult>,
 }
 
 #[allow(clippy::large_enum_variant)] // Hot write path: avoid extra heap allocation per Propose
@@ -203,9 +227,9 @@ impl Drop for KvoxNode {
 impl KvoxNode {
     pub fn start(cfg: ServerConfig, shutdown: watch::Receiver<bool>) -> NodeResult<Arc<Self>> {
         let clock = Arc::new(SystemClock::new());
-        let watch_hub = Arc::new(WatchHub::new());
         let lease_tracker = Arc::new(LeaseTracker::new());
         let metrics = Arc::new(ServerMetrics::default());
+        let watch_hub = Arc::new(WatchHub::with_metrics(Arc::clone(&metrics)));
 
         let wal_dir = cfg.data_dir.join("wal");
         let snap_dir = cfg.data_dir.join("snap");
@@ -433,6 +457,38 @@ impl KvoxNode {
             u64::MAX
         };
 
+        // Spawn background asynchronous WatchHub unsynced catch-up loop on the client runtime
+        // (isolated from Raft consensus ticks) so slow watchers replay from MVCC/ColdLog
+        // without ever stalling the write hot path.
+        {
+            let hub = Arc::clone(&watch_hub);
+            let mvcc_w = Arc::clone(&mvcc);
+            let shared_w = Arc::clone(&shared);
+            let cid = cfg.cluster_id;
+            let nid = cfg.node_id;
+            let sd_w = shutdown.clone();
+            if tokio::runtime::Handle::try_current().is_ok() {
+                WatchHub::spawn_recovery_loop(
+                    hub,
+                    mvcc_w,
+                    cid,
+                    nid,
+                    move || shared_w.term.load(Ordering::Acquire),
+                    sd_w,
+                );
+            } else {
+                let _g = raft_handle.enter();
+                WatchHub::spawn_recovery_loop(
+                    hub,
+                    mvcc_w,
+                    cid,
+                    nid,
+                    move || shared_w.term.load(Ordering::Acquire),
+                    sd_w,
+                );
+            }
+        }
+
         // Spawn Raft consensus driver on the dedicated isolated Raft runtime.
         let driver_node = Arc::clone(&node);
         raft_handle.spawn(async move {
@@ -513,19 +569,47 @@ impl KvoxNode {
         Ok(self.mvcc.auth_verify_token(tok, Self::unix_now_secs())?)
     }
 
-    pub fn check_authenticated(&self, token: Option<&str>) -> NodeResult<()> {
+    /// Resolves caller identity from explicit Bearer token OR verified mTLS client cert `CN`
+    /// (native etcd priority: explicit token always takes precedence over mTLS cert `CN`).
+    pub fn verify_auth(&self, creds: &AuthCreds) -> NodeResult<kvox_mvcc::AuthIdentity> {
+        match creds {
+            AuthCreds::Token(tok) => Ok(self.mvcc.auth_verify_token(tok, Self::unix_now_secs())?),
+            AuthCreds::CertCn(cn) if self.cfg.client_tls.client_cert_auth => {
+                Ok(self.mvcc.auth_verify_cert_cn(cn)?)
+            }
+            _ => Err(NodeError::Mvcc(MvccError::InvalidAuthToken)),
+        }
+    }
+
+    /// Produces a gRPC `token` string for follower-to-leader forwarding: passes through an
+    /// explicit Bearer token, or mints a short-lived cluster-HMAC token for a verified mTLS `CN`.
+    pub fn forward_token(&self, creds: &AuthCreds) -> Option<String> {
+        if !self.is_auth_enabled() {
+            return None;
+        }
+        match creds {
+            AuthCreds::Token(t) => Some(t.clone()),
+            AuthCreds::CertCn(cn) if self.cfg.client_tls.client_cert_auth => self
+                .mvcc
+                .auth_mint_cert_token(cn, Self::unix_now_secs())
+                .ok(),
+            _ => None,
+        }
+    }
+
+    pub fn check_authenticated(&self, creds: &AuthCreds) -> NodeResult<()> {
         if !self.is_auth_enabled() {
             return Ok(());
         }
-        let _ = self.verify_auth_token(token)?;
+        let _ = self.verify_auth(creds)?;
         Ok(())
     }
 
-    pub fn check_root_permission(&self, token: Option<&str>) -> NodeResult<()> {
+    pub fn check_root_permission(&self, creds: &AuthCreds) -> NodeResult<()> {
         if !self.is_auth_enabled() {
             return Ok(());
         }
-        let id = self.verify_auth_token(token)?;
+        let id = self.verify_auth(creds)?;
         if !id.is_root {
             return Err(NodeError::Mvcc(MvccError::PermissionDenied));
         }
@@ -534,7 +618,7 @@ impl KvoxNode {
 
     pub fn check_kv_permission(
         &self,
-        token: Option<&str>,
+        creds: &AuthCreds,
         key: &[u8],
         range_end: &[u8],
         need_write: bool,
@@ -542,7 +626,7 @@ impl KvoxNode {
         if !self.is_auth_enabled() {
             return Ok(());
         }
-        let id = self.verify_auth_token(token)?;
+        let id = self.verify_auth(creds)?;
         if id.is_root
             || self
                 .mvcc
@@ -554,11 +638,11 @@ impl KvoxNode {
         }
     }
 
-    pub fn check_txn_permission(&self, token: Option<&str>, txn: &TxnCmd) -> NodeResult<()> {
+    pub fn check_txn_permission(&self, creds: &AuthCreds, txn: &TxnCmd) -> NodeResult<()> {
         if !self.is_auth_enabled() {
             return Ok(());
         }
-        let id = self.verify_auth_token(token)?;
+        let id = self.verify_auth(creds)?;
         if id.is_root {
             return Ok(());
         }
@@ -1205,7 +1289,13 @@ struct RaftDriver {
         oneshot::Sender<NodeResult<()>>,
     )>,
     pending_reads: FxHashMap<u64, oneshot::Sender<NodeResult<LogIndex>>>,
-    pending_curp_fast: FxHashMap<ProposeId, oneshot::Sender<NodeResult<CurpProposeReply>>>,
+    pending_curp_fast: FxHashMap<
+        ProposeId,
+        (
+            oneshot::Sender<NodeResult<CurpProposeReply>>,
+            Option<CommandResult>,
+        ),
+    >,
     pending_curp_sync: FxHashMap<ProposeId, Vec<CurpSyncWaiter>>,
     curp_committed_results: FxHashMap<ProposeId, (u64, CommandResult)>,
     curp_committed_order: std::collections::VecDeque<ProposeId>,
@@ -1519,6 +1609,7 @@ impl RaftDriver {
                 reply,
             } => {
                 let data = cmd.encode();
+                let all_unapplied_in_spec = self.applied_index >= self.core.last_non_curp_index();
                 let outcome = self.core.propose_curp(id, data, spans, now_ms);
                 let leader_id = self.core.leader_id().unwrap_or(0);
                 let node_id = self.node.cfg.node_id;
@@ -1536,13 +1627,16 @@ impl RaftDriver {
                                 .max_curp_log_index
                                 .fetch_max(idx, Ordering::Release);
                         }
-                        if is_leader {
+                        let spec_result = if is_leader {
                             self.node
                                 .metrics
                                 .curp_fast_path_total
                                 .fetch_add(1, Ordering::Relaxed);
-                        }
-                        self.pending_curp_fast.insert(id, reply);
+                            self.compute_curp_spec_result(&cmd, rev, all_unapplied_in_spec)
+                        } else {
+                            None
+                        };
+                        self.pending_curp_fast.insert(id, (reply, spec_result));
                     }
                     CurpProposeOutcome::Conflict {
                         term,
@@ -1569,9 +1663,14 @@ impl RaftDriver {
                             conflict: true,
                             fast_ok: false,
                             revision: rev,
+                            spec_result: None,
                         }));
                     }
                     CurpProposeOutcome::AlreadyCommitted { term } => {
+                        let cached = self
+                            .curp_committed_results
+                            .get(&id)
+                            .map(|(_, res)| res.clone());
                         let _ = reply.send(Ok(CurpProposeReply {
                             term,
                             node_id,
@@ -1580,6 +1679,7 @@ impl RaftDriver {
                             conflict: false,
                             fast_ok: true,
                             revision: rev,
+                            spec_result: cached,
                         }));
                     }
                 }
@@ -1877,7 +1977,7 @@ impl RaftDriver {
                 }
             }
 
-            let emit_events = self.node.watch_hub.active_count() > 0;
+            let emit_events = self.node.watch_hub.synced_count() > 0;
             let apply_t0 = std::time::Instant::now();
             let batch_outputs = if valid_cmds.is_empty() {
                 Vec::new()
@@ -1894,6 +1994,8 @@ impl RaftDriver {
                 );
             }
             let mut out_iter = batch_outputs.into_iter();
+            let mut max_applied_rev = 0i64;
+            let mut saw_compact = false;
 
             for (entry, slot) in to_apply.into_iter().zip(decoded_slots) {
                 if matches!(slot, DecodedSlot::ConfChange) {
@@ -1937,7 +2039,13 @@ impl RaftDriver {
                                         self.node.lease_tracker.on_revoke(id);
                                     }
                                 }
+                                CommandResult::Compact { .. } => {
+                                    saw_compact = true;
+                                }
                                 _ => {}
+                            }
+                            if out.revision > max_applied_rev {
+                                max_applied_rev = out.revision;
                             }
                             if !out.events.is_empty() {
                                 self.node.watch_hub.publish(
@@ -1985,6 +2093,12 @@ impl RaftDriver {
                         }
                     }
                 }
+            }
+
+            if self.node.watch_hub.unsynced_count() > 0 && (max_applied_rev > 0 || saw_compact) {
+                self.node.watch_hub.notify_revision_advanced(
+                    max_applied_rev.max(self.node.mvcc.current_revision()),
+                );
             }
         }
 
@@ -2103,8 +2217,95 @@ impl RaftDriver {
         }
     }
 
+    /// Computes the exact speculative 1-RTT result on the single-threaded RaftDriver
+    /// BEFORE `cmd` can be applied to `MvccStore` (eliminating any post-apply read race).
+    fn compute_curp_spec_result(
+        &self,
+        cmd: &StateMachineCommand,
+        rev: i64,
+        all_unapplied_in_spec: bool,
+    ) -> Option<CommandResult> {
+        match cmd {
+            StateMachineCommand::Put(p) => {
+                if !p.key.is_empty()
+                    && !p.prev_kv
+                    && !p.ignore_value
+                    && !p.ignore_lease
+                    && p.lease == 0
+                {
+                    Some(CommandResult::Put(kvox_mvcc::PutOutput {
+                        revision: rev + 1,
+                        prev_kv: None,
+                    }))
+                } else {
+                    None
+                }
+            }
+            StateMachineCommand::DeleteRange(d) if all_unapplied_in_spec && !d.prev_kv => {
+                if d.key.is_empty() {
+                    return None;
+                }
+                let range_cmd = RangeCmd {
+                    key: d.key.clone(),
+                    range_end: d.range_end.clone(),
+                    limit: 0,
+                    revision: 0,
+                    sort_order: 0,
+                    sort_target: 0,
+                    keys_only: false,
+                    count_only: true,
+                    min_mod_revision: 0,
+                    max_mod_revision: 0,
+                    min_create_revision: 0,
+                    max_create_revision: 0,
+                };
+                self.node.mvcc.range(&range_cmd).ok().map(|ro| {
+                    let resp_rev = if ro.count > 0 { rev + 1 } else { rev };
+                    CommandResult::DeleteRange(kvox_mvcc::DeleteRangeOutput {
+                        revision: resp_rev,
+                        deleted: ro.count,
+                        prev_kvs: Vec::new(),
+                    })
+                })
+            }
+            StateMachineCommand::Txn(t) if all_unapplied_in_spec => {
+                let succeeded = self.node.mvcc.eval_txn_compares(&t.compare).ok()?;
+                let ops = if succeeded { &t.success } else { &t.failure };
+                let all_simple_puts = ops.iter().all(|op| match op {
+                    kvox_mvcc::TxnOp::Put(p) => {
+                        !p.key.is_empty()
+                            && !p.prev_kv
+                            && !p.ignore_value
+                            && !p.ignore_lease
+                            && p.lease == 0
+                    }
+                    _ => false,
+                });
+                if !all_simple_puts {
+                    return None;
+                }
+                let resp_rev = if ops.is_empty() { rev } else { rev + 1 };
+                let responses = ops
+                    .iter()
+                    .map(|_| {
+                        kvox_mvcc::TxnOpResult::Put(kvox_mvcc::PutOutput {
+                            revision: resp_rev,
+                            prev_kv: None,
+                        })
+                    })
+                    .collect();
+                Some(CommandResult::Txn(TxnOutput {
+                    revision: resp_rev,
+                    succeeded,
+                    responses,
+                }))
+            }
+            _ => None,
+        }
+    }
+
     fn emit_curp_fast_ack(&mut self, ack: CurpFastAck) {
-        if let Some(tx) = self.pending_curp_fast.remove(&ack.id) {
+        if let Some((tx, spec_result)) = self.pending_curp_fast.remove(&ack.id) {
             let rev = self.node.mvcc.current_revision();
             let _ = tx.send(Ok(CurpProposeReply {
                 term: ack.term,
@@ -2114,6 +2315,7 @@ impl RaftDriver {
                 conflict: false,
                 fast_ok: true,
                 revision: rev,
+                spec_result,
             }));
         }
     }
@@ -2269,8 +2471,16 @@ impl RaftDriver {
             .store(self.node.watch_hub.active_count(), Ordering::Relaxed);
         self.node
             .metrics
+            .watch_unsynced_watchers
+            .store(self.node.watch_hub.unsynced_count(), Ordering::Relaxed);
+        self.node
+            .metrics
             .watch_events_sent_total
             .store(self.node.watch_hub.events_sent_total(), Ordering::Relaxed);
+        self.node.metrics.watch_slow_recoveries_total.store(
+            self.node.watch_hub.slow_recoveries_total(),
+            Ordering::Relaxed,
+        );
     }
 
     fn take_local_snapshot(

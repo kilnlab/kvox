@@ -478,6 +478,7 @@ for p in "${PIDS[@]:-}"; do
   [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
 done
 PIDS=()
+rm -rf "$TMPDIR"/node* "$TMPDIR"/dr-node*
 
 echo "=== 14. Zero-Downtime TLS / mTLS Hot Reload (SIGHUP + Concurrent R/W + Unbroken Watch) ==="
 HR_DIR="$TMPDIR/hotreload-pki"
@@ -618,6 +619,7 @@ for p in "${PIDS[@]:-}"; do
   [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
 done
 PIDS=()
+rm -rf "$TMPDIR"/hr-node*
 
 echo "=== 15. Go etcd v3.7.4 -> kvoxutl migrate -> kvoxutl snapshot restore -> 3-Node kvox ==="
 GO_INIT="go1=http://127.0.0.1:25411,go2=http://127.0.0.1:25412,go3=http://127.0.0.1:25413"
@@ -781,5 +783,190 @@ fi
 "$ETCDCTL" --endpoints="$MIG_EPS" --user=root:rootpw auth disable >/dev/null
 [[ "$("$ETCDCTL" --endpoints=127.0.0.1:25521 get tenant-a/hello --print-value-only)" == "rbac-ok" ]]
 echo "    [Auth/RBAC] Raft-replicated users/roles/Bearer tokens/prefix RBAC + restart persistence verified!"
+
+echo "=== 17. Slow Watch Backpressure (2,200 Puts Zero-Drop Replay + Compact Cancel) ==="
+# Run live end-to-end slow consumer test against node 1 on the 3-node cluster
+"$KVOX_BENCH" --endpoints=127.0.0.1:25521 watch-backpressure --puts=2200 --prefix="slowbp/"
+RECOV_CNT=$(curl -sf http://127.0.0.1:25521/metrics | awk '/^kvox_watch_slow_recoveries_total / {print $2}')
+[[ "${RECOV_CNT:-0}" -ge 1 ]] || { echo "FAIL: expected kvox_watch_slow_recoveries_total >= 1, got ${RECOV_CNT:-0}" >&2; exit 1; }
+echo "    [Watch backpressure] zero-drop replay + compact_revision cancel verified! (slow_recoveries=${RECOV_CNT})"
+
+echo "=== 18. kvox proxy CURP 1-RTT Transparent Accelerator (Unmodified etcdctl + Failover) ==="
+PROXY_ADDR="127.0.0.1:25600"
+PROXY_METRICS="127.0.0.1:25601"
+"$KVOX" proxy \
+  --listen-addr "$PROXY_ADDR" \
+  --endpoints "$MIG_EPS" \
+  --metrics-addr "$PROXY_METRICS" \
+  --topology-refresh-ms 500 \
+  >"$TMPDIR/kvox-proxy.log" 2>&1 &
+PROXY_PID=$!
+PIDS[90]=$PROXY_PID
+
+for _ in $(seq 1 40); do
+  if "$ETCDCTL" --endpoints="$PROXY_ADDR" endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# Unmodified etcdctl Watch + Put + Get + Txn + Delete via kvox proxy!
+PX_WATCH_LOG="$TMPDIR/px-watch.log"
+"$ETCDCTL" --endpoints="$PROXY_ADDR" watch px/ --prefix >"$PX_WATCH_LOG" 2>&1 &
+PX_WPID=$!
+sleep 0.3
+
+"$ETCDCTL" --endpoints="$PROXY_ADDR" put px/k1 "curp-v1" >/dev/null
+[[ "$("$ETCDCTL" --endpoints="$PROXY_ADDR" get px/k1 --print-value-only)" == "curp-v1" ]]
+
+TXN_OUT=$("$ETCDCTL" --endpoints="$PROXY_ADDR" txn <<'EOF'
+value("px/k1") = "curp-v1"
+
+put px/k1 "curp-v2-cas"
+
+put px/k1-fail "nope"
+
+EOF
+)
+echo "$TXN_OUT" | grep -q "SUCCESS"
+[[ "$("$ETCDCTL" --endpoints="$PROXY_ADDR" get px/k1 --print-value-only)" == "curp-v2-cas" ]]
+
+DEL_OUT=$("$ETCDCTL" --endpoints="$PROXY_ADDR" del px/k1)
+[[ "$DEL_OUT" == "1" ]]
+
+sleep 0.3
+kill "$PX_WPID" 2>/dev/null || true
+wait "$PX_WPID" 2>/dev/null || true
+grep -q "curp-v1" "$PX_WATCH_LOG" || { echo "FAIL: proxy watch missed curp-v1" >&2; exit 1; }
+grep -q "curp-v2-cas" "$PX_WATCH_LOG" || { echo "FAIL: proxy watch missed curp-v2-cas" >&2; exit 1; }
+
+PX_FAST=$(curl -sf "http://${PROXY_METRICS}/metrics" | awk '/^kvox_proxy_curp_fast_path_total / {print $2}')
+[[ "${PX_FAST:-0}" -ge 2 ]] || { echo "FAIL: expected proxy CURP fast_path >= 2, got ${PX_FAST:-0}" >&2; exit 1; }
+
+# Kill current leader and verify kvox proxy transparently discovers new leader via FetchCluster!
+LEADER_ID=$("$ETCDCTL" --endpoints="$PROXY_ADDR" endpoint status --write-out=json | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['Status']['leader'])")
+kill -9 "${PIDS[$LEADER_ID]}" 2>/dev/null || true
+wait "${PIDS[$LEADER_ID]}" 2>/dev/null || true
+unset "PIDS[$LEADER_ID]"
+
+FAILOVER_OK=0
+for _ in $(seq 1 30); do
+  if "$ETCDCTL" --endpoints="$PROXY_ADDR" put px/after-failover "survived" >/dev/null 2>&1; then
+    FAILOVER_OK=1
+    break
+  fi
+  sleep 0.3
+done
+[[ "$FAILOVER_OK" == "1" ]] || { echo "FAIL: kvox proxy failed to fail over after leader kill!" >&2; exit 1; }
+[[ "$("$ETCDCTL" --endpoints="$PROXY_ADDR" get px/after-failover --print-value-only)" == "survived" ]]
+echo "    [kvox proxy] unmodified etcdctl Put/Get/Txn/Del/Watch + CURP fast_path=${PX_FAST} + leader-kill failover verified!"
+
+# Stop mig-kvox + proxy before mTLS CN RBAC test
+for p in "${PIDS[@]:-}"; do
+  [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
+  [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+done
+PIDS=()
+rm -rf "$TMPDIR"/go-etcd-* "$TMPDIR"/mig-kvox* "$TMPDIR"/node* "$TMPDIR"/dr-node*
+
+echo "=== 19. mTLS Client Cert CN Auto-Mapping to RBAC (No --user) + Auth Migration ==="
+CN_CERT_DIR="$TMPDIR/cn-certs"
+mkdir -p "$CN_CERT_DIR"
+cat >"$CN_CERT_DIR/ext.cnf" <<'EOF'
+subjectAltName=IP:127.0.0.1,DNS:localhost
+extendedKeyUsage=serverAuth,clientAuth
+EOF
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$CN_CERT_DIR/ca.key" -out "$CN_CERT_DIR/ca.crt" -days 1 -subj "/CN=kvox-cn-ca" 2>/dev/null
+for cn in 127.0.0.1 root alice bob; do
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    -keyout "$CN_CERT_DIR/${cn}.key" -out "$CN_CERT_DIR/${cn}.csr" -subj "/CN=${cn}" 2>/dev/null
+  openssl x509 -req -in "$CN_CERT_DIR/${cn}.csr" -CA "$CN_CERT_DIR/ca.crt" -CAkey "$CN_CERT_DIR/ca.key" \
+    -CAcreateserial -out "$CN_CERT_DIR/${cn}.crt" -days 1 -extfile "$CN_CERT_DIR/ext.cnf" 2>/dev/null
+done
+
+CN_PEERS="1=127.0.0.1:25711|127.0.0.1:25721,2=127.0.0.1:25712|127.0.0.1:25722,3=127.0.0.1:25713|127.0.0.1:25723"
+CN_EPS="https://127.0.0.1:25721,https://127.0.0.1:25722,https://127.0.0.1:25723"
+for id in 1 2 3; do
+  "$KVOX" \
+    --id "$id" --name "cn-kvox${id}" \
+    --listen-peer-addr "127.0.0.1:$((25710 + id))" \
+    --listen-client-addr "127.0.0.1:$((25720 + id))" \
+    --data-dir "$TMPDIR/cn-kvox${id}" \
+    --peers "$CN_PEERS" \
+    --wal-sync-mode full \
+    --cert-file "$CN_CERT_DIR/127.0.0.1.crt" \
+    --key-file "$CN_CERT_DIR/127.0.0.1.key" \
+    --trusted-ca-file "$CN_CERT_DIR/ca.crt" \
+    --client-cert-auth \
+    --peer-cert-file "$CN_CERT_DIR/127.0.0.1.crt" \
+    --peer-key-file "$CN_CERT_DIR/127.0.0.1.key" \
+    --peer-trusted-ca-file "$CN_CERT_DIR/ca.crt" \
+    --peer-client-cert-auth \
+    >"$TMPDIR/cn-kvox${id}.log" 2>&1 &
+  PIDS[$id]=$!
+done
+
+ROOT_MTLS=(--cacert="$CN_CERT_DIR/ca.crt" --cert="$CN_CERT_DIR/root.crt" --key="$CN_CERT_DIR/root.key")
+ALICE_MTLS=(--cacert="$CN_CERT_DIR/ca.crt" --cert="$CN_CERT_DIR/alice.crt" --key="$CN_CERT_DIR/alice.key")
+BOB_MTLS=(--cacert="$CN_CERT_DIR/ca.crt" --cert="$CN_CERT_DIR/bob.crt" --key="$CN_CERT_DIR/bob.key")
+
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" endpoint health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+
+# Seed secret key and configure RBAC: root + alice (readwrite on app/, NO password!)
+"$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" put secret/token "top-secret" >/dev/null
+"$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" user add root --new-user-password=rootpw >/dev/null
+"$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" role add root >/dev/null
+"$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" user grant-role root root >/dev/null
+"$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" role add app-rw >/dev/null
+"$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" role grant-permission app-rw readwrite --prefix app/ >/dev/null
+"$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" user add alice --no-password >/dev/null
+"$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" user grant-role alice app-rw >/dev/null
+"$ETCDCTL" "${ROOT_MTLS[@]}" --endpoints="$CN_EPS" auth enable >/dev/null
+
+# Test alice ONLY with --cert alice.crt --key alice.key (NO --user!) across ALL 3 nodes (Leader & Followers)!
+"$ETCDCTL" "${ALICE_MTLS[@]}" --endpoints=https://127.0.0.1:25721 put app/from-n1 "ok1" >/dev/null
+"$ETCDCTL" "${ALICE_MTLS[@]}" --endpoints=https://127.0.0.1:25722 put app/from-n2 "ok2" >/dev/null
+"$ETCDCTL" "${ALICE_MTLS[@]}" --endpoints=https://127.0.0.1:25723 put app/from-n3 "ok3" >/dev/null
+[[ "$("$ETCDCTL" "${ALICE_MTLS[@]}" --endpoints=https://127.0.0.1:25722 get app/from-n1 --print-value-only)" == "ok1" ]]
+[[ "$("$ETCDCTL" "${ALICE_MTLS[@]}" --endpoints=https://127.0.0.1:25723 get app/from-n2 --print-value-only)" == "ok2" ]]
+[[ "$("$ETCDCTL" "${ALICE_MTLS[@]}" --endpoints=https://127.0.0.1:25721 get app/from-n3 --print-value-only)" == "ok3" ]]
+
+# Alice MUST be denied reading & writing secret/!
+if "$ETCDCTL" "${ALICE_MTLS[@]}" --endpoints=https://127.0.0.1:25721 get secret/token >/dev/null 2>&1; then
+  echo "FAIL: mTLS CN alice read secret/token!" >&2
+  exit 1
+fi
+if "$ETCDCTL" "${ALICE_MTLS[@]}" --endpoints=https://127.0.0.1:25722 put secret/bad "nope" >/dev/null 2>&1; then
+  echo "FAIL: mTLS CN alice wrote secret/bad!" >&2
+  exit 1
+fi
+
+# Valid CA-signed cert for unregistered user `bob` MUST be rejected!
+if "$ETCDCTL" "${BOB_MTLS[@]}" --endpoints=https://127.0.0.1:25721 get app/from-n1 >/dev/null 2>&1; then
+  echo "FAIL: unregistered mTLS CN bob accessed app/from-n1!" >&2
+  exit 1
+fi
+
+# Verify kvoxutl migrate --include-auth exports Auth/RBAC cleanly over mTLS!
+AUTH_MIG_SNAP="$TMPDIR/auth-cn-migrated.ksdb"
+AUTH_MIG_OUT=$("$KVOXUTL" migrate \
+  --from-endpoints "$CN_EPS" \
+  --cacert "$CN_CERT_DIR/ca.crt" \
+  --cert "$CN_CERT_DIR/root.crt" \
+  --key "$CN_CERT_DIR/root.key" \
+  --user "root:rootpw" \
+  --include-auth \
+  --out "$AUTH_MIG_SNAP")
+echo "$AUTH_MIG_OUT" | grep -q "migrated Auth/RBAC (source_auth_enabled=true, users=2, roles=2, permissions=1)" || {
+  echo "FAIL: unexpected Auth migration summary: $AUTH_MIG_OUT" >&2
+  exit 1
+}
+echo "    [mTLS CN RBAC + Auth Migrate] alice cert CN allowed on app/ across Leader+Followers, denied on secret/, bob rejected, and kvoxutl migrate --include-auth verified!"
 
 echo "=== ALL REAL etcdctl COMPATIBILITY TESTS PASSED 100%! ==="

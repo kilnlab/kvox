@@ -1,0 +1,88 @@
+groups:
+  - name: kvox.rules
+    rules:
+      - alert: KvoxNoLeader
+        expr: sum(kvox_raft_is_leader) == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "kvox cluster has no elected Raft leader"
+          description: "No kvox member currently reports kvox_raft_is_leader == 1 for more than 10s. Check quorum connectivity and disk health."
+
+      - alert: KvoxHighLeaderChanges
+        expr: increase(kvox_raft_term[10m]) > 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "kvox frequent leader elections detected on {{ $labels.instance }}"
+          description: "Raft term increased by {{ $value }} in the last 10 minutes. Inspect peer RTT, WAL fsync latency, or CPU starvation."
+
+      - alert: KvoxNoSpaceAlarm
+        expr: kvox_mvcc_nospace_alarm > 0
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: "kvox backend storage quota exceeded (NOSPACE alarm active)"
+          description: "Node {{ $labels.instance }} raised NOSPACE alarm; writes are rejected until Compact, Defragment, and `etcdctl alarm disarm` complete."
+
+      - alert: KvoxHighWalFsyncLatency
+        expr: histogram_quantile(0.99, sum by (le, instance) (rate(kvox_wal_fsync_duration_seconds_bucket[5m]))) > 0.025
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "kvox WAL fsync p99 latency > 25ms on {{ $labels.instance }}"
+          description: "WAL durability barrier p99 is {{ $value | humanizeDuration }}. Check NVMe/disk IOPS saturation or competing workloads."
+
+      - alert: KvoxHighWriteLatencyP99
+        expr: histogram_quantile(0.99, sum by (le, instance) (rate(kvox_request_duration_seconds_bucket{op="put"}[5m]))) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "kvox Put p99 latency > 100ms on {{ $labels.instance }}"
+          description: "KV Put p99 latency is {{ $value | humanizeDuration }} over the last 5 minutes."
+
+      - alert: KvoxWatchUnsyncedBacklog
+        expr: kvox_watch_unsynced_watchers > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "kvox slow Watch backlog accumulating on {{ $labels.instance }}"
+          description: "{{ $value }} watchers are currently in `unsynced` recovery state. Check slow Informer/client consumers or compaction window."
+
+      - alert: KvoxWatchUnsyncedCritical
+        expr: kvox_watch_unsynced_watchers > 100
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "kvox severe Watch unsynced backlog (>100) on {{ $labels.instance }}"
+          description: "{{ $value }} watchers are lagging behind live revisions and replaying from MVCC/ColdLog."
+
+      - alert: KvoxRaftApplyLag
+        expr: (kvox_raft_commit_index - kvox_raft_applied_index) > 5000
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "kvox Raft apply lag > 5,000 entries on {{ $labels.instance }}"
+          description: "Applied index lags commit index by {{ $value }} entries."
+
+      - alert: KvoxLeaseReadFallbackHigh
+        expr: |
+          (
+            sum(rate(kvox_read_index_fallbacks_total[5m]))
+            /
+            clamp_min(sum(rate(kvox_lease_read_hits_total[5m])) + sum(rate(kvox_read_index_fallbacks_total[5m])), 1)
+          ) > 0.10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "kvox LeaseRead fallback ratio > 10%"
+          description: "Over 10% of linearizable reads are falling back from 0-RTT LeaseRead to quorum ReadIndex. Check heartbeat latency or election jitter."

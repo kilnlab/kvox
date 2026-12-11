@@ -238,3 +238,38 @@ v0.4.0 addresses every Linux production storage primitive, operational certifica
 
 ### 9.5 Open-Source Release Infrastructure
 - Aligned workspace & CLI versions (`kvox --version`, `kvoxutl --version`) to `0.4.0`; added `LICENSE` (Apache-2.0), `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `scripts/bootstrap-tools.sh` (`make bootstrap`), multi-stage `Dockerfile` (`runtime` + `distroless`), `deploy/docker-compose.yml` + `deploy/prometheus.yml`, and Linux + macOS `.github/workflows/ci.yml`.
+
+---
+
+## 10. v0.5.0 Production Watch Correctness, Transparent CURP Proxy & Cloud-Native Distribution
+
+v0.5.0 closes the largest correctness/scalability gap for multi-thousand-Informer Kubernetes control planes, turns CURP 1-RTT WAN acceleration into a zero-code-change capability for standard etcd clients, completes enterprise mTLS CN RBAC & Auth migration, and adds turn-key release/Helm/observability packaging.
+
+### 10.1 Zero-Drop `synced`/`unsynced` `WatchHub` & $O(|k| + \log W + M)$ Indexing (`watch.rs`, `h2grpc.rs`, `store.rs`)
+1. **Eliminating Silent Event Drops**:
+   - Previously, `WatchHub::publish` dropped events silently if a watcher's bounded channel returned `TrySendError::Full`, violating etcd/Kubernetes Informer gap-free Watch semantics.
+   - Replaced with etcd's two-set `synced` / `unsynced` state machine protected by a strict deadlock-free lock hierarchy (`synced -> unsynced`; `MvccStore` locks are NEVER acquired while holding `WatchHub` locks).
+   - On `TrySendError::Full`, `publish()` never blocks the Raft apply loop; it atomically demotes the watcher to `unsynced` at exact `next_rev = revision`. A dedicated async background recovery loop (`spawn_recovery_loop`) detects available channel capacity, replays missing revisions in bounded batches via `MvccStore::events_batch()` (seamlessly spanning both cold `DiskColdLog` `rev_blocks` and hot `rev_events`), and promotes the watcher back to `synced` once caught up.
+   - If `Compact` overtakes a lagging watcher's `next_rev`, `events_batch()` returns `MvccError::Compacted(compact_rev)` and the watcher receives `WatchResponse { canceled: true, compact_revision: compact_rev }` so Kubernetes Informers safely fall back to Re-List.
+   - Added per-stream HTTP/2 backpressure in `h2grpc.rs` (`OwnedSemaphorePermit` with `WATCH_STREAM_MAX_INFLIGHT = 32` held until `PendingOutItem` bytes actually flush onto TCP/TLS) so slow TCP readers exert real backpressure into `w.tx` instead of ballooning server RAM.
+2. **Breaking the $O(W)$ Prefix Scan Bottleneck**:
+   - Added zero-allocation `KeyRange::as_prefix()` to identify standard etcd prefix ranges `[p, prefix_end(p))` and all-`0xff` prefixes.
+   - Partitioned synced watchers into four dedicated indices: 64-shard `exact_shards` ($O(1)$), cache-local `Vec<RadixNode>` compressed `PrefixRadixTrie` ($O(|k| + M)$), AVL-balanced augmented `IntervalTree` ($O(\log W + M)$ for general non-prefix ranges), and `all_watchers`.
+   - Added a zero-allocation single-event fast path in `WatchHub::publish` (`events.len() == 1`, covering all `Put`/single `DeleteRange` commits) that dispatches directly without allocating a temporary `FxHashMap` or cloning `Arc<Watcher>`.
+   - Empirically verified at **5,000 prefix watchers**: **5.99x** write/delivery QPS (`129.0k` vs `21.6k` QPS) and **3.78x** lower p99 (`4.70ms` vs `17.78ms`) at high IOPS, and **+22.7%** QPS even under strict single-host Darwin `F_FULLFSYNC`, with 0 dropped and 0 out-of-order events.
+
+### 10.2 Transparent Zero-Code CURP 1-RTT Accelerator (`kvox proxy`, `proxy.rs`, `node.rs`, `raft.rs`)
+- Exposed a full etcd v3 gRPC server (`kvox proxy`, reusing `h2grpc.rs` HTTP/2 framing primitives) that speaks plaintext or TLS/mTLS to any unmodified client (`etcdctl`, Go `clientv3`, `kube-apiserver`) while maintaining live `Curp.FetchCluster` topology discovery & automatic failover to a 3-node `kvox` cluster.
+- Translates `Put`, `DeleteRange`, and write `Txn`s into parallel CURP 1-RTT broadcasts (fast quorum = Leader + $\lfloor N/2 \rfloor$ conflict-free witnesses in the same term, falling back seamlessly to `WaitSynced` on conflict or witness miss).
+- **Atomic Pre-Apply Speculative Evaluation**: During integration testing, evaluating speculative `DeleteRange`/`Txn` results in `grpc.rs` *after* `curp_propose().await` raced with `RaftDriver` applying the entry on fast disks (`SyncMode::None`). Moved speculative result computation (`compute_curp_spec_result`) synchronously onto the single-threaded `RaftDriver` right when `propose_curp` confirms conflict-free status (strictly prior to commit/apply) and guarded it with `RaftCore::last_non_curp_index <= applied_index`, guaranteeing 100% exact etcd v3 `DeleteRange`/`Txn` responses on the 1-RTT fast path.
+- Empirically verified with **unmodified official Go `benchmark` & `etcdctl`** at 40ms WAN RTT (`make proxy-wan`): **2.11x** QPS (`151.3` vs `71.8` QPS), **-52.6%** avg latency (`52.5ms` vs `110.7ms`), `99.75%` fast path, and 100% read-your-writes linearizability.
+
+### 10.3 Pure-Rust mTLS Cert CN Auto-RBAC & Auth Migration (`tls.rs`, `h2grpc.rs`, `auth.rs`, `migrate.rs`)
+- Implemented a zero-`unsafe`, zero-dependency ASN.1 DER parser (`extract_cert_common_name` in `tls.rs`) walking `Certificate -> TBSCertificate -> Subject -> RDNSequence` for OID `2.5.4.3` (`commonName`), run once per mTLS TCP accept and cached as `Option<Arc<str>>` on the connection context (zero overhead when Auth is disabled).
+- When `--client-cert-auth` + Auth/RBAC are enabled and no Bearer token is provided, requests authenticate as the cert `CN` user (rejecting unregistered CNs). Because follower-to-leader forwarding authenticates using the follower's server certificate, `KvoxNode::forward_token` mints a short-lived (60s) cluster-HMAC-signed token for the validated `CN` user (`AuthState::mint_cert_token`) so the leader enforces identical per-user RBAC across all 3 nodes.
+- Extended `kvoxutl migrate` (`--include-auth` + automatic `AuthStatus.enabled` detection) to migrate Users, Roles, and Permissions into `KSDB` snapshots or online targets with explicit verification counts.
+
+### 10.4 CI Hygiene, Automated Release Pipeline, Helm Chart & Observability
+- Replaced deprecated `AtomicU64::fetch_update` in `cold_log.rs` with a standard `compare_exchange_weak` CAS loop for MSRV 1.85..1.98+ zero-warning compatibility.
+- Upgraded `.github/workflows/ci.yml` to Node 24 compatible GitHub Actions (`checkout@v7`, `setup-buildx-action@v4`, `build-push-action@v7`, `rust-cache@v2`), added `helm-lint`, and gated `macos-latest` behind `workflow_dispatch` so private-repo macOS runner capacity timeouts do not fail core Linux CI.
+- Added `.github/workflows/release.yml` (automated cross-built `linux-x86_64`, `linux-aarch64`, `darwin-aarch64` archives + `SHA256SUMS.txt` + multi-arch GHCR `runtime`/`distroless` images), production Helm Chart (`charts/kvox/` with DNS-resolving `--peers`), `deploy/grafana-dashboard.json` (18 panels), `deploy/prometheus-alerts.yml` (9 rules), and 10-bucket atomic WAL fsync & request latency histograms.

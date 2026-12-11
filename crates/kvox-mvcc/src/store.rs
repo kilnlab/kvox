@@ -30,6 +30,10 @@ const MAX_LEASE_TTL: i64 = 9_000_000_000;
 const SNAP_MICRO_BATCH_KEYS: usize = 256;
 
 /// Configuration knobs for cold/hot hybrid tiering in [`MvccStore`].
+/// Revision-grouped events returned by [`MvccStore::events_batch`]:
+/// `(scanned_through_rev, current_rev, Vec<(revision, events_at_revision)>)`.
+pub type EventsBatchResult = (i64, i64, Vec<(i64, Vec<MvccEvent>)>);
+
 #[derive(Debug, Clone)]
 pub struct MvccConfig {
     /// Values larger than this threshold (bytes) are stored in the cold ValueLog on `Put`,
@@ -693,6 +697,14 @@ impl MvccStore {
         self.inner.read().auth.verify_token(token, now_unix_secs)
     }
 
+    pub fn auth_verify_cert_cn(&self, cn: &str) -> Result<AuthIdentity> {
+        self.inner.read().auth.verify_cert_cn(cn)
+    }
+
+    pub fn auth_mint_cert_token(&self, cn: &str, now_unix_secs: u64) -> Result<String> {
+        self.inner.read().auth.mint_cert_token(cn, now_unix_secs)
+    }
+
     pub fn auth_is_range_permitted(
         &self,
         username: &str,
@@ -988,6 +1000,17 @@ impl MvccStore {
         let cur_rev = self.current_rev.load(Ordering::Acquire);
         let comp_rev = self.compacted_rev.load(Ordering::Acquire);
         Self::range_with_inner(&inner, self.cold.as_ref(), cur_rev, comp_rev, req)
+    }
+
+    /// Evaluates a slice of `Txn` compare predicates against current committed MVCC state.
+    pub fn eval_txn_compares(&self, compares: &[CompareCmd]) -> Result<bool> {
+        let inner = self.inner.read();
+        for c in compares {
+            if !Self::eval_compare(&inner, self.cold.as_ref(), c)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Executes a read-only `Txn` directly under `inner.read()` without Raft write consensus.
@@ -2283,6 +2306,130 @@ impl MvccStore {
         Ok((cur_rev, out))
     }
 
+    /// Bounded revision-grouped historical event replay for `WatchHub` unsynced catch-up,
+    /// seamlessly scanning both cold spilled `rev_blocks` and hot `rev_events`.
+    ///
+    /// Caps both matched revision batches (`max_matching_revs`) and total inspected revisions
+    /// (`max_scan_revs`) so `inner.read()` stays short and never stalls the write hot path.
+    /// Returns `(scanned_through_rev, current_rev, batches)`.
+    pub fn events_batch(
+        &self,
+        start_rev: i64,
+        range: &KeyRange,
+        max_matching_revs: usize,
+        max_scan_revs: usize,
+    ) -> Result<EventsBatchResult> {
+        let inner = self.inner.read();
+        let cur_rev = self.current_rev.load(Ordering::Acquire);
+        let comp_rev = self.compacted_rev.load(Ordering::Acquire);
+        if start_rev < comp_rev {
+            return Err(MvccError::Compacted(comp_rev));
+        }
+        if start_rev > cur_rev {
+            return Ok((cur_rev.max(start_rev - 1), cur_rev, Vec::new()));
+        }
+
+        let max_batches = max_matching_revs.max(1);
+        let max_scan = max_scan_revs.max(1);
+        let mut batches: Vec<(i64, Vec<MvccEvent>)> = Vec::with_capacity(max_batches.min(64));
+        let mut scanned_revs = 0usize;
+        let mut last_scanned_rev = start_rev - 1;
+
+        let build_rev_events = |rev: i64, refs: &[RevEventRef]| -> Result<Vec<MvccEvent>> {
+            let mut rev_out = Vec::new();
+            for r in refs {
+                if !range.contains(&r.key) {
+                    continue;
+                }
+                let prev_kv = match inner.keys.get(&r.key) {
+                    Some(h) => match h.at_revision(rev - 1, self.cold.as_ref())? {
+                        Some(hv) => Some(hv.to_stored(&r.key, false, self.cold.as_ref())?),
+                        None => None,
+                    },
+                    None => None,
+                };
+                let kv = match r.kind {
+                    EventKind::Put => match inner.keys.get(&r.key) {
+                        Some(h) => match h.at_revision(rev, self.cold.as_ref())? {
+                            Some(hv) => hv.to_stored(&r.key, false, self.cold.as_ref())?,
+                            None => StoredKv {
+                                key: r.key.clone(),
+                                value: Bytes::new(),
+                                create_revision: rev,
+                                mod_revision: rev,
+                                version: 1,
+                                lease: 0,
+                            },
+                        },
+                        None => StoredKv {
+                            key: r.key.clone(),
+                            value: Bytes::new(),
+                            create_revision: rev,
+                            mod_revision: rev,
+                            version: 1,
+                            lease: 0,
+                        },
+                    },
+                    EventKind::Delete => StoredKv {
+                        key: r.key.clone(),
+                        value: Bytes::new(),
+                        create_revision: 0,
+                        mod_revision: rev,
+                        version: 0,
+                        lease: 0,
+                    },
+                };
+                rev_out.push(MvccEvent {
+                    kind: r.kind,
+                    kv,
+                    prev_kv,
+                });
+            }
+            Ok(rev_out)
+        };
+
+        // 1. Scan cold rev_blocks overlapping `>= start_rev`.
+        let bidx = inner.rev_blocks.partition_point(|b| b.max_rev < start_rev);
+        for blk in inner.rev_blocks.iter().skip(bidx) {
+            let raw = self
+                .cold
+                .read(blk.ptr)
+                .map_err(|e| MvccError::ColdStorage(e.to_string()))?;
+            let entries = decode_rev_block(&raw)?;
+            for (rev, refs) in entries {
+                if rev < start_rev {
+                    continue;
+                }
+                let evs = build_rev_events(rev, &refs)?;
+                last_scanned_rev = rev;
+                scanned_revs += 1;
+                if !evs.is_empty() {
+                    batches.push((rev, evs));
+                }
+                if batches.len() >= max_batches || scanned_revs >= max_scan {
+                    return Ok((last_scanned_rev, cur_rev, batches));
+                }
+            }
+        }
+
+        // 2. Scan hot rev_events tail.
+        let idx = inner.rev_events.partition_point(|(r, _)| *r < start_rev);
+        for (rev, refs) in inner.rev_events.iter().skip(idx) {
+            let evs = build_rev_events(*rev, refs)?;
+            last_scanned_rev = *rev;
+            scanned_revs += 1;
+            if !evs.is_empty() {
+                batches.push((*rev, evs));
+            }
+            if batches.len() >= max_batches || scanned_revs >= max_scan {
+                return Ok((last_scanned_rev, cur_rev, batches));
+            }
+        }
+
+        // Exhausted all recorded revisions up through `cur_rev`.
+        Ok((cur_rev.max(last_scanned_rev), cur_rev, batches))
+    }
+
     pub fn lease_info(&self, id: i64) -> Option<LeaseInfo> {
         let inner = self.inner.read();
         let l = inner.leases.get(&id)?;
@@ -2647,6 +2794,24 @@ impl MvccStore {
         kvs: &[StoredKv],
         leases: &[(i64, i64)],
     ) -> Result<(Bytes, u32)> {
+        Self::build_portable_snapshot_from_kvs_with_auth(
+            revision,
+            compact_revision,
+            kvs,
+            leases,
+            None,
+        )
+    }
+
+    /// Builds a self-contained portable `MVCP` snapshot payload with optional migrated RBAC
+    /// [`AuthState`] (users, roles, permissions, and signing key).
+    pub fn build_portable_snapshot_from_kvs_with_auth(
+        revision: i64,
+        compact_revision: i64,
+        kvs: &[StoredKv],
+        leases: &[(i64, i64)],
+        auth: Option<&AuthState>,
+    ) -> Result<(Bytes, u32)> {
         let snap_rev = revision.max(1);
         let comp_rev = compact_revision.clamp(0, snap_rev);
 
@@ -2723,6 +2888,11 @@ impl MvccStore {
         buf.put_slice(&keys_buf);
         encode_leases(&lease_vec, &mut buf);
         encode_alarms(&[], &mut buf);
+        if let Some(a) = auth {
+            if a.is_non_default() {
+                a.encode_snapshot(&mut buf);
+            }
+        }
         Ok((buf.freeze(), hasher.finalize()))
     }
 

@@ -2,7 +2,7 @@ x-kvox-build: &kvox-build
   build:
     context: ..
     dockerfile: Dockerfile
-  image: kvox:0.4.0
+  image: kvox:0.5.0
 
 services:
   kvox1:
@@ -84,6 +84,7 @@ services:
       - kvox3
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus-alerts.yml:/etc/prometheus/prometheus-alerts.yml:ro
     ports:
       - "9090:9090"
     networks:

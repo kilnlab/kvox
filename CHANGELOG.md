@@ -5,6 +5,33 @@ All notable changes to `kvox` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-11
+
+### Added
+- **Zero-Drop `synced`/`unsynced` `WatchHub` & $O(|k| + \log W + M)$ Indexing (`kvox-server/src/watch.rs`, `h2grpc.rs`, `grpc.rs`, `kvox-mvcc`)**:
+  - Eliminated silent `try_send` event dropping under slow consumers by implementing etcd's `synced` / `unsynced` state machine: full per-watcher queues atomically demote to `unsynced` at exact `next_rev` without blocking the write hot path; a background recovery loop replays missing revisions losslessly from `MvccStore` + `DiskColdLog` (`MvccStore::events_batch`) and seamlessly promotes back to `synced`.
+  - Enforced strict etcd v3 compaction cancellation (`canceled=true, compact_revision=<rev>`) whenever compaction overtakes a lagging `unsynced` watcher, allowing Kubernetes Informers to safely trigger Re-List without ever losing events silently.
+  - Added per-stream HTTP/2 Watch backpressure (`OwnedSemaphorePermit`, `WATCH_STREAM_MAX_INFLIGHT = 32`) in `h2grpc.rs` so slow TCP/HTTP2 clients backpressure cleanly into `unsynced` state instead of growing unbounded outbound buffers.
+  - Replaced $O(W)$ `range_watchers: Vec` linear scans with a compressed `PrefixRadixTrie` ($O(|k| + M)$ via zero-alloc `KeyRange::as_prefix()`) + AVL-balanced augmented `IntervalTree` ($O(\log W + M)$) + zero-allocation single-event `publish()` fast path — delivering **5.99x** higher write/delivery throughput and **3.78x** lower p99 latency under **5,000 active prefix watchers** at high write rates (and **+22.7%** even under strict Darwin `F_FULLFSYNC`), with 0 dropped and 0 out-of-order events.
+  - Added Prometheus metrics `kvox_watch_unsynced_watchers`, `kvox_watch_slow_recoveries_total`, `kvox_wal_fsync_duration_seconds_bucket` (10-bucket atomic histogram in `kvox-storage/src/wal.rs`), and `kvox_request_duration_seconds_bucket{op="range|put|txn"}`.
+- **Transparent Zero-Code CURP 1-RTT Accelerator (`kvox proxy`, `kvox-server/src/proxy.rs`)**:
+  - Added `kvox proxy` subcommand exposing 100% standard etcd v3 gRPC (plaintext and TLS/mTLS) plus `/health`, `/version`, `/metrics` so any unmodified `etcdctl`, Go `clientv3`, or `kube-apiserver` gains CURP 1-RTT WAN acceleration without changing a single line of client code.
+  - Maintains automatic `Curp.FetchCluster` topology discovery & leader-failover routing; transparently broadcasts `Put`, `DeleteRange`, and write `Txn`s via parallel CURP 1-RTT fast path (with atomic pre-apply speculative evaluation on `RaftDriver` and seamless `WaitSynced` fallback on key conflict or witness miss) and transparently forwards `Range`, `Watch`, `Lease`, `Maintenance`, `Cluster`, and `Auth` RPCs.
+  - Verified with **unmodified official Go `benchmark` and `etcdctl`** under 40ms WAN RTT (`scripts/test-proxy-wan.sh` / `make proxy-wan`): **2.11x** write QPS (`151.3` vs `71.8` QPS) and **-52.6%** avg latency (`52.5ms` vs `110.7ms`, `99.75%` CURP fast path).
+- **Enterprise mTLS Certificate CN Auto-Mapping to RBAC & Auth Migration (`tls.rs`, `h2grpc.rs`, `node.rs`, `auth.rs`, `migrate.rs`)**:
+  - Implemented pure-Rust zero-unsafe ASN.1 DER X.509 Subject `CommonName (CN)` extraction (`extract_cert_common_name`) bound to connection context on mTLS accept; when `--client-cert-auth` and Auth/RBAC are both enabled and no Bearer token is sent, requests automatically authenticate as the certificate `CN` user (zero hot-path overhead when Auth is disabled).
+  - Follower-to-leader forwarding preserves client mTLS CN identity securely by minting short-lived cluster-signed HMAC tokens (`AuthState::mint_cert_token`), ensuring identical RBAC enforcement on both leader and followers.
+  - Enhanced `kvoxutl migrate` with `--include-auth` (plus auto-detection when source `AuthStatus.enabled == true`) to migrate Users, Roles, and Permissions into `KSDB` snapshots or online targets with clear verification summaries.
+- **Zero-Friction Distribution, Production Helm Chart & Observability Suite**:
+  - Added `.github/workflows/release.yml` for automated `v*` tag releases: cross-compiled `linux-x86_64`, `linux-aarch64`, and `darwin-aarch64` `.tar.gz` archives + `SHA256SUMS.txt` on GitHub Releases and multi-arch `ghcr.io/spoonnotfound/kvox` (`runtime` & `distroless`) container images.
+  - Added production Kubernetes Helm Chart (`charts/kvox/`: 3-replica StatefulSet, Headless & Client Services, optional mTLS & cert-manager `Certificate` resources, `PodDisruptionBudget`, Prometheus `ServiceMonitor`, `RollingUpdate` strategy) and DNS-resolving `--peers` parsing (`ToSocketAddrs` fallback in `config.rs`).
+  - Added ready-to-import `deploy/grafana-dashboard.json` (18 panels covering QPS, p99/p999, WAL fsync latency, CURP 1-RTT hit rate, LeaseRead hit rate, cold/hot MVCC memory, Watch unsynced/fan-out, and TLS reloads) and `deploy/prometheus-alerts.yml` (9 production alert rules).
+  - Added `kvox-bench prefix-watch` and `kvox-bench watch-backpressure` commands plus Sections 17–19 of `scripts/test-etcdctl-compat.sh`.
+
+### Fixed
+- Replaced deprecated `AtomicU64::fetch_update` in `crates/kvox-storage/src/cold_log.rs` with a standard `compare_exchange_weak` CAS loop for clean zero-warning compilation across MSRV 1.85 through Rust 1.98+.
+- Upgraded `.github/workflows/ci.yml` to Node 24 compatible GitHub Actions (`actions/checkout@v7`, `docker/setup-buildx-action@v4`, `docker/build-push-action@v7`, `Swatinem/rust-cache@v2`), added `helm-lint` CI gate, and moved `macos-latest` to manual `workflow_dispatch` so private-repo macOS runner queuing timeouts never fail core Linux CI.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added

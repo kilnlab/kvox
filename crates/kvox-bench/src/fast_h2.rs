@@ -312,3 +312,205 @@ where
 
     Ok((hist, errors))
 }
+
+/// Runs an exact finite number of pipelined unary gRPC requests over ONE HTTP/2 connection
+/// until `next_req` returns `None` and all in-flight responses have drained.
+pub async fn run_pipelined_h2_conn_exact<F>(
+    addr: String,
+    headers: Arc<Vec<PreEncodedHeaders>>,
+    inflight_target: usize,
+    tls_connector: Option<Arc<TlsConnector>>,
+    next_req: F,
+) -> anyhow::Result<(Histogram<u64>, u64)>
+where
+    F: FnMut() -> Option<(usize, Bytes)>,
+{
+    let host_port = addr
+        .strip_prefix("http://")
+        .or_else(|| addr.strip_prefix("https://"))
+        .unwrap_or(&addr);
+    let tcp = TcpStream::connect(host_port).await?;
+    let _ = tcp.set_nodelay(true);
+
+    if let Some(connector) = tls_connector {
+        let host = host_port.split(':').next().unwrap_or("127.0.0.1");
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|e| anyhow::anyhow!("invalid TLS server name '{host}': {e}"))?;
+        let tls_stream = connector.connect(server_name, tcp).await?;
+        run_pipelined_h2_stream_exact(tls_stream, headers, inflight_target, next_req).await
+    } else {
+        run_pipelined_h2_stream_exact(tcp, headers, inflight_target, next_req).await
+    }
+}
+
+async fn run_pipelined_h2_stream_exact<S, F>(
+    mut tcp: S,
+    headers: Arc<Vec<PreEncodedHeaders>>,
+    inflight_target: usize,
+    mut next_req: F,
+) -> anyhow::Result<(Histogram<u64>, u64)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnMut() -> Option<(usize, Bytes)>,
+{
+    let mut read_buf = BytesMut::with_capacity(128 * 1024);
+    let mut write_buf = BytesMut::with_capacity(128 * 1024);
+
+    write_buf.put_slice(CLIENT_PREFACE);
+    write_frame_hdr(&mut write_buf, 18, FRAME_SETTINGS, 0, 0);
+    write_buf.put_u16(0x03);
+    write_buf.put_u32(4096);
+    write_buf.put_u16(0x04);
+    write_buf.put_u32(4 * 1024 * 1024);
+    write_buf.put_u16(0x05);
+    write_buf.put_u32(1024 * 1024);
+    write_frame_hdr(&mut write_buf, 4, FRAME_WINDOW_UPDATE, 0, 0);
+    write_buf.put_u32(16 * 1024 * 1024);
+
+    let mut next_stream_id: u32 = 1;
+    let mut inflight: Vec<(u32, Instant)> = Vec::with_capacity(inflight_target + 4);
+    let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+    let mut errors: u64 = 0;
+    let mut recv_unacked: u32 = 0;
+    let mut exhausted = false;
+
+    for _ in 0..inflight_target {
+        let Some((hidx, payload)) = next_req() else {
+            exhausted = true;
+            break;
+        };
+        let sid = next_stream_id;
+        next_stream_id = next_stream_id.wrapping_add(2);
+        let hblock = &headers[hidx].block;
+        write_frame_hdr(
+            &mut write_buf,
+            hblock.len(),
+            FRAME_HEADERS,
+            FLAG_END_HEADERS,
+            sid,
+        );
+        write_buf.put_slice(hblock);
+        write_frame_hdr(
+            &mut write_buf,
+            5 + payload.len(),
+            FRAME_DATA,
+            FLAG_END_STREAM,
+            sid,
+        );
+        write_buf.put_u8(0);
+        write_buf.put_u32(payload.len() as u32);
+        write_buf.put_slice(&payload);
+        inflight.push((sid, Instant::now()));
+    }
+    tcp.write_all(&write_buf).await?;
+    tcp.flush().await?;
+    write_buf.clear();
+
+    while !inflight.is_empty() {
+        let n = tcp.read_buf(&mut read_buf).await?;
+        if n == 0 {
+            break;
+        }
+        let mut completed_this_read = 0usize;
+        while read_buf.len() >= 9 {
+            let frame_len = ((read_buf[0] as usize) << 16)
+                | ((read_buf[1] as usize) << 8)
+                | (read_buf[2] as usize);
+            if read_buf.len() < 9 + frame_len {
+                break;
+            }
+            let ftype = read_buf[3];
+            let flags = read_buf[4];
+            let sid =
+                u32::from_be_bytes([read_buf[5] & 0x7f, read_buf[6], read_buf[7], read_buf[8]]);
+            read_buf.advance(9);
+            let payload = read_buf.split_to(frame_len);
+
+            match ftype {
+                FRAME_SETTINGS if (flags & FLAG_ACK) == 0 => {
+                    write_frame_hdr(&mut write_buf, 0, FRAME_SETTINGS, FLAG_ACK, 0);
+                }
+                FRAME_PING if (flags & FLAG_ACK) == 0 && payload.len() == 8 => {
+                    write_frame_hdr(&mut write_buf, 8, FRAME_PING, FLAG_ACK, 0);
+                    write_buf.put_slice(&payload);
+                }
+                FRAME_DATA => {
+                    recv_unacked = recv_unacked.saturating_add(frame_len as u32);
+                    if recv_unacked >= 2 * 1024 * 1024 {
+                        write_frame_hdr(&mut write_buf, 4, FRAME_WINDOW_UPDATE, 0, 0);
+                        write_buf.put_u32(recv_unacked);
+                        recv_unacked = 0;
+                    }
+                    if (flags & FLAG_END_STREAM) != 0 {
+                        if let Some(pos) = inflight.iter().position(|(id, _)| *id == sid) {
+                            let (_, t0) = inflight.swap_remove(pos);
+                            let _ =
+                                hist.record(t0.elapsed().as_micros().clamp(1, 60_000_000) as u64);
+                            completed_this_read += 1;
+                        }
+                    }
+                }
+                FRAME_HEADERS if (flags & FLAG_END_STREAM) != 0 => {
+                    if let Some(pos) = inflight.iter().position(|(id, _)| *id == sid) {
+                        let (_, t0) = inflight.swap_remove(pos);
+                        if payload.windows(12).any(|w| w == b"grpc-message") {
+                            errors += 1;
+                        } else {
+                            let _ =
+                                hist.record(t0.elapsed().as_micros().clamp(1, 60_000_000) as u64);
+                        }
+                        completed_this_read += 1;
+                    }
+                }
+                FRAME_RST_STREAM => {
+                    if let Some(pos) = inflight.iter().position(|(id, _)| *id == sid) {
+                        inflight.swap_remove(pos);
+                        errors += 1;
+                        completed_this_read += 1;
+                    }
+                }
+                FRAME_GOAWAY => return Ok((hist, errors)),
+                _ => {}
+            }
+        }
+
+        if completed_this_read > 0 && !exhausted {
+            while inflight.len() < inflight_target {
+                let Some((hidx, payload)) = next_req() else {
+                    exhausted = true;
+                    break;
+                };
+                let sid = next_stream_id;
+                next_stream_id = next_stream_id.wrapping_add(2);
+                let hblock = &headers[hidx].block;
+                write_frame_hdr(
+                    &mut write_buf,
+                    hblock.len(),
+                    FRAME_HEADERS,
+                    FLAG_END_HEADERS,
+                    sid,
+                );
+                write_buf.put_slice(hblock);
+                write_frame_hdr(
+                    &mut write_buf,
+                    5 + payload.len(),
+                    FRAME_DATA,
+                    FLAG_END_STREAM,
+                    sid,
+                );
+                write_buf.put_u8(0);
+                write_buf.put_u32(payload.len() as u32);
+                write_buf.put_slice(&payload);
+                inflight.push((sid, Instant::now()));
+            }
+        }
+
+        if !write_buf.is_empty() {
+            tcp.write_all(&write_buf).await?;
+            tcp.flush().await?;
+            write_buf.clear();
+        }
+    }
+
+    Ok((hist, errors))
+}

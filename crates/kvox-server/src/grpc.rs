@@ -1,6 +1,7 @@
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::Stream;
 use kvox_consensus::{ConsensusError, MemberInfo, ProposeId};
@@ -32,8 +33,13 @@ use tokio_stream::StreamExt;
 use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::node::{KvoxNode, NodeError};
-use crate::watch::{Watcher, FILTER_NO_DELETE, FILTER_NO_PUT};
+use crate::node::{AuthCreds, KvoxNode, NodeError};
+use crate::watch::{RegisterOutcome, Watcher, FILTER_NO_DELETE, FILTER_NO_PUT};
+
+/// Unforgeable tonic Request extension carrying the verified X.509 `CommonName (CN)`
+/// from an inbound mTLS client certificate (`--client-cert-auth`).
+#[derive(Clone, Debug)]
+pub struct PeerCertCn(pub Arc<str>);
 
 const MAX_GRPC_MSG_BYTES: usize = 64 * 1024 * 1024;
 pub const ETCD_COMPAT_VERSION: &str = "3.7.4";
@@ -192,22 +198,31 @@ impl GrpcService {
     }
 
     #[inline]
-    fn extract_token<T>(&self, req: &Request<T>) -> Option<String> {
+    fn extract_creds<T>(&self, req: &Request<T>) -> AuthCreds {
         if !self.node.is_auth_enabled() {
-            return None;
+            return AuthCreds::None;
         }
-        req.metadata()
+        if let Some(tok) = req
+            .metadata()
             .get("token")
             .or_else(|| req.metadata().get("authorization"))
             .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned)
+        {
+            return AuthCreds::Token(tok.to_owned());
+        }
+        if self.node.cfg.client_tls.client_cert_auth {
+            if let Some(PeerCertCn(cn)) = req.extensions().get::<PeerCertCn>() {
+                return AuthCreds::CertCn(cn.to_string());
+            }
+        }
+        AuthCreds::None
     }
 
     #[inline]
-    fn forward_req<T>(msg: T, token: Option<&str>) -> Request<T> {
+    fn forward_req<T>(&self, msg: T, creds: &AuthCreds) -> Request<T> {
         let mut r = Request::new(msg);
-        if let Some(tok) = token {
-            if let Ok(val) = MetadataValue::try_from(tok) {
+        if let Some(tok) = self.node.forward_token(creds) {
+            if let Ok(val) = MetadataValue::try_from(tok.as_str()) {
                 r.metadata_mut().insert("token", val);
             }
         }
@@ -335,11 +350,11 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::RangeRequest>,
     ) -> Result<Response<etcdserverpb::RangeResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         let req = request.into_inner();
         if self.node.is_auth_enabled() {
             self.node
-                .check_kv_permission(token.as_deref(), &req.key, &req.range_end, false)
+                .check_kv_permission(&token, &req.key, &req.range_end, false)
                 .map_err(Self::map_err)?;
         }
         let serializable = req.serializable;
@@ -349,7 +364,7 @@ impl Kv for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client.range(Self::forward_req(req, token.as_deref())).await;
+            let res = client.range(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -358,12 +373,17 @@ impl Kv for GrpcService {
             return res;
         }
 
+        let t0 = Instant::now();
         let cmd = RangeCmd::from_proto(req);
         let out = self
             .node
             .range(&cmd, serializable)
             .await
             .map_err(Self::map_err)?;
+        self.node
+            .metrics
+            .range_latency
+            .observe_ns(t0.elapsed().as_nanos() as u64);
         Ok(Response::new(self.convert_range(out, keys_only)))
     }
 
@@ -383,18 +403,18 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::PutRequest>,
     ) -> Result<Response<etcdserverpb::PutResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         let req = request.into_inner();
         if self.node.is_auth_enabled() {
             self.node
-                .check_kv_permission(token.as_deref(), &req.key, &[], true)
+                .check_kv_permission(&token, &req.key, &[], true)
                 .map_err(Self::map_err)?;
         }
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client.put(Self::forward_req(req, token.as_deref())).await;
+            let res = client.put(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -411,8 +431,13 @@ impl Kv for GrpcService {
             .metrics
             .kv_put_total
             .fetch_add(1, Ordering::Relaxed);
+        let t0 = Instant::now();
         let cmd = StateMachineCommand::Put(PutCmd::from_proto(req));
         let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        self.node
+            .metrics
+            .put_latency
+            .observe_ns(t0.elapsed().as_nanos() as u64);
         match res {
             CommandResult::Put(out) => Ok(Response::new(self.convert_put(out))),
             _ => Err(Status::internal("unexpected command result for Put")),
@@ -423,20 +448,18 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::DeleteRangeRequest>,
     ) -> Result<Response<etcdserverpb::DeleteRangeResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         let req = request.into_inner();
         if self.node.is_auth_enabled() {
             self.node
-                .check_kv_permission(token.as_deref(), &req.key, &req.range_end, true)
+                .check_kv_permission(&token, &req.key, &req.range_end, true)
                 .map_err(Self::map_err)?;
         }
         if !self.node.is_leader() {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client
-                .delete_range(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.delete_range(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -462,20 +485,20 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::TxnRequest>,
     ) -> Result<Response<etcdserverpb::TxnResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         let req = request.into_inner();
         let auth_enabled = self.node.is_auth_enabled();
         if !self.node.is_leader() {
             if auth_enabled {
                 let txn_check = TxnCmd::from_proto(req.clone());
                 self.node
-                    .check_txn_permission(token.as_deref(), &txn_check)
+                    .check_txn_permission(&token, &txn_check)
                     .map_err(Self::map_err)?;
             }
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client.txn(Self::forward_req(req, token.as_deref())).await;
+            let res = client.txn(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -490,7 +513,7 @@ impl Kv for GrpcService {
         let txn_cmd = TxnCmd::from_proto(req);
         if auth_enabled {
             self.node
-                .check_txn_permission(token.as_deref(), &txn_cmd)
+                .check_txn_permission(&token, &txn_cmd)
                 .map_err(Self::map_err)?;
         }
         if txn_cmd.is_readonly() {
@@ -508,8 +531,13 @@ impl Kv for GrpcService {
                 .await
                 .map_err(Self::map_err)?;
         }
+        let t0 = Instant::now();
         let cmd = StateMachineCommand::Txn(txn_cmd);
         let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
+        self.node
+            .metrics
+            .txn_latency
+            .observe_ns(t0.elapsed().as_nanos() as u64);
         match res {
             CommandResult::Txn(out) => Ok(Response::new(self.convert_txn(out))),
             _ => Err(Status::internal("unexpected command result for Txn")),
@@ -520,10 +548,10 @@ impl Kv for GrpcService {
         &self,
         request: Request<etcdserverpb::CompactionRequest>,
     ) -> Result<Response<etcdserverpb::CompactionResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -531,9 +559,7 @@ impl Kv for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_kv_client(ch);
-            let res = client
-                .compact(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.compact(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -601,132 +627,77 @@ impl Watch for GrpcService {
                             }
                         }
 
-                        // Check compaction before registering if start_revision > 0.
-                        let comp_rev = svc.node.mvcc.compacted_revision();
-                        if create.start_revision > 0 && create.start_revision < comp_rev {
-                            let cur_rev = svc.node.mvcc.current_revision();
-                            let watch_id = svc.node.watch_hub.alloc_watch_id(create.watch_id);
-                            let _ = out_tx
-                                .send(Ok(etcdserverpb::WatchResponse {
-                                    header: Some(svc.header(cur_rev)),
-                                    watch_id,
-                                    created: true,
-                                    canceled: false,
-                                    compact_revision: 0,
-                                    cancel_reason: String::new(),
-                                    fragment: false,
-                                    events: Vec::new(),
-                                }))
-                                .await;
-                            let _ = out_tx
-                                .send(Ok(etcdserverpb::WatchResponse {
-                                    header: Some(svc.header(cur_rev)),
-                                    watch_id,
-                                    created: false,
-                                    canceled: true,
-                                    compact_revision: comp_rev,
-                                    cancel_reason: "mvcc: required revision has been compacted"
-                                        .into(),
-                                    fragment: false,
-                                    events: Vec::new(),
-                                }))
-                                .await;
-                            continue;
-                        }
-
-                        // Register watcher FIRST so no live event is missed during replay handoff!
-                        let (w_tx, mut w_rx) = mpsc::channel::<etcdserverpb::WatchResponse>(1024);
-                        let watcher = svc.node.watch_hub.register(
+                        let (w_tx, mut w_rx) = mpsc::channel::<etcdserverpb::WatchResponse>(
+                            svc.node.watch_hub.channel_capacity(),
+                        );
+                        match svc.node.watch_hub.register_with_mvcc(
+                            &svc.node.mvcc,
                             create.watch_id,
-                            range.clone(),
+                            range,
+                            create.start_revision,
                             filters,
                             create.prev_kv,
                             create.progress_notify,
                             w_tx,
-                        );
-                        let watch_id = watcher.watch_id;
-
-                        // Query historical events if `start_revision > 0`.
-                        let replay = if create.start_revision > 0 {
-                            match svc.node.mvcc.events_since(create.start_revision, &range) {
-                                Ok((rev, evs)) => Ok((rev, evs)),
-                                Err(MvccError::Compacted(crev)) => Err(crev),
-                                Err(_) => Ok((svc.node.mvcc.current_revision(), Vec::new())),
-                            }
-                        } else {
-                            Ok((svc.node.mvcc.current_revision(), Vec::new()))
-                        };
-
-                        match replay {
-                            Err(crev) => {
-                                svc.node.watch_hub.unregister(&watcher);
-                                let cur_rev = svc.node.mvcc.current_revision();
+                        ) {
+                            RegisterOutcome::Compacted {
+                                watch_id,
+                                current_rev,
+                                compact_rev,
+                            } => {
                                 let _ = out_tx
                                     .send(Ok(etcdserverpb::WatchResponse {
-                                        header: Some(svc.header(cur_rev)),
+                                        header: Some(svc.header(current_rev)),
                                         watch_id,
-                                        created: false,
+                                        created: true,
+                                        ..Default::default()
+                                    }))
+                                    .await;
+                                let _ = out_tx
+                                    .send(Ok(etcdserverpb::WatchResponse {
+                                        header: Some(svc.header(current_rev)),
+                                        watch_id,
                                         canceled: true,
-                                        compact_revision: crev,
-                                        cancel_reason: "required revision has been compacted"
+                                        compact_revision: compact_rev,
+                                        cancel_reason: "mvcc: required revision has been compacted"
                                             .into(),
-                                        fragment: false,
-                                        events: Vec::new(),
+                                        ..Default::default()
                                     }))
                                     .await;
                                 continue;
                             }
-                            Ok((replay_rev, hist_events)) => {
-                                // Send created confirmation first.
+                            RegisterOutcome::Registered {
+                                watcher,
+                                created_rev,
+                            } => {
+                                let watch_id = watcher.watch_id;
                                 let _ = out_tx
                                     .send(Ok(etcdserverpb::WatchResponse {
-                                        header: Some(svc.header(replay_rev)),
+                                        header: Some(svc.header(created_rev)),
                                         watch_id,
                                         created: true,
-                                        canceled: false,
-                                        compact_revision: 0,
-                                        cancel_reason: String::new(),
-                                        fragment: false,
-                                        events: Vec::new(),
+                                        ..Default::default()
                                     }))
                                     .await;
 
-                                // Filter and send historical events.
-                                let proto_hist: Vec<kvox_proto::mvccpb::Event> = hist_events
-                                    .iter()
-                                    .filter(|ev| match ev.kind {
-                                        kvox_mvcc::EventKind::Put => (filters & FILTER_NO_PUT) == 0,
-                                        kvox_mvcc::EventKind::Delete => {
-                                            (filters & FILTER_NO_DELETE) == 0
-                                        }
-                                    })
-                                    .map(|ev| ev.to_proto(create.prev_kv))
-                                    .collect();
-                                if !proto_hist.is_empty() {
-                                    let _ = out_tx
-                                        .send(Ok(etcdserverpb::WatchResponse {
-                                            header: Some(svc.header(replay_rev)),
-                                            watch_id,
-                                            created: false,
-                                            canceled: false,
-                                            compact_revision: 0,
-                                            cancel_reason: String::new(),
-                                            fragment: false,
-                                            events: proto_hist,
-                                        }))
-                                        .await;
-                                }
-
-                                // Forward live events strictly > max(replay_rev, start_rev - 1).
                                 let fwd_out = out_tx.clone();
+                                let fwd_hub = Arc::clone(&svc.node.watch_hub);
+                                let fwd_watcher = Arc::clone(&watcher);
                                 let start_floor = if create.start_revision > 0 {
-                                    replay_rev.max(create.start_revision - 1)
+                                    create.start_revision - 1
                                 } else {
-                                    replay_rev
+                                    created_rev
                                 };
                                 let handle = tokio::spawn(async move {
                                     let mut last_rev = start_floor;
                                     while let Some(resp) = w_rx.recv().await {
+                                        if fwd_watcher.is_unsynced() {
+                                            fwd_hub.notify_unsynced();
+                                        }
+                                        if resp.canceled {
+                                            let _ = fwd_out.send(Ok(resp)).await;
+                                            break;
+                                        }
                                         let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
                                         if ev_rev <= last_rev {
                                             continue;
@@ -799,19 +770,17 @@ impl Lease for GrpcService {
         &self,
         request: Request<etcdserverpb::LeaseGrantRequest>,
     ) -> Result<Response<etcdserverpb::LeaseGrantResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_authenticated(token.as_deref())
+                .check_authenticated(&token)
                 .map_err(Self::map_err)?;
         }
         let mut req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_lease_client(ch);
-            return client
-                .lease_grant(Self::forward_req(req, token.as_deref()))
-                .await;
+            return client.lease_grant(self.forward_req(req, &token)).await;
         }
         self.node
             .enforce_write_quota(64)
@@ -840,19 +809,17 @@ impl Lease for GrpcService {
         &self,
         request: Request<etcdserverpb::LeaseRevokeRequest>,
     ) -> Result<Response<etcdserverpb::LeaseRevokeResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_authenticated(token.as_deref())
+                .check_authenticated(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_lease_client(ch);
-            return client
-                .lease_revoke(Self::forward_req(req, token.as_deref()))
-                .await;
+            return client.lease_revoke(self.forward_req(req, &token)).await;
         }
         let cmd = StateMachineCommand::LeaseRevoke { id: req.id };
         let res = self.node.propose(cmd).await.map_err(Self::map_err)?;
@@ -916,10 +883,10 @@ impl Lease for GrpcService {
         &self,
         request: Request<etcdserverpb::LeaseTimeToLiveRequest>,
     ) -> Result<Response<etcdserverpb::LeaseTimeToLiveResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_authenticated(token.as_deref())
+                .check_authenticated(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -927,7 +894,7 @@ impl Lease for GrpcService {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_lease_client(ch);
             return client
-                .lease_time_to_live(Self::forward_req(req, token.as_deref()))
+                .lease_time_to_live(self.forward_req(req, &token))
                 .await;
         }
         let cur_rev = self.node.mvcc.current_revision();
@@ -984,10 +951,10 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::AlarmRequest>,
     ) -> Result<Response<etcdserverpb::AlarmResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1019,7 +986,7 @@ impl Maintenance for GrpcService {
         if !self.node.is_leader() {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_maint_client(ch);
-            return client.alarm(Self::forward_req(req, token.as_deref())).await;
+            return client.alarm(self.forward_req(req, &token)).await;
         }
 
         let member_id = if req.member_id == 0 && action == AlarmAction::Activate {
@@ -1092,10 +1059,10 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::DefragmentRequest>,
     ) -> Result<Response<etcdserverpb::DefragmentResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let _ = self.node.defragment().await.map_err(Self::map_err)?;
@@ -1109,10 +1076,10 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::HashRequest>,
     ) -> Result<Response<etcdserverpb::HashResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let (h, rev, _) = self
@@ -1130,10 +1097,10 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::HashKvRequest>,
     ) -> Result<Response<etcdserverpb::HashKvResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1154,10 +1121,10 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::SnapshotRequest>,
     ) -> Result<Response<Self::SnapshotStream>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let node = Arc::clone(&self.node);
@@ -1198,10 +1165,10 @@ impl Maintenance for GrpcService {
         &self,
         request: Request<etcdserverpb::MoveLeaderRequest>,
     ) -> Result<Response<etcdserverpb::MoveLeaderResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1232,10 +1199,10 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberAddRequest>,
     ) -> Result<Response<etcdserverpb::MemberAddResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1243,9 +1210,7 @@ impl Cluster for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_cluster_client(ch);
-            let res = client
-                .member_add(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.member_add(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1270,10 +1235,10 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberRemoveRequest>,
     ) -> Result<Response<etcdserverpb::MemberRemoveResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1281,9 +1246,7 @@ impl Cluster for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_cluster_client(ch);
-            let res = client
-                .member_remove(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.member_remove(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1307,10 +1270,10 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberUpdateRequest>,
     ) -> Result<Response<etcdserverpb::MemberUpdateResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1318,9 +1281,7 @@ impl Cluster for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_cluster_client(ch);
-            let res = client
-                .member_update(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.member_update(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1380,10 +1341,10 @@ impl Cluster for GrpcService {
         &self,
         request: Request<etcdserverpb::MemberPromoteRequest>,
     ) -> Result<Response<etcdserverpb::MemberPromoteResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1391,9 +1352,7 @@ impl Cluster for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_cluster_client(ch);
-            let res = client
-                .member_promote(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.member_promote(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1420,10 +1379,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthEnableRequest>,
     ) -> Result<Response<etcdserverpb::AuthEnableResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1431,9 +1390,7 @@ impl Auth for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
-            let res = client
-                .auth_enable(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.auth_enable(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1458,10 +1415,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthDisableRequest>,
     ) -> Result<Response<etcdserverpb::AuthDisableResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1469,9 +1426,7 @@ impl Auth for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
-            let res = client
-                .auth_disable(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.auth_disable(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1524,10 +1479,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthUserAddRequest>,
     ) -> Result<Response<etcdserverpb::AuthUserAddResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1535,9 +1490,7 @@ impl Auth for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
-            let res = client
-                .user_add(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.user_add(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1572,13 +1525,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthUserGetRequest>,
     ) -> Result<Response<etcdserverpb::AuthUserGetResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         let req = request.into_inner();
         if self.node.is_auth_enabled() {
-            let id = self
-                .node
-                .verify_auth_token(token.as_deref())
-                .map_err(Self::map_err)?;
+            let id = self.node.verify_auth(&token).map_err(Self::map_err)?;
             if !id.is_root && id.username != req.name {
                 return Err(Status::permission_denied("etcdserver: permission denied"));
             }
@@ -1599,10 +1549,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthUserListRequest>,
     ) -> Result<Response<etcdserverpb::AuthUserListResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let users = self.node.mvcc.auth_user_list();
@@ -1617,10 +1567,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthUserDeleteRequest>,
     ) -> Result<Response<etcdserverpb::AuthUserDeleteResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1628,9 +1578,7 @@ impl Auth for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
-            let res = client
-                .user_delete(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.user_delete(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1653,13 +1601,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthUserChangePasswordRequest>,
     ) -> Result<Response<etcdserverpb::AuthUserChangePasswordResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         let req = request.into_inner();
         if self.node.is_auth_enabled() {
-            let id = self
-                .node
-                .verify_auth_token(token.as_deref())
-                .map_err(Self::map_err)?;
+            let id = self.node.verify_auth(&token).map_err(Self::map_err)?;
             if !id.is_root && id.username != req.name {
                 return Err(Status::permission_denied("etcdserver: permission denied"));
             }
@@ -1669,7 +1614,7 @@ impl Auth for GrpcService {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
             let res = client
-                .user_change_password(Self::forward_req(req, token.as_deref()))
+                .user_change_password(self.forward_req(req, &token))
                 .await;
             if res.is_err() {
                 if let Some(id) = lid {
@@ -1704,10 +1649,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthUserGrantRoleRequest>,
     ) -> Result<Response<etcdserverpb::AuthUserGrantRoleResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1715,9 +1660,7 @@ impl Auth for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
-            let res = client
-                .user_grant_role(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.user_grant_role(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1743,10 +1686,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthUserRevokeRoleRequest>,
     ) -> Result<Response<etcdserverpb::AuthUserRevokeRoleResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1754,9 +1697,7 @@ impl Auth for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
-            let res = client
-                .user_revoke_role(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.user_revoke_role(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1782,10 +1723,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthRoleAddRequest>,
     ) -> Result<Response<etcdserverpb::AuthRoleAddResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1793,9 +1734,7 @@ impl Auth for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
-            let res = client
-                .role_add(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.role_add(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1818,13 +1757,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthRoleGetRequest>,
     ) -> Result<Response<etcdserverpb::AuthRoleGetResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         let req = request.into_inner();
         if self.node.is_auth_enabled() {
-            let id = self
-                .node
-                .verify_auth_token(token.as_deref())
-                .map_err(Self::map_err)?;
+            let id = self.node.verify_auth(&token).map_err(Self::map_err)?;
             if !id.is_root {
                 let user_roles = self
                     .node
@@ -1860,10 +1796,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthRoleListRequest>,
     ) -> Result<Response<etcdserverpb::AuthRoleListResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let roles = self.node.mvcc.auth_role_list();
@@ -1878,10 +1814,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthRoleDeleteRequest>,
     ) -> Result<Response<etcdserverpb::AuthRoleDeleteResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1889,9 +1825,7 @@ impl Auth for GrpcService {
             let lid = self.node.leader_id();
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
-            let res = client
-                .role_delete(Self::forward_req(req, token.as_deref()))
-                .await;
+            let res = client.role_delete(self.forward_req(req, &token)).await;
             if res.is_err() {
                 if let Some(id) = lid {
                     self.node.evict_peer_channel(id);
@@ -1914,10 +1848,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthRoleGrantPermissionRequest>,
     ) -> Result<Response<etcdserverpb::AuthRoleGrantPermissionResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1926,7 +1860,7 @@ impl Auth for GrpcService {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
             let res = client
-                .role_grant_permission(Self::forward_req(req, token.as_deref()))
+                .role_grant_permission(self.forward_req(req, &token))
                 .await;
             if res.is_err() {
                 if let Some(id) = lid {
@@ -1964,10 +1898,10 @@ impl Auth for GrpcService {
         &self,
         request: Request<etcdserverpb::AuthRoleRevokePermissionRequest>,
     ) -> Result<Response<etcdserverpb::AuthRoleRevokePermissionResponse>, Status> {
-        let token = self.extract_token(&request);
+        let token = self.extract_creds(&request);
         if self.node.is_auth_enabled() {
             self.node
-                .check_root_permission(token.as_deref())
+                .check_root_permission(&token)
                 .map_err(Self::map_err)?;
         }
         let req = request.into_inner();
@@ -1976,7 +1910,7 @@ impl Auth for GrpcService {
             let ch = self.node.leader_channel().await.map_err(Self::map_err)?;
             let mut client = Self::forward_auth_client(ch);
             let res = client
-                .role_revoke_permission(Self::forward_req(req, token.as_deref()))
+                .role_revoke_permission(self.forward_req(req, &token))
                 .await;
             if res.is_err() {
                 if let Some(id) = lid {
@@ -2009,38 +1943,83 @@ impl Curp for GrpcService {
         &self,
         request: Request<curppb::CurpProposeRequest>,
     ) -> Result<Response<curppb::CurpProposeResponse>, Status> {
+        let token = self.extract_creds(&request);
         let req = request.into_inner();
         let pid = ProposeId {
             client_id: req.client_id,
             seq_num: req.seq_num,
         };
+        let auth_enabled = self.node.is_auth_enabled();
         let cmd = match req.cmd {
             Some(curppb::curp_propose_request::Cmd::Put(p)) => {
+                if p.key.is_empty() {
+                    return Err(Self::map_err(NodeError::Mvcc(MvccError::EmptyKey)));
+                }
+                if auth_enabled {
+                    self.node
+                        .check_kv_permission(&token, &p.key, &[], true)
+                        .map_err(Self::map_err)?;
+                }
+                if self.node.is_leader() {
+                    let est = 256 + p.key.len() + p.value.len();
+                    self.node
+                        .enforce_write_quota(est)
+                        .await
+                        .map_err(Self::map_err)?;
+                }
                 StateMachineCommand::Put(PutCmd::from_proto(p))
             }
             Some(curppb::curp_propose_request::Cmd::DeleteRange(d)) => {
+                if d.key.is_empty() {
+                    return Err(Self::map_err(NodeError::Mvcc(MvccError::EmptyKey)));
+                }
+                if auth_enabled {
+                    self.node
+                        .check_kv_permission(&token, &d.key, &d.range_end, true)
+                        .map_err(Self::map_err)?;
+                }
                 StateMachineCommand::DeleteRange(DeleteRangeCmd::from_proto(d))
             }
             Some(curppb::curp_propose_request::Cmd::Txn(t)) => {
-                StateMachineCommand::Txn(TxnCmd::from_proto(t))
+                let txn_cmd = TxnCmd::from_proto(t);
+                if auth_enabled {
+                    self.node
+                        .check_txn_permission(&token, &txn_cmd)
+                        .map_err(Self::map_err)?;
+                }
+                if self.node.is_leader() {
+                    let est = txn_cmd.estimated_write_bytes();
+                    if est > 0 {
+                        self.node
+                            .enforce_write_quota(est)
+                            .await
+                            .map_err(Self::map_err)?;
+                    }
+                }
+                StateMachineCommand::Txn(txn_cmd)
             }
             None => return Err(Status::invalid_argument("missing command in CurpPropose")),
         };
 
-        let is_put = matches!(cmd, StateMachineCommand::Put(_));
         let reply = self
             .node
             .curp_propose(pid, cmd)
             .await
             .map_err(Self::map_err)?;
 
-        let result = if reply.is_leader && reply.fast_ok && is_put {
-            Some(curppb::curp_propose_response::Result::Put(
-                etcdserverpb::PutResponse {
-                    header: Some(self.header(reply.revision + 1)),
-                    prev_kv: None,
-                },
-            ))
+        let result = if reply.is_leader && reply.fast_ok {
+            match reply.spec_result {
+                Some(CommandResult::Put(out)) => Some(curppb::curp_propose_response::Result::Put(
+                    self.convert_put(out),
+                )),
+                Some(CommandResult::DeleteRange(out)) => Some(
+                    curppb::curp_propose_response::Result::DeleteRange(self.convert_delete(out)),
+                ),
+                Some(CommandResult::Txn(out)) => Some(curppb::curp_propose_response::Result::Txn(
+                    self.convert_txn(out),
+                )),
+                _ => None,
+            }
         } else {
             None
         };

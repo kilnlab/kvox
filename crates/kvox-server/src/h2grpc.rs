@@ -18,9 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use kvox_mvcc::{
-    CommandResult, KeyRange, MvccError, PutCmd, StateMachineCommand, StoredKv, TxnCmd,
-};
+use kvox_mvcc::{CommandResult, KeyRange, PutCmd, StateMachineCommand, StoredKv, TxnCmd};
 use kvox_proto::curppb::curp_server::Curp;
 use kvox_proto::etcdserverpb;
 use kvox_proto::etcdserverpb::auth_server::Auth;
@@ -33,42 +31,43 @@ use prost::Message;
 use rustc_hash::FxHashMap;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch as tokio_watch};
+use tokio::sync::{mpsc, watch as tokio_watch, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::StreamExt;
 use tonic::metadata::MetadataValue;
 use tonic::{Request, Status};
 
-use crate::grpc::{map_node_err, GrpcService, ETCD_COMPAT_VERSION};
+use crate::grpc::{map_node_err, GrpcService, PeerCertCn, ETCD_COMPAT_VERSION};
 use crate::hpack::{
     encode_grpc_error_headers, HpackDecoder, RpcMethod, GRPC_OK_TRAILERS, GRPC_RESP_HEADERS,
     HTTP_503_JSON_HEADERS, HTTP_JSON_RESP_HEADERS,
 };
-use crate::node::KvoxNode;
-use crate::tls::ReloadableTlsAcceptor;
-use crate::watch::{Watcher, FILTER_NO_DELETE, FILTER_NO_PUT};
+use crate::node::{AuthCreds, KvoxNode};
+use crate::tls::{extract_cert_common_name, ReloadableTlsAcceptor};
+use crate::watch::{RegisterOutcome, Watcher, FILTER_NO_DELETE, FILTER_NO_PUT};
 
-const CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub(crate) const CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-const FRAME_DATA: u8 = 0x00;
-const FRAME_HEADERS: u8 = 0x01;
-const FRAME_PRIORITY: u8 = 0x02;
-const FRAME_RST_STREAM: u8 = 0x03;
-const FRAME_SETTINGS: u8 = 0x04;
-const FRAME_PING: u8 = 0x06;
-const FRAME_GOAWAY: u8 = 0x07;
-const FRAME_WINDOW_UPDATE: u8 = 0x08;
-const FRAME_CONTINUATION: u8 = 0x09;
+pub(crate) const FRAME_DATA: u8 = 0x00;
+pub(crate) const FRAME_HEADERS: u8 = 0x01;
+pub(crate) const FRAME_PRIORITY: u8 = 0x02;
+pub(crate) const FRAME_RST_STREAM: u8 = 0x03;
+pub(crate) const FRAME_SETTINGS: u8 = 0x04;
+pub(crate) const FRAME_PING: u8 = 0x06;
+pub(crate) const FRAME_GOAWAY: u8 = 0x07;
+pub(crate) const FRAME_WINDOW_UPDATE: u8 = 0x08;
+pub(crate) const FRAME_CONTINUATION: u8 = 0x09;
 
-const FLAG_END_STREAM: u8 = 0x01;
-const FLAG_ACK: u8 = 0x01;
-const FLAG_END_HEADERS: u8 = 0x04;
+pub(crate) const FLAG_END_STREAM: u8 = 0x01;
+pub(crate) const FLAG_ACK: u8 = 0x01;
+pub(crate) const FLAG_END_HEADERS: u8 = 0x04;
 const FLAG_PADDED: u8 = 0x08;
 const FLAG_PRIORITY: u8 = 0x20;
 
 const INITIAL_RECV_WINDOW: u32 = 16 * 1024 * 1024; // 16 MiB per stream (supports >4MiB K8s objects!)
-const CONN_WINDOW_INC: u32 = 32 * 1024 * 1024; // 32 MiB connection window
+pub(crate) const CONN_WINDOW_INC: u32 = 32 * 1024 * 1024; // 32 MiB connection window
 const WATCH_FRAGMENT_BYTES: usize = 1_500_000; // Split large watch responses when `fragment = true`
-const MAX_FORWARD_MSG_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const WATCH_STREAM_MAX_INFLIGHT: usize = 32; // Bounded per-stream H2 flow-control backpressure
+pub(crate) const MAX_FORWARD_MSG_BYTES: usize = 64 * 1024 * 1024;
 
 /// Serves gRPC over HTTP/2 (plus HTTP/1.1 `/health`, `/version`, `/metrics`) on `listen_addr`,
 /// optionally wrapped in hot-reloadable pure-Rust `rustls` TLS / mTLS with ALPN `["h2", "http/1.1"]`.
@@ -105,7 +104,22 @@ pub async fn serve_h2_grpc(
                     if let Some(acceptor) = acc {
                         match acceptor.accept(stream).await {
                             Ok(tls_stream) => {
-                                if let Err(e) = handle_connection(tls_stream, n, s, sd).await {
+                                // Extract verified X.509 client cert CN once per mTLS connection.
+                                let peer_cn: Option<Arc<str>> = if n.cfg.client_tls.client_cert_auth
+                                {
+                                    tls_stream
+                                        .get_ref()
+                                        .1
+                                        .peer_certificates()
+                                        .and_then(|certs| certs.first())
+                                        .and_then(|leaf| extract_cert_common_name(leaf.as_ref()))
+                                        .map(Arc::from)
+                                } else {
+                                    None
+                                };
+                                if let Err(e) =
+                                    handle_connection(tls_stream, peer_cn, n, s, sd).await
+                                {
                                     tracing::debug!(%remote, error = %e, "h2 TLS client connection ended");
                                 }
                             }
@@ -113,7 +127,7 @@ pub async fn serve_h2_grpc(
                                 tracing::debug!(%remote, error = %e, "client TLS/mTLS handshake failed");
                             }
                         }
-                    } else if let Err(e) = handle_connection(stream, n, s, sd).await {
+                    } else if let Err(e) = handle_connection(stream, None, n, s, sd).await {
                         tracing::debug!(%remote, error = %e, "h2 client connection ended");
                     }
                 });
@@ -123,7 +137,7 @@ pub async fn serve_h2_grpc(
     Ok(())
 }
 
-enum ConnOut {
+pub(crate) enum ConnOut {
     UnaryOk {
         stream_id: u32,
         proto_bytes: Bytes,
@@ -139,6 +153,7 @@ enum ConnOut {
     StreamData {
         stream_id: u32,
         proto_bytes: Bytes,
+        permit: Option<OwnedSemaphorePermit>,
     },
     StreamEnd {
         stream_id: u32,
@@ -164,6 +179,8 @@ struct PendingOutItem {
     remaining: Bytes,
     /// Optional trailing HEADERS (`END_STREAM`) to emit once `remaining` drains completely.
     trailers: Option<(u32, String)>,
+    /// Optional stream backpressure permit released only after bytes are flushed to TCP.
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 /// RFC 7540 outbound connection & per-stream flow-control tracker.
@@ -171,16 +188,16 @@ struct PendingOutItem {
 /// Zero-overhead fast path for normal small responses: checks 3 integers and writes directly.
 /// For large (>64 KiB / multi-MiB) responses, chunks DATA frames respecting both peer
 /// `MAX_FRAME_SIZE` and peer flow-control windows, queuing remainders until `WINDOW_UPDATE`.
-struct H2FlowState {
+pub(crate) struct H2FlowState {
     peer_conn_window: i64,
     peer_initial_stream_window: i64,
-    peer_max_frame_size: usize,
+    pub(crate) peer_max_frame_size: usize,
     stream_windows: FxHashMap<u32, i64>,
     pending: VecDeque<PendingOutItem>,
 }
 
 impl H2FlowState {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             peer_conn_window: 65_535,
             peer_initial_stream_window: 65_535,
@@ -222,7 +239,7 @@ impl H2FlowState {
         }
     }
 
-    fn on_peer_initial_window(&mut self, new_init: i64) {
+    pub(crate) fn on_peer_initial_window(&mut self, new_init: i64) {
         let delta = new_init - self.peer_initial_stream_window;
         self.peer_initial_stream_window = new_init;
         for w in self.stream_windows.values_mut() {
@@ -230,7 +247,7 @@ impl H2FlowState {
         }
     }
 
-    fn on_window_update(&mut self, stream_id: u32, inc: u32) {
+    pub(crate) fn on_window_update(&mut self, stream_id: u32, inc: u32) {
         if stream_id == 0 {
             self.peer_conn_window = self.peer_conn_window.saturating_add(inc as i64);
         } else {
@@ -242,9 +259,14 @@ impl H2FlowState {
         }
     }
 
-    fn on_stream_reset(&mut self, stream_id: u32) {
+    pub(crate) fn on_stream_reset(&mut self, stream_id: u32) {
         self.stream_windows.remove(&stream_id);
         self.pending.retain(|p| p.stream_id != stream_id);
+    }
+
+    #[inline]
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     fn send_grpc_payload(
@@ -252,6 +274,7 @@ impl H2FlowState {
         stream_id: u32,
         proto_bytes: &[u8],
         trailers: Option<(u32, String)>,
+        permit: Option<OwnedSemaphorePermit>,
         dst: &mut BytesMut,
     ) {
         let total = 5 + proto_bytes.len();
@@ -272,10 +295,13 @@ impl H2FlowState {
                     .or_insert(self.peer_initial_stream_window);
                 *sw -= total as i64;
             }
+            drop(permit);
             return;
         }
 
         // Slow/large path: build gRPC-framed Bytes and queue into flow-controlled sender.
+        // Hold `permit` until the peer sends WINDOW_UPDATE and bytes flush to TCP so slow
+        // Watch clients propagate backpressure into `WatchHub`'s synced/unsynced machine!
         let mut framed = BytesMut::with_capacity(total);
         framed.put_u8(0);
         framed.put_u32(proto_bytes.len() as u32);
@@ -284,6 +310,7 @@ impl H2FlowState {
             stream_id,
             remaining: framed.freeze(),
             trailers,
+            _permit: permit,
         });
         self.flush_pending(dst);
     }
@@ -294,6 +321,7 @@ impl H2FlowState {
                 stream_id,
                 remaining: Bytes::new(),
                 trailers: Some((code, message)),
+                _permit: None,
             });
             self.flush_pending(dst);
         } else {
@@ -303,7 +331,7 @@ impl H2FlowState {
     }
 
     #[inline]
-    fn has_sendable_pending(&self) -> bool {
+    pub(crate) fn has_sendable_pending(&self) -> bool {
         if self.pending.is_empty() {
             return false;
         }
@@ -314,7 +342,7 @@ impl H2FlowState {
     }
 
     /// Emits as many queued DATA chunks & trailing HEADERS as current flow-control windows allow.
-    fn flush_pending(&mut self, dst: &mut BytesMut) {
+    pub(crate) fn flush_pending(&mut self, dst: &mut BytesMut) {
         let mut rotated = VecDeque::with_capacity(self.pending.len());
         while let Some(mut item) = self.pending.pop_front() {
             while !item.remaining.is_empty() {
@@ -365,7 +393,7 @@ impl H2FlowState {
     }
 }
 
-async fn flush_write_buf<S: AsyncWrite + Unpin>(
+pub(crate) async fn flush_write_buf<S: AsyncWrite + Unpin>(
     tcp: &mut S,
     write_buf: &mut BytesMut,
     flow: &mut H2FlowState,
@@ -455,6 +483,7 @@ async fn handle_http1_request<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut tcp: S,
+    peer_cn: Option<Arc<str>>,
     node: Arc<KvoxNode>,
     svc: GrpcService,
     mut shutdown: tokio_watch::Receiver<bool>,
@@ -649,6 +678,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         stream_id,
                                         method,
                                         auth_token,
+                                        peer_cn.clone(),
                                         &node,
                                         &svc,
                                         out_tx.clone(),
@@ -671,6 +701,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                         stream_id,
                                         method,
                                         auth_token,
+                                        peer_cn.clone(),
                                         Bytes::new(),
                                         &svc,
                                         &out_tx,
@@ -730,6 +761,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             stream_id,
                                             method,
                                             auth_token,
+                                            peer_cn.clone(),
                                             &node,
                                             &svc,
                                             out_tx.clone(),
@@ -827,6 +859,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             stream_id,
                                             st.method,
                                             st.auth_token,
+                                            peer_cn.clone(),
                                             body_bytes,
                                             &svc,
                                             &out_tx,
@@ -839,6 +872,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                             stream_id,
                                             st.method,
                                             st.auth_token,
+                                            peer_cn.clone(),
                                             body_bytes,
                                             &svc,
                                             &out_tx,
@@ -1087,12 +1121,15 @@ fn parse_simple_range_req(buf: &[u8]) -> Option<SimpleRangeReq<'_>> {
 }
 
 #[inline]
-fn make_tonic_req<T>(msg: T, auth_token: Option<&str>) -> Request<T> {
+fn make_tonic_req<T>(msg: T, auth_token: Option<&str>, peer_cn: Option<&Arc<str>>) -> Request<T> {
     let mut req = Request::new(msg);
     if let Some(tok) = auth_token {
         if let Ok(val) = MetadataValue::try_from(tok) {
             req.metadata_mut().insert("token", val);
         }
+    }
+    if let Some(cn) = peer_cn {
+        req.extensions_mut().insert(PeerCertCn(Arc::clone(cn)));
     }
     req
 }
@@ -1102,6 +1139,7 @@ fn dispatch_unary(
     stream_id: u32,
     method: RpcMethod,
     auth_token: Option<Arc<str>>,
+    peer_cn: Option<Arc<str>>,
     body: Bytes,
     svc: &GrpcService,
     out_tx: &mpsc::UnboundedSender<ConnOut>,
@@ -1116,10 +1154,11 @@ fn dispatch_unary(
     let tx = out_tx.clone();
     tokio::spawn(async move {
         let tok = auth_token.as_deref();
+        let cn = peer_cn.as_ref();
         let res: Result<Bytes, Status> = match method {
             RpcMethod::KvRange => {
                 decode_and_call(body, |r| async move {
-                    svc.range(make_tonic_req(r, tok))
+                    svc.range(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1127,7 +1166,7 @@ fn dispatch_unary(
             }
             RpcMethod::KvPut => {
                 decode_and_call(body, |r| async move {
-                    svc.put(make_tonic_req(r, tok))
+                    svc.put(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1135,7 +1174,7 @@ fn dispatch_unary(
             }
             RpcMethod::KvDeleteRange => {
                 decode_and_call(body, |r| async move {
-                    svc.delete_range(make_tonic_req(r, tok))
+                    svc.delete_range(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1143,7 +1182,7 @@ fn dispatch_unary(
             }
             RpcMethod::KvTxn => {
                 decode_and_call(body, |r| async move {
-                    svc.txn(make_tonic_req(r, tok))
+                    svc.txn(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1151,7 +1190,7 @@ fn dispatch_unary(
             }
             RpcMethod::KvCompact => {
                 decode_and_call(body, |r| async move {
-                    svc.compact(make_tonic_req(r, tok))
+                    svc.compact(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1159,7 +1198,7 @@ fn dispatch_unary(
             }
             RpcMethod::LeaseGrant => {
                 decode_and_call(body, |r| async move {
-                    svc.lease_grant(make_tonic_req(r, tok))
+                    svc.lease_grant(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1167,7 +1206,7 @@ fn dispatch_unary(
             }
             RpcMethod::LeaseRevoke => {
                 decode_and_call(body, |r| async move {
-                    svc.lease_revoke(make_tonic_req(r, tok))
+                    svc.lease_revoke(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1175,7 +1214,7 @@ fn dispatch_unary(
             }
             RpcMethod::LeaseTimeToLive => {
                 decode_and_call(body, |r| async move {
-                    svc.lease_time_to_live(make_tonic_req(r, tok))
+                    svc.lease_time_to_live(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1183,7 +1222,7 @@ fn dispatch_unary(
             }
             RpcMethod::LeaseLeases => {
                 decode_and_call(body, |r| async move {
-                    svc.lease_leases(make_tonic_req(r, tok))
+                    svc.lease_leases(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1191,7 +1230,7 @@ fn dispatch_unary(
             }
             RpcMethod::MaintenanceStatus => {
                 decode_and_call(body, |r| async move {
-                    svc.status(make_tonic_req(r, tok))
+                    svc.status(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1199,7 +1238,7 @@ fn dispatch_unary(
             }
             RpcMethod::MaintenanceAlarm => {
                 decode_and_call(body, |r| async move {
-                    svc.alarm(make_tonic_req(r, tok))
+                    svc.alarm(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1207,7 +1246,7 @@ fn dispatch_unary(
             }
             RpcMethod::MaintenanceDefragment => {
                 decode_and_call(body, |r| async move {
-                    svc.defragment(make_tonic_req(r, tok))
+                    svc.defragment(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1215,7 +1254,7 @@ fn dispatch_unary(
             }
             RpcMethod::MaintenanceHash => {
                 decode_and_call(body, |r| async move {
-                    svc.hash(make_tonic_req(r, tok))
+                    svc.hash(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1223,7 +1262,7 @@ fn dispatch_unary(
             }
             RpcMethod::MaintenanceHashKv => {
                 decode_and_call(body, |r| async move {
-                    svc.hash_kv(make_tonic_req(r, tok))
+                    svc.hash_kv(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1231,7 +1270,7 @@ fn dispatch_unary(
             }
             RpcMethod::MaintenanceMoveLeader => {
                 decode_and_call(body, |r| async move {
-                    svc.move_leader(make_tonic_req(r, tok))
+                    svc.move_leader(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1239,7 +1278,7 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberList => {
                 decode_and_call(body, |r| async move {
-                    svc.member_list(make_tonic_req(r, tok))
+                    svc.member_list(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1247,7 +1286,7 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberAdd => {
                 decode_and_call(body, |r| async move {
-                    svc.member_add(make_tonic_req(r, tok))
+                    svc.member_add(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1255,7 +1294,7 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberRemove => {
                 decode_and_call(body, |r| async move {
-                    svc.member_remove(make_tonic_req(r, tok))
+                    svc.member_remove(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1263,7 +1302,7 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberUpdate => {
                 decode_and_call(body, |r| async move {
-                    svc.member_update(make_tonic_req(r, tok))
+                    svc.member_update(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1271,7 +1310,7 @@ fn dispatch_unary(
             }
             RpcMethod::ClusterMemberPromote => {
                 decode_and_call(body, |r| async move {
-                    svc.member_promote(make_tonic_req(r, tok))
+                    svc.member_promote(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1279,7 +1318,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthEnable => {
                 decode_and_call(body, |r| async move {
-                    svc.auth_enable(make_tonic_req(r, tok))
+                    svc.auth_enable(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1287,7 +1326,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthDisable => {
                 decode_and_call(body, |r| async move {
-                    svc.auth_disable(make_tonic_req(r, tok))
+                    svc.auth_disable(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1295,7 +1334,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthStatus => {
                 decode_and_call(body, |r| async move {
-                    svc.auth_status(make_tonic_req(r, tok))
+                    svc.auth_status(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1303,7 +1342,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthAuthenticate => {
                 decode_and_call(body, |r| async move {
-                    svc.authenticate(make_tonic_req(r, tok))
+                    svc.authenticate(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1311,7 +1350,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthUserAdd => {
                 decode_and_call(body, |r| async move {
-                    svc.user_add(make_tonic_req(r, tok))
+                    svc.user_add(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1319,7 +1358,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthUserGet => {
                 decode_and_call(body, |r| async move {
-                    svc.user_get(make_tonic_req(r, tok))
+                    svc.user_get(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1327,7 +1366,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthUserList => {
                 decode_and_call(body, |r| async move {
-                    svc.user_list(make_tonic_req(r, tok))
+                    svc.user_list(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1335,7 +1374,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthUserDelete => {
                 decode_and_call(body, |r| async move {
-                    svc.user_delete(make_tonic_req(r, tok))
+                    svc.user_delete(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1343,7 +1382,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthUserChangePassword => {
                 decode_and_call(body, |r| async move {
-                    svc.user_change_password(make_tonic_req(r, tok))
+                    svc.user_change_password(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1351,7 +1390,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthUserGrantRole => {
                 decode_and_call(body, |r| async move {
-                    svc.user_grant_role(make_tonic_req(r, tok))
+                    svc.user_grant_role(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1359,7 +1398,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthUserRevokeRole => {
                 decode_and_call(body, |r| async move {
-                    svc.user_revoke_role(make_tonic_req(r, tok))
+                    svc.user_revoke_role(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1367,7 +1406,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthRoleAdd => {
                 decode_and_call(body, |r| async move {
-                    svc.role_add(make_tonic_req(r, tok))
+                    svc.role_add(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1375,7 +1414,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthRoleGet => {
                 decode_and_call(body, |r| async move {
-                    svc.role_get(make_tonic_req(r, tok))
+                    svc.role_get(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1383,7 +1422,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthRoleList => {
                 decode_and_call(body, |r| async move {
-                    svc.role_list(make_tonic_req(r, tok))
+                    svc.role_list(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1391,7 +1430,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthRoleDelete => {
                 decode_and_call(body, |r| async move {
-                    svc.role_delete(make_tonic_req(r, tok))
+                    svc.role_delete(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1399,7 +1438,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthRoleGrantPermission => {
                 decode_and_call(body, |r| async move {
-                    svc.role_grant_permission(make_tonic_req(r, tok))
+                    svc.role_grant_permission(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1407,7 +1446,7 @@ fn dispatch_unary(
             }
             RpcMethod::AuthRoleRevokePermission => {
                 decode_and_call(body, |r| async move {
-                    svc.role_revoke_permission(make_tonic_req(r, tok))
+                    svc.role_revoke_permission(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1415,7 +1454,7 @@ fn dispatch_unary(
             }
             RpcMethod::CurpPropose => {
                 decode_and_call(body, |r| async move {
-                    svc.propose(make_tonic_req(r, tok))
+                    svc.propose(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1423,7 +1462,7 @@ fn dispatch_unary(
             }
             RpcMethod::CurpWaitSynced => {
                 decode_and_call(body, |r| async move {
-                    svc.wait_synced(make_tonic_req(r, tok))
+                    svc.wait_synced(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1431,7 +1470,7 @@ fn dispatch_unary(
             }
             RpcMethod::CurpFetchCluster => {
                 decode_and_call(body, |r| async move {
-                    svc.fetch_cluster(make_tonic_req(r, tok))
+                    svc.fetch_cluster(make_tonic_req(r, tok, cn))
                         .await
                         .map(|x| x.into_inner())
                 })
@@ -1477,6 +1516,7 @@ fn start_streaming_rpc(
     stream_id: u32,
     method: RpcMethod,
     auth_token: Option<Arc<str>>,
+    peer_cn: Option<Arc<str>>,
     node: &Arc<KvoxNode>,
     svc: &GrpcService,
     out_tx: mpsc::UnboundedSender<ConnOut>,
@@ -1488,25 +1528,31 @@ fn start_streaming_rpc(
     match method {
         RpcMethod::Watch => {
             let tok = auth_token.clone();
+            let cn = peer_cn.clone();
             tokio::spawn(async move {
                 let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
-                run_watch_stream(stream_id, node, tok, &mut in_rx, out_tx).await;
+                run_watch_stream(stream_id, node, tok, cn, &mut in_rx, out_tx).await;
             });
         }
         RpcMethod::LeaseKeepAlive => {
             let tok = auth_token.clone();
+            let cn = peer_cn.clone();
             tokio::spawn(async move {
                 let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
-                run_lease_keepalive_stream(stream_id, node, tok, &mut in_rx, out_tx).await;
+                run_lease_keepalive_stream(stream_id, node, tok, cn, &mut in_rx, out_tx).await;
             });
         }
         RpcMethod::KvRangeStream => {
             let tok = auth_token.clone();
+            let cn = peer_cn.clone();
             tokio::spawn(async move {
                 let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
                 if let Some(body) = in_rx.recv().await {
                     match etcdserverpb::RangeRequest::decode(body) {
-                        Ok(req) => match svc.range(make_tonic_req(req, tok.as_deref())).await {
+                        Ok(req) => match svc
+                            .range(make_tonic_req(req, tok.as_deref(), cn.as_ref()))
+                            .await
+                        {
                             Ok(resp) => {
                                 let sr = etcdserverpb::RangeStreamResponse {
                                     range_response: Some(resp.into_inner()),
@@ -1516,6 +1562,7 @@ fn start_streaming_rpc(
                                     let _ = out_tx.send(ConnOut::StreamData {
                                         stream_id,
                                         proto_bytes: buf.freeze(),
+                                        permit: None,
                                     });
                                 }
                                 let _ = out_tx.send(ConnOut::StreamEnd {
@@ -1545,12 +1592,14 @@ fn start_streaming_rpc(
         }
         RpcMethod::MaintenanceSnapshot => {
             let tok = auth_token.clone();
+            let cn = peer_cn.clone();
             tokio::spawn(async move {
                 // Consume initial empty SnapshotRequest frame (if any).
                 let _ = in_rx.recv().await;
                 let _ = out_tx.send(ConnOut::StreamHeaders { stream_id });
                 if node.is_auth_enabled() {
-                    if let Err(e) = node.check_root_permission(tok.as_deref()) {
+                    let creds = AuthCreds::from_optional(tok.as_deref(), cn.as_deref());
+                    if let Err(e) = node.check_root_permission(&creds) {
                         let st = map_node_err(e);
                         let _ = out_tx.send(ConnOut::StreamEnd {
                             stream_id,
@@ -1595,6 +1644,7 @@ fn start_streaming_rpc(
                             .send(ConnOut::StreamData {
                                 stream_id,
                                 proto_bytes: buf.freeze(),
+                                permit: None,
                             })
                             .is_err()
                     {
@@ -1615,6 +1665,7 @@ fn start_streaming_rpc(
                     let _ = out_tx.send(ConnOut::StreamData {
                         stream_id,
                         proto_bytes: buf.freeze(),
+                        permit: None,
                     });
                 }
                 let _ = out_tx.send(ConnOut::StreamEnd {
@@ -1638,19 +1689,24 @@ fn start_streaming_rpc(
     }
 }
 
-fn send_watch_response_maybe_fragmented(
+async fn send_watch_response_maybe_fragmented(
     stream_id: u32,
     tx: &mpsc::UnboundedSender<ConnOut>,
+    inflight: &Arc<Semaphore>,
     resp: etcdserverpb::WatchResponse,
     fragment: bool,
 ) -> bool {
     if !fragment || resp.events.len() <= 1 || resp.encoded_len() <= WATCH_FRAGMENT_BYTES {
+        let Ok(permit) = Arc::clone(inflight).acquire_owned().await else {
+            return false;
+        };
         let mut buf = BytesMut::with_capacity(resp.encoded_len());
         if resp.encode(&mut buf).is_ok() {
             return tx
                 .send(ConnOut::StreamData {
                     stream_id,
                     proto_bytes: buf.freeze(),
+                    permit: Some(permit),
                 })
                 .is_ok();
         }
@@ -1682,12 +1738,16 @@ fn send_watch_response_maybe_fragmented(
             fragment: is_frag,
             events: chunk_events,
         };
+        let Ok(permit) = Arc::clone(inflight).acquire_owned().await else {
+            return false;
+        };
         let mut buf = BytesMut::with_capacity(part.encoded_len());
         if part.encode(&mut buf).is_ok()
             && tx
                 .send(ConnOut::StreamData {
                     stream_id,
                     proto_bytes: buf.freeze(),
+                    permit: Some(permit),
                 })
                 .is_err()
         {
@@ -1701,12 +1761,14 @@ async fn run_watch_stream(
     stream_id: u32,
     node: Arc<KvoxNode>,
     auth_token: Option<Arc<str>>,
+    peer_cn: Option<Arc<str>>,
     in_rx: &mut mpsc::Receiver<Bytes>,
     out_tx: mpsc::UnboundedSender<ConnOut>,
 ) {
     let mut active: FxHashMap<i64, (Arc<Watcher>, tokio::task::JoinHandle<()>)> =
         FxHashMap::default();
     let progress_secs = node.cfg.watch_progress_notify_interval_secs.max(1);
+    let inflight = Arc::new(Semaphore::new(WATCH_STREAM_MAX_INFLIGHT));
 
     let send_resp = |tx: &mpsc::UnboundedSender<ConnOut>, resp: &etcdserverpb::WatchResponse| {
         let mut buf = BytesMut::with_capacity(resp.encoded_len());
@@ -1714,6 +1776,7 @@ async fn run_watch_stream(
             let _ = tx.send(ConnOut::StreamData {
                 stream_id,
                 proto_bytes: buf.freeze(),
+                permit: None,
             });
         }
     };
@@ -1725,12 +1788,10 @@ async fn run_watch_stream(
         match req.request_union {
             Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(create)) => {
                 if node.is_auth_enabled() {
-                    if let Err(e) = node.check_kv_permission(
-                        auth_token.as_deref(),
-                        &create.key,
-                        &create.range_end,
-                        false,
-                    ) {
+                    let creds = AuthCreds::from_optional(auth_token.as_deref(), peer_cn.as_deref());
+                    if let Err(e) =
+                        node.check_kv_permission(&creds, &create.key, &create.range_end, false)
+                    {
                         let st = map_node_err(e);
                         for (_, (w, handle)) in active {
                             node.watch_hub.unregister(&w);
@@ -1755,62 +1816,27 @@ async fn run_watch_stream(
                     }
                 }
 
-                let comp_rev = node.mvcc.compacted_revision();
-                if create.start_revision > 0 && create.start_revision < comp_rev {
-                    let cur_rev = node.mvcc.current_revision();
-                    let watch_id = node.watch_hub.alloc_watch_id(create.watch_id);
-                    send_resp(
-                        &out_tx,
-                        &etcdserverpb::WatchResponse {
-                            header: Some(make_header(&node, cur_rev)),
-                            watch_id,
-                            created: true,
-                            ..Default::default()
-                        },
-                    );
-                    send_resp(
-                        &out_tx,
-                        &etcdserverpb::WatchResponse {
-                            header: Some(make_header(&node, cur_rev)),
-                            watch_id,
-                            canceled: true,
-                            compact_revision: comp_rev,
-                            cancel_reason: "mvcc: required revision has been compacted".into(),
-                            ..Default::default()
-                        },
-                    );
-                    continue;
-                }
-
-                let (w_tx, mut w_rx) = mpsc::channel::<etcdserverpb::WatchResponse>(1024);
-                let watcher = node.watch_hub.register(
+                let (w_tx, mut w_rx) =
+                    mpsc::channel::<etcdserverpb::WatchResponse>(node.watch_hub.channel_capacity());
+                match node.watch_hub.register_with_mvcc(
+                    &node.mvcc,
                     create.watch_id,
-                    range.clone(),
+                    range,
+                    create.start_revision,
                     filters,
                     create.prev_kv,
                     create.progress_notify,
                     w_tx,
-                );
-                let watch_id = watcher.watch_id;
-
-                let replay = if create.start_revision > 0 {
-                    match node.mvcc.events_since(create.start_revision, &range) {
-                        Ok(pair) => Ok(pair),
-                        Err(MvccError::Compacted(crev)) => Err(crev),
-                        Err(_) => Ok((node.mvcc.current_revision(), Vec::new())),
-                    }
-                } else {
-                    Ok((node.mvcc.current_revision(), Vec::new()))
-                };
-
-                match replay {
-                    Err(crev) => {
-                        node.watch_hub.unregister(&watcher);
-                        let cur_rev = node.mvcc.current_revision();
+                ) {
+                    RegisterOutcome::Compacted {
+                        watch_id,
+                        current_rev,
+                        compact_rev,
+                    } => {
                         send_resp(
                             &out_tx,
                             &etcdserverpb::WatchResponse {
-                                header: Some(make_header(&node, cur_rev)),
+                                header: Some(make_header(&node, current_rev)),
                                 watch_id,
                                 created: true,
                                 ..Default::default()
@@ -1819,56 +1845,40 @@ async fn run_watch_stream(
                         send_resp(
                             &out_tx,
                             &etcdserverpb::WatchResponse {
-                                header: Some(make_header(&node, cur_rev)),
+                                header: Some(make_header(&node, current_rev)),
                                 watch_id,
                                 canceled: true,
-                                compact_revision: crev,
+                                compact_revision: compact_rev,
                                 cancel_reason: "mvcc: required revision has been compacted".into(),
                                 ..Default::default()
                             },
                         );
                     }
-                    Ok((replay_rev, hist_events)) => {
+                    RegisterOutcome::Registered {
+                        watcher,
+                        created_rev,
+                    } => {
+                        let watch_id = watcher.watch_id;
                         send_resp(
                             &out_tx,
                             &etcdserverpb::WatchResponse {
-                                header: Some(make_header(&node, replay_rev)),
+                                header: Some(make_header(&node, created_rev)),
                                 watch_id,
                                 created: true,
                                 ..Default::default()
                             },
                         );
 
-                        let proto_hist: Vec<kvox_proto::mvccpb::Event> = hist_events
-                            .iter()
-                            .filter(|ev| match ev.kind {
-                                kvox_mvcc::EventKind::Put => (filters & FILTER_NO_PUT) == 0,
-                                kvox_mvcc::EventKind::Delete => (filters & FILTER_NO_DELETE) == 0,
-                            })
-                            .map(|ev| ev.to_proto(create.prev_kv))
-                            .collect();
-                        if !proto_hist.is_empty() {
-                            let _ = send_watch_response_maybe_fragmented(
-                                stream_id,
-                                &out_tx,
-                                etcdserverpb::WatchResponse {
-                                    header: Some(make_header(&node, replay_rev)),
-                                    watch_id,
-                                    events: proto_hist,
-                                    ..Default::default()
-                                },
-                                create.fragment,
-                            );
-                        }
-
                         let fwd_tx = out_tx.clone();
                         let fwd_node = Arc::clone(&node);
+                        let fwd_watcher = Arc::clone(&watcher);
+                        let fwd_inflight = Arc::clone(&inflight);
                         let progress_notify = create.progress_notify;
                         let fragment = create.fragment;
                         let start_floor = if create.start_revision > 0 {
-                            replay_rev.max(create.start_revision - 1)
+                            create.start_revision - 1
                         } else {
-                            replay_rev
+                            created_rev
                         };
                         let handle = tokio::spawn(async move {
                             let mut last_rev = start_floor;
@@ -1882,6 +1892,19 @@ async fn run_watch_stream(
                                 tokio::select! {
                                     maybe_resp = w_rx.recv() => {
                                         let Some(resp) = maybe_resp else { break };
+                                        if fwd_watcher.is_unsynced() {
+                                            fwd_node.watch_hub.notify_unsynced();
+                                        }
+                                        if resp.canceled {
+                                            let _ = send_watch_response_maybe_fragmented(
+                                                stream_id,
+                                                &fwd_tx,
+                                                &fwd_inflight,
+                                                resp,
+                                                false,
+                                            ).await;
+                                            break;
+                                        }
                                         let ev_rev = resp.header.as_ref().map_or(0, |h| h.revision);
                                         if ev_rev <= last_rev {
                                             continue;
@@ -1891,9 +1914,10 @@ async fn run_watch_stream(
                                         if !send_watch_response_maybe_fragmented(
                                             stream_id,
                                             &fwd_tx,
+                                            &fwd_inflight,
                                             resp,
                                             fragment,
-                                        ) {
+                                        ).await {
                                             break;
                                         }
                                     }
@@ -1905,15 +1929,13 @@ async fn run_watch_stream(
                                                 watch_id,
                                                 ..Default::default()
                                             };
-                                            let mut buf = BytesMut::with_capacity(prog.encoded_len());
-                                            if prog.encode(&mut buf).is_ok()
-                                                && fwd_tx
-                                                    .send(ConnOut::StreamData {
-                                                        stream_id,
-                                                        proto_bytes: buf.freeze(),
-                                                    })
-                                                    .is_err()
-                                            {
+                                            if !send_watch_response_maybe_fragmented(
+                                                stream_id,
+                                                &fwd_tx,
+                                                &fwd_inflight,
+                                                prog,
+                                                false,
+                                            ).await {
                                                 break;
                                             }
                                         }
@@ -1972,11 +1994,13 @@ async fn run_lease_keepalive_stream(
     stream_id: u32,
     node: Arc<KvoxNode>,
     auth_token: Option<Arc<str>>,
+    peer_cn: Option<Arc<str>>,
     in_rx: &mut mpsc::Receiver<Bytes>,
     out_tx: mpsc::UnboundedSender<ConnOut>,
 ) {
+    let creds = AuthCreds::from_optional(auth_token.as_deref(), peer_cn.as_deref());
     if node.is_auth_enabled() {
-        if let Err(e) = node.check_authenticated(auth_token.as_deref()) {
+        if let Err(e) = node.check_authenticated(&creds) {
             let st = map_node_err(e);
             let _ = out_tx.send(ConnOut::StreamEnd {
                 stream_id,
@@ -1995,7 +2019,8 @@ async fn run_lease_keepalive_stream(
                 let mut client = LeaseClient::new(ch)
                     .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
                     .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
-                let single = make_tonic_req(tokio_stream::once(req), auth_token.as_deref());
+                let fwd_tok = node.forward_token(&creds);
+                let single = make_tonic_req(tokio_stream::once(req), fwd_tok.as_deref(), None);
                 if let Ok(resp_stream) = client.lease_keep_alive(single).await {
                     let mut inner = resp_stream.into_inner();
                     if let Some(Ok(resp)) = inner.next().await {
@@ -2004,6 +2029,7 @@ async fn run_lease_keepalive_stream(
                             let _ = out_tx.send(ConnOut::StreamData {
                                 stream_id,
                                 proto_bytes: buf.freeze(),
+                                permit: None,
                             });
                         }
                         continue;
@@ -2029,6 +2055,7 @@ async fn run_lease_keepalive_stream(
             let _ = out_tx.send(ConnOut::StreamData {
                 stream_id,
                 proto_bytes: buf.freeze(),
+                permit: None,
             });
         }
     }
@@ -2049,7 +2076,7 @@ fn make_header(node: &KvoxNode, revision: i64) -> etcdserverpb::ResponseHeader {
     }
 }
 
-fn encode_conn_out(msg: ConnOut, flow: &mut H2FlowState, dst: &mut BytesMut) {
+pub(crate) fn encode_conn_out(msg: ConnOut, flow: &mut H2FlowState, dst: &mut BytesMut) {
     match msg {
         ConnOut::UnaryOk {
             stream_id,
@@ -2063,7 +2090,7 @@ fn encode_conn_out(msg: ConnOut, flow: &mut H2FlowState, dst: &mut BytesMut) {
                 stream_id,
             );
             dst.put_slice(GRPC_RESP_HEADERS);
-            flow.send_grpc_payload(stream_id, &proto_bytes, Some((0, String::new())), dst);
+            flow.send_grpc_payload(stream_id, &proto_bytes, Some((0, String::new())), None, dst);
         }
         ConnOut::UnaryErr {
             stream_id,
@@ -2086,8 +2113,9 @@ fn encode_conn_out(msg: ConnOut, flow: &mut H2FlowState, dst: &mut BytesMut) {
         ConnOut::StreamData {
             stream_id,
             proto_bytes,
+            permit,
         } => {
-            flow.send_grpc_payload(stream_id, &proto_bytes, None, dst);
+            flow.send_grpc_payload(stream_id, &proto_bytes, None, permit, dst);
         }
         ConnOut::StreamEnd {
             stream_id,
@@ -2204,7 +2232,7 @@ fn write_h2_http_get_response(
     }
 }
 
-fn write_unary_error(dst: &mut BytesMut, stream_id: u32, code: u32, message: &str) {
+pub(crate) fn write_unary_error(dst: &mut BytesMut, stream_id: u32, code: u32, message: &str) {
     let mut hdr = BytesMut::with_capacity(96);
     encode_grpc_error_headers(&mut hdr, true, code, message);
     write_frame_header(
@@ -2406,7 +2434,13 @@ fn convert_txn_direct(
 }
 
 #[inline]
-fn write_frame_header(dst: &mut BytesMut, len: usize, ftype: u8, flags: u8, stream_id: u32) {
+pub(crate) fn write_frame_header(
+    dst: &mut BytesMut,
+    len: usize,
+    ftype: u8,
+    flags: u8,
+    stream_id: u32,
+) {
     dst.put_u8(((len >> 16) & 0xff) as u8);
     dst.put_u8(((len >> 8) & 0xff) as u8);
     dst.put_u8((len & 0xff) as u8);
@@ -2415,7 +2449,7 @@ fn write_frame_header(dst: &mut BytesMut, len: usize, ftype: u8, flags: u8, stre
     dst.put_u32(stream_id & 0x7fff_ffff);
 }
 
-fn write_server_settings(dst: &mut BytesMut) {
+pub(crate) fn write_server_settings(dst: &mut BytesMut) {
     // 3 settings * 6 bytes = 18 bytes
     write_frame_header(dst, 18, FRAME_SETTINGS, 0, 0);
     // MAX_CONCURRENT_STREAMS (0x03) = 4096
@@ -2430,23 +2464,26 @@ fn write_server_settings(dst: &mut BytesMut) {
 }
 
 #[inline]
-fn write_settings_ack(dst: &mut BytesMut) {
+pub(crate) fn write_settings_ack(dst: &mut BytesMut) {
     write_frame_header(dst, 0, FRAME_SETTINGS, FLAG_ACK, 0);
 }
 
 #[inline]
-fn write_window_update(dst: &mut BytesMut, stream_id: u32, inc: u32) {
+pub(crate) fn write_window_update(dst: &mut BytesMut, stream_id: u32, inc: u32) {
     write_frame_header(dst, 4, FRAME_WINDOW_UPDATE, 0, stream_id);
     dst.put_u32(inc & 0x7fff_ffff);
 }
 
-fn write_goaway(dst: &mut BytesMut, last_stream_id: u32, error_code: u32) {
+pub(crate) fn write_goaway(dst: &mut BytesMut, last_stream_id: u32, error_code: u32) {
     write_frame_header(dst, 8, FRAME_GOAWAY, 0, 0);
     dst.put_u32(last_stream_id & 0x7fff_ffff);
     dst.put_u32(error_code);
 }
 
-fn strip_header_padding_and_priority(payload: &[u8], flags: u8) -> std::io::Result<&[u8]> {
+pub(crate) fn strip_header_padding_and_priority(
+    payload: &[u8],
+    flags: u8,
+) -> std::io::Result<&[u8]> {
     let mut start = 0usize;
     let mut pad_len = 0usize;
     if (flags & FLAG_PADDED) != 0 {
@@ -2471,7 +2508,7 @@ fn strip_header_padding_and_priority(payload: &[u8], flags: u8) -> std::io::Resu
     Ok(&payload[start..payload.len() - pad_len])
 }
 
-fn strip_data_padding(payload: &[u8], flags: u8) -> std::io::Result<&[u8]> {
+pub(crate) fn strip_data_padding(payload: &[u8], flags: u8) -> std::io::Result<&[u8]> {
     if (flags & FLAG_PADDED) == 0 {
         return Ok(payload);
     }
@@ -2492,7 +2529,7 @@ fn strip_data_padding(payload: &[u8], flags: u8) -> std::io::Result<&[u8]> {
 }
 
 #[inline]
-fn extract_grpc_payload_slice(data: &[u8]) -> Option<&[u8]> {
+pub(crate) fn extract_grpc_payload_slice(data: &[u8]) -> Option<&[u8]> {
     if data.len() < 5 {
         return None;
     }
@@ -2503,7 +2540,7 @@ fn extract_grpc_payload_slice(data: &[u8]) -> Option<&[u8]> {
     Some(&data[5..5 + msg_len])
 }
 
-fn extract_grpc_payload_owned(mut buf: BytesMut) -> Bytes {
+pub(crate) fn extract_grpc_payload_owned(mut buf: BytesMut) -> Bytes {
     if buf.len() < 5 {
         return Bytes::new();
     }
@@ -2713,7 +2750,7 @@ mod tests {
         let mut dst = BytesMut::new();
         // Send a 200 KiB payload when initial window is 65,535 bytes -> must stop at 65,535!
         let payload = vec![0x42u8; 200 * 1024];
-        flow.send_grpc_payload(1, &payload, Some((0, String::new())), &mut dst);
+        flow.send_grpc_payload(1, &payload, Some((0, String::new())), None, &mut dst);
         assert_eq!(flow.peer_conn_window, 0);
         assert!(!flow.pending.is_empty());
 
@@ -3010,6 +3047,553 @@ mod tests {
             .expect("unauth range after disable")
             .into_inner();
         assert_eq!(ok_after.kvs[0].value.as_ref(), b"world");
+
+        let _ = sd_tx.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_e2e_h2_watch_slow_consumer_zero_drop_and_compact_cancel() {
+        use crate::config::{PeerSpec, ServerConfig, TlsConfig, DEFAULT_TLS_RELOAD_INTERVAL_SECS};
+        use kvox_mvcc::prefix_end;
+        use kvox_proto::etcdserverpb::kv_client::KvClient;
+        use kvox_proto::etcdserverpb::watch_client::WatchClient;
+        use kvox_storage::SyncMode;
+        use tokio_stream::wrappers::ReceiverStream;
+        use tonic::transport::Endpoint;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind p");
+        let peer_addr = p_sock.local_addr().expect("p addr");
+        drop(p_sock);
+        let c_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+        let client_addr = c_sock.local_addr().expect("c addr");
+        drop(c_sock);
+
+        let cfg = ServerConfig {
+            node_id: 1,
+            name: "watch-bp-node".into(),
+            cluster_id: 1,
+            listen_client_addr: client_addr,
+            listen_peer_addr: peer_addr,
+            metrics_addr: None,
+            data_dir: tmp.path().join("data"),
+            peers: vec![PeerSpec {
+                id: 1,
+                name: "watch-bp-node".into(),
+                peer_addr,
+                client_addr,
+            }],
+            wal_sync_mode: SyncMode::None,
+            wal_segment_size: 4 * 1024 * 1024,
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 30,
+            snapshot_entries: 0,
+            lease_read_enabled: true,
+            peer_latency_ms: 0,
+            quota_backend_bytes: -1,
+            cold_cache_bytes: 1024 * 1024,
+            cold_segment_bytes: 1024 * 1024,
+            snapshot_rate_bytes_per_sec: 0,
+            watch_progress_notify_interval_secs: 60,
+            initial_cluster_state_existing: false,
+            client_tls: TlsConfig::default(),
+            peer_tls: TlsConfig::default(),
+            tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+        };
+
+        let (sd_tx, sd_rx) = tokio_watch::channel(false);
+        let node = KvoxNode::start(cfg, sd_rx.clone()).expect("start node");
+        let srv_node = Arc::clone(&node);
+        let srv_sd = sd_rx.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = serve_h2_grpc(client_addr, srv_node, None, srv_sd).await;
+        });
+
+        for _ in 0..50 {
+            if node.is_leader() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(node.is_leader());
+
+        // Use standard 64 KiB HTTP/2 flow-control window on the slow watcher connection so
+        // blocking client reads exerts genuine RFC 7540 TCP/H2 flow-control backpressure!
+        let watch_ch = Endpoint::from_shared(format!("http://{client_addr}"))
+            .expect("ep")
+            .initial_connection_window_size(65_535)
+            .initial_stream_window_size(65_535)
+            .connect()
+            .await
+            .expect("watch connect");
+        let write_ch = Endpoint::from_shared(format!("http://{client_addr}"))
+            .expect("ep")
+            .connect()
+            .await
+            .expect("write connect");
+
+        let mut wc = WatchClient::new(watch_ch);
+        let mut kv = KvClient::new(write_ch);
+
+        // --- Part 1: Block client consumption across 2,200 Puts -> zero dropped events! ---
+        let (req_tx, req_rx) = mpsc::channel(8);
+        req_tx
+            .send(etcdserverpb::WatchRequest {
+                request_union: Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                    etcdserverpb::WatchCreateRequest {
+                        key: Bytes::from_static(b"bp/"),
+                        range_end: prefix_end(b"bp/"),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await
+            .expect("send create");
+        let mut stream = wc
+            .watch(ReceiverStream::new(req_rx))
+            .await
+            .expect("watch")
+            .into_inner();
+        let created = stream
+            .next()
+            .await
+            .expect("created msg")
+            .expect("created ok");
+        assert!(created.created);
+
+        // Intentionally DO NOT poll `stream` while writing 2,200 Puts (~1 KiB payload each => ~2.2 MiB > 64 KiB H2 window)!
+        let total_puts = 2_200usize;
+        let pad = "P".repeat(900);
+        for i in 1..=total_puts {
+            kv.put(etcdserverpb::PutRequest {
+                key: Bytes::from(format!("bp/item-{:04}", i % 100)),
+                value: Bytes::from(format!("{i:05}:{pad}")),
+                ..Default::default()
+            })
+            .await
+            .expect("put");
+        }
+
+        // Wait briefly for apply & backpressure demotion to settle.
+        for _ in 0..30 {
+            if node.watch_hub.unsynced_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            node.watch_hub.unsynced_count() >= 1,
+            "slow watcher must be demoted to unsynced under H2 flow-control backpressure"
+        );
+
+        // Resume reading from `stream` -> MUST receive 100% of all 2,200 events with ZERO gaps!
+        let mut got_seq = Vec::with_capacity(total_puts);
+        let mut prev_rev = 0i64;
+        while got_seq.len() < total_puts {
+            let resp = tokio::time::timeout(Duration::from_secs(15), stream.next())
+                .await
+                .expect("watch recv timeout")
+                .expect("stream open")
+                .expect("resp ok");
+            assert!(!resp.canceled, "unexpected cancel during catchup");
+            for ev in resp.events {
+                let kv_pb = ev.kv.expect("kv");
+                assert!(
+                    kv_pb.mod_revision > prev_rev,
+                    "revisions must be strictly increasing"
+                );
+                prev_rev = kv_pb.mod_revision;
+                let s = std::str::from_utf8(&kv_pb.value).expect("utf8");
+                let num: usize = s[..5].parse().expect("seq prefix");
+                got_seq.push(num);
+            }
+        }
+        for (idx, &seq) in got_seq.iter().enumerate() {
+            assert_eq!(seq, idx + 1, "missing or out-of-order event at index {idx}");
+        }
+        // Verify recovery promoted watcher back to synced!
+        for _ in 0..50 {
+            if node.watch_hub.unsynced_count() == 0 && node.watch_hub.slow_recoveries_total() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(node.watch_hub.unsynced_count(), 0);
+        assert!(node.watch_hub.slow_recoveries_total() >= 1);
+
+        // --- Part 2: Slow watcher overtaken by Compact -> receives exact compact_revision cancel! ---
+        let mut last_rev = 0i64;
+        for i in 1..=1_500usize {
+            let pr = kv
+                .put(etcdserverpb::PutRequest {
+                    key: Bytes::from(format!("bp/comp-{:04}", i % 50)),
+                    value: Bytes::from(format!("{i:05}:{pad}")),
+                    ..Default::default()
+                })
+                .await
+                .expect("put comp")
+                .into_inner();
+            last_rev = pr.header.expect("hdr").revision;
+        }
+        for _ in 0..30 {
+            if node.watch_hub.unsynced_count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(node.watch_hub.unsynced_count() >= 1);
+
+        let compact_rev = last_rev - 5;
+        kv.compact(etcdserverpb::CompactionRequest {
+            revision: compact_rev,
+            physical: false,
+        })
+        .await
+        .expect("compact");
+
+        // Resume reading -> drain pre-gap buffered events until exact `canceled=true, compact_revision`!
+        let mut saw_compact_cancel = false;
+        for _ in 0..2_000 {
+            let resp = tokio::time::timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("cancel recv timeout")
+                .expect("stream open")
+                .expect("resp ok");
+            if resp.canceled {
+                assert_eq!(resp.compact_revision, compact_rev);
+                saw_compact_cancel = true;
+                break;
+            }
+        }
+        assert!(
+            saw_compact_cancel,
+            "slow watcher overtaken by Compact must receive compact_revision cancellation"
+        );
+
+        drop(req_tx);
+        drop(stream);
+        let _ = sd_tx.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_mtls_client_cert_cn_auto_rbac_without_bearer_token() {
+        use crate::config::{PeerSpec, ServerConfig, TlsConfig, DEFAULT_TLS_RELOAD_INTERVAL_SECS};
+        use crate::tls::{build_tonic_client_tls, ReloadableTlsAcceptor};
+        use kvox_proto::authpb;
+        use kvox_proto::etcdserverpb::auth_client::AuthClient;
+        use kvox_proto::etcdserverpb::kv_client::KvClient;
+        use kvox_storage::SyncMode;
+        use std::process::Command;
+        use tonic::transport::Endpoint;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ext_file = tmp.path().join("ext.cnf");
+        std::fs::write(
+            &ext_file,
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth\n",
+        )
+        .expect("write ext");
+        let run_ssl = |args: &[&str]| {
+            let out = Command::new("openssl")
+                .args(args)
+                .output()
+                .expect("run openssl");
+            assert!(
+                out.status.success(),
+                "openssl failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let p = |path: &std::path::Path| path.to_str().expect("utf8").to_string();
+
+        let ca_key = tmp.path().join("ca.key");
+        let ca_crt = tmp.path().join("ca.crt");
+        let srv_key = tmp.path().join("srv.key");
+        let srv_csr = tmp.path().join("srv.csr");
+        let srv_crt = tmp.path().join("srv.crt");
+        let root_key = tmp.path().join("root.key");
+        let root_csr = tmp.path().join("root.csr");
+        let root_crt = tmp.path().join("root.crt");
+        let alice_key = tmp.path().join("alice.key");
+        let alice_csr = tmp.path().join("alice.csr");
+        let alice_crt = tmp.path().join("alice.crt");
+        let ghost_key = tmp.path().join("ghost.key");
+        let ghost_csr = tmp.path().join("ghost.csr");
+        let ghost_crt = tmp.path().join("ghost.crt");
+
+        run_ssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            &p(&ca_key),
+            "-out",
+            &p(&ca_crt),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=kvox-rbac-ca",
+        ]);
+        for (cn, k, csr, crt) in [
+            ("127.0.0.1", &srv_key, &srv_csr, &srv_crt),
+            ("root", &root_key, &root_csr, &root_crt),
+            ("alice", &alice_key, &alice_csr, &alice_crt),
+            ("ghost", &ghost_key, &ghost_csr, &ghost_crt),
+        ] {
+            run_ssl(&[
+                "req",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                &p(k),
+                "-out",
+                &p(csr),
+                "-subj",
+                &format!("/CN={cn}"),
+            ]);
+            run_ssl(&[
+                "x509",
+                "-req",
+                "-in",
+                &p(csr),
+                "-CA",
+                &p(&ca_crt),
+                "-CAkey",
+                &p(&ca_key),
+                "-CAcreateserial",
+                "-out",
+                &p(crt),
+                "-days",
+                "1",
+                "-extfile",
+                &p(&ext_file),
+            ]);
+        }
+
+        let p_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind p");
+        let peer_addr = p_sock.local_addr().expect("p addr");
+        drop(p_sock);
+        let c_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+        let client_addr = c_sock.local_addr().expect("c addr");
+        drop(c_sock);
+
+        let srv_tls = TlsConfig {
+            cert_file: Some(srv_crt),
+            key_file: Some(srv_key),
+            trusted_ca_file: Some(ca_crt.clone()),
+            client_cert_auth: true,
+        };
+        let cfg = ServerConfig {
+            node_id: 1,
+            name: "mtls-rbac-node".into(),
+            cluster_id: 1,
+            listen_client_addr: client_addr,
+            listen_peer_addr: peer_addr,
+            metrics_addr: None,
+            data_dir: tmp.path().join("data"),
+            peers: vec![PeerSpec {
+                id: 1,
+                name: "mtls-rbac-node".into(),
+                peer_addr,
+                client_addr,
+            }],
+            wal_sync_mode: SyncMode::None,
+            wal_segment_size: 4 * 1024 * 1024,
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 30,
+            snapshot_entries: 0,
+            lease_read_enabled: true,
+            peer_latency_ms: 0,
+            quota_backend_bytes: -1,
+            cold_cache_bytes: 1024 * 1024,
+            cold_segment_bytes: 1024 * 1024,
+            snapshot_rate_bytes_per_sec: 0,
+            watch_progress_notify_interval_secs: 60,
+            initial_cluster_state_existing: false,
+            client_tls: srv_tls.clone(),
+            peer_tls: TlsConfig::default(),
+            tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+        };
+
+        let acceptor = ReloadableTlsAcceptor::new("test-mtls", srv_tls, &[b"h2"])
+            .expect("acceptor")
+            .expect("some");
+        let (sd_tx, sd_rx) = tokio_watch::channel(false);
+        let node = KvoxNode::start(cfg, sd_rx.clone()).expect("start node");
+        let srv_node = Arc::clone(&node);
+        let srv_sd = sd_rx.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = serve_h2_grpc(client_addr, srv_node, Some(acceptor), srv_sd).await;
+        });
+
+        for _ in 0..50 {
+            if node.is_leader() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(node.is_leader());
+
+        let connect_as = |cert: std::path::PathBuf, key: std::path::PathBuf| {
+            let ca = ca_crt.clone();
+            async move {
+                let tcfg = TlsConfig {
+                    cert_file: Some(cert),
+                    key_file: Some(key),
+                    trusted_ca_file: Some(ca),
+                    client_cert_auth: false,
+                };
+                let client_tls = build_tonic_client_tls(&tcfg, "127.0.0.1")
+                    .expect("tls")
+                    .expect("some");
+                Endpoint::from_shared(format!("https://{client_addr}"))
+                    .expect("ep")
+                    .tls_config(client_tls)
+                    .expect("tls_config")
+                    .connect()
+                    .await
+                    .expect("connect")
+            }
+        };
+
+        // 1. Bootstrap RBAC using root cert (no Bearer token needed after enable either!).
+        let root_ch = connect_as(root_crt, root_key).await;
+        let mut root_auth = AuthClient::new(root_ch.clone());
+        let mut root_kv = KvClient::new(root_ch);
+
+        root_kv
+            .put(etcdserverpb::PutRequest {
+                key: Bytes::from_static(b"secret/top"),
+                value: Bytes::from_static(b"classified"),
+                ..Default::default()
+            })
+            .await
+            .expect("seed secret");
+
+        root_auth
+            .user_add(etcdserverpb::AuthUserAddRequest {
+                name: "root".into(),
+                password: "rpw".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("add root");
+        root_auth
+            .role_add(etcdserverpb::AuthRoleAddRequest {
+                name: "root".into(),
+            })
+            .await
+            .expect("add root role");
+        root_auth
+            .user_grant_role(etcdserverpb::AuthUserGrantRoleRequest {
+                user: "root".into(),
+                role: "root".into(),
+            })
+            .await
+            .expect("grant root");
+        root_auth
+            .role_add(etcdserverpb::AuthRoleAddRequest {
+                name: "app-role".into(),
+            })
+            .await
+            .expect("add app-role");
+        root_auth
+            .role_grant_permission(etcdserverpb::AuthRoleGrantPermissionRequest {
+                name: "app-role".into(),
+                perm: Some(authpb::Permission {
+                    perm_type: authpb::permission::Type::Readwrite as i32,
+                    key: Bytes::from_static(b"app/"),
+                    range_end: Bytes::from_static(b"app0"),
+                }),
+            })
+            .await
+            .expect("grant perm");
+        // Create `alice` with `--no-password` (pure mTLS cert CN user!)
+        root_auth
+            .user_add(etcdserverpb::AuthUserAddRequest {
+                name: "alice".into(),
+                options: Some(authpb::UserAddOptions { no_password: true }),
+                ..Default::default()
+            })
+            .await
+            .expect("add alice");
+        root_auth
+            .user_grant_role(etcdserverpb::AuthUserGrantRoleRequest {
+                user: "alice".into(),
+                role: "app-role".into(),
+            })
+            .await
+            .expect("grant alice");
+        root_auth
+            .auth_enable(etcdserverpb::AuthEnableRequest {})
+            .await
+            .expect("auth enable");
+
+        // 2. Connect ONLY with `alice.crt` + `alice.key` (NO Bearer token!):
+        let alice_ch = connect_as(alice_crt, alice_key).await;
+        let mut alice_kv = KvClient::new(alice_ch);
+
+        // Allowed: Put & Range under `app/`
+        alice_kv
+            .put(etcdserverpb::PutRequest {
+                key: Bytes::from_static(b"app/k1"),
+                value: Bytes::from_static(b"mtls-cn-ok"),
+                ..Default::default()
+            })
+            .await
+            .expect("alice mTLS CN put app/k1");
+        let got = alice_kv
+            .range(etcdserverpb::RangeRequest {
+                key: Bytes::from_static(b"app/k1"),
+                ..Default::default()
+            })
+            .await
+            .expect("alice mTLS CN get app/k1")
+            .into_inner();
+        assert_eq!(got.kvs[0].value.as_ref(), b"mtls-cn-ok");
+
+        // Denied: Range & Put under `secret/` -> PermissionDenied!
+        let denied_get = alice_kv
+            .range(etcdserverpb::RangeRequest {
+                key: Bytes::from_static(b"secret/top"),
+                ..Default::default()
+            })
+            .await
+            .expect_err("alice must be denied secret/top");
+        assert_eq!(denied_get.code(), tonic::Code::PermissionDenied);
+
+        let denied_put = alice_kv
+            .put(etcdserverpb::PutRequest {
+                key: Bytes::from_static(b"secret/pwn"),
+                value: Bytes::from_static(b"no"),
+                ..Default::default()
+            })
+            .await
+            .expect_err("alice must be denied secret/pwn");
+        assert_eq!(denied_put.code(), tonic::Code::PermissionDenied);
+
+        // 3. Connect with valid CA-signed cert whose CN (`ghost`) is NOT a user -> Unauthenticated!
+        let ghost_ch = connect_as(ghost_crt, ghost_key).await;
+        let mut ghost_kv = KvClient::new(ghost_ch);
+        let unauth = ghost_kv
+            .range(etcdserverpb::RangeRequest {
+                key: Bytes::from_static(b"app/k1"),
+                ..Default::default()
+            })
+            .await
+            .expect_err("unregistered CN ghost must fail");
+        assert_eq!(unauth.code(), tonic::Code::Unauthenticated);
 
         let _ = sd_tx.send(true);
         let _ = srv_task.await;

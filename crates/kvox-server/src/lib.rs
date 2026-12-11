@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod migrate;
 pub mod node;
 pub mod peer;
+pub mod proxy;
 pub mod snapshot_io;
 pub mod tls;
 pub mod watch;
@@ -22,6 +23,7 @@ use tokio::sync::watch as tokio_watch;
 
 pub use config::{PeerSpec, ServerConfig, TlsConfig};
 pub use node::{KvoxNode, NodeError};
+pub use proxy::{run_proxy, ProxyConfig};
 
 /// Starts a complete `kvox` server node (isolated Raft consensus runtime, binary peer
 /// transport with optional hot-reloadable rustls mTLS, metrics HTTP endpoint, and zero-alloc

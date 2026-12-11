@@ -1,0 +1,11 @@
+kvox {{ .Chart.AppVersion }} has been deployed!
+
+Client Service Endpoint:
+  {{ if .Values.tls.client.enabled }}https{{ else }}http{{ end }}://{{ include "kvox.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.clientPort }}
+
+Verify cluster health with etcdctl:
+  kubectl -n {{ .Release.Namespace }} run etcdctl-check --rm -it --image=quay.io/coreos/etcd:v3.5.17 -- \
+    etcdctl --endpoints={{ if .Values.tls.client.enabled }}https{{ else }}http{{ end }}://{{ include "kvox.fullname" . }}:{{ .Values.service.clientPort }} endpoint status --write-out=table
+
+Prometheus Metrics:
+  http://{{ include "kvox.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.metricsPort }}/metrics

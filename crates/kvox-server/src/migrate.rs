@@ -14,18 +14,24 @@
 //!    into an atomic SHA-256-protected `KSDB` v1 snapshot file ready for `kvoxutl snapshot restore`,
 //!    and/or imports them directly into `--to-endpoints`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::Bytes;
-use kvox_mvcc::{MvccStore, StoredKv};
+use kvox_mvcc::{
+    hash_password_with_salt, AuthPermType, AuthPermission, AuthRole, AuthState, AuthUser,
+    MvccStore, StoredKv,
+};
+use kvox_proto::authpb;
 use kvox_proto::etcdserverpb;
 use kvox_proto::etcdserverpb::auth_client::AuthClient;
 use kvox_proto::etcdserverpb::kv_client::KvClient;
 use kvox_proto::etcdserverpb::lease_client::LeaseClient;
 use kvox_proto::etcdserverpb::maintenance_client::MaintenanceClient;
+use rand::RngCore;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
@@ -51,6 +57,9 @@ pub struct MigrateOptions {
     pub to_endpoints: Vec<String>,
     pub to_tls: TlsConfig,
     pub to_user: Option<String>,
+    /// Explicitly export & migrate Users, Roles, and RBAC Permissions (also auto-enabled
+    /// whenever the source cluster reports `AuthStatus.enabled == true`).
+    pub include_auth: bool,
 }
 
 /// Summary report returned upon successful migration.
@@ -67,6 +76,12 @@ pub struct MigrateSummary {
     pub kv_hash: u32,
     pub snapshot_info: Option<OfflineSnapshotInfo>,
     pub direct_imported_keys: u64,
+    pub source_auth_enabled: bool,
+    pub auth_migrated: bool,
+    pub users_migrated: usize,
+    pub roles_migrated: usize,
+    pub permissions_migrated: usize,
+    pub auth_notes: Vec<String>,
 }
 
 /// Parses a comma-separated list of endpoints into normalized `http://` or `https://` URIs.
@@ -136,6 +151,16 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
     // 2. Best-effort collection of active leases (preserves leased key TTLs across restore).
     let active_leases = collect_active_leases(ch.clone(), from_token.as_deref()).await;
 
+    // 2b. Inspect source Auth/RBAC status and export Users/Roles/Permissions when enabled
+    // or explicitly requested via `--include-auth`.
+    let (source_auth_enabled, exported_auth, auth_notes) = collect_source_auth(
+        ch.clone(),
+        from_token.as_deref(),
+        opts.from_user.as_deref(),
+        opts.include_auth,
+    )
+    .await?;
+
     // 3. Consistent paginated KV.Range scan over `[0x00, +inf)` pinned at `revision = snap_rev`.
     let mut kv_client = KvClient::new(ch)
         .max_decoding_message_size(MAX_MIGRATE_MSG_BYTES)
@@ -198,12 +223,14 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
         start_key = next;
     }
 
-    // 4. Build portable MVCP + KSDB v1 snapshot and compute exact KV hash.
-    let (mvcp_bytes, kv_hash) = MvccStore::build_portable_snapshot_from_kvs(
+    // 4. Build portable MVCP + KSDB v1 snapshot (including Auth/RBAC state if exported)
+    // and compute exact KV hash.
+    let (mvcp_bytes, kv_hash) = MvccStore::build_portable_snapshot_from_kvs_with_auth(
         snap_rev,
         compact_rev,
         &all_kvs,
         &active_leases,
+        exported_auth.as_ref(),
     )
     .map_err(|e| format!("failed to build portable MVCP payload: {e}"))?;
 
@@ -229,9 +256,28 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
         let (_target_ep, target_ch) =
             connect_first_healthy(&opts.to_endpoints, &opts.to_tls).await?;
         let to_token = authenticate_if_needed(target_ch.clone(), opts.to_user.as_deref()).await?;
-        import_kvs_online(target_ch, &all_kvs, to_token.as_deref()).await?
+        let imported = import_kvs_online(target_ch.clone(), &all_kvs, to_token.as_deref()).await?;
+        if let Some(ref auth_state) = exported_auth {
+            import_auth_online(
+                target_ch,
+                auth_state,
+                opts.from_user.as_deref(),
+                to_token.as_deref(),
+            )
+            .await?;
+        }
+        imported
     } else {
         0
+    };
+
+    let (auth_migrated, users_migrated, roles_migrated, permissions_migrated) = match exported_auth
+    {
+        Some(ref a) => {
+            let perms: usize = a.roles.values().map(|r| r.permissions.len()).sum();
+            (true, a.users.len(), a.roles.len(), perms)
+        }
+        None => (false, 0, 0, 0),
     };
 
     Ok(MigrateSummary {
@@ -246,6 +292,12 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
         kv_hash,
         snapshot_info,
         direct_imported_keys,
+        source_auth_enabled,
+        auth_migrated,
+        users_migrated,
+        roles_migrated,
+        permissions_migrated,
+        auth_notes,
     })
 }
 
@@ -338,6 +390,231 @@ async fn collect_active_leases(ch: Channel, token: Option<&str>) -> Vec<(i64, i6
         }
     }
     out
+}
+
+async fn collect_source_auth(
+    ch: Channel,
+    token: Option<&str>,
+    from_user_pass: Option<&str>,
+    include_auth: bool,
+) -> Result<(bool, Option<AuthState>, Vec<String>), String> {
+    let mut auth_client = AuthClient::new(ch)
+        .max_decoding_message_size(MAX_MIGRATE_MSG_BYTES)
+        .max_encoding_message_size(MAX_MIGRATE_MSG_BYTES);
+
+    let status = match auth_client
+        .auth_status(with_auth(etcdserverpb::AuthStatusRequest {}, token))
+        .await
+    {
+        Ok(r) => r.into_inner(),
+        Err(e) => {
+            if include_auth {
+                return Err(format!("source Auth.AuthStatus failed: {e}"));
+            }
+            return Ok((false, None, Vec::new()));
+        }
+    };
+
+    let source_enabled = status.enabled;
+    if !source_enabled && !include_auth {
+        return Ok((false, None, Vec::new()));
+    }
+
+    let role_list = auth_client
+        .role_list(with_auth(etcdserverpb::AuthRoleListRequest {}, token))
+        .await
+        .map_err(|e| format!("source Auth.RoleList failed: {e}"))?
+        .into_inner()
+        .roles;
+
+    let mut roles: BTreeMap<String, AuthRole> = BTreeMap::new();
+    for rname in role_list {
+        let perms = auth_client
+            .role_get(with_auth(
+                etcdserverpb::AuthRoleGetRequest {
+                    role: rname.clone(),
+                },
+                token,
+            ))
+            .await
+            .map_err(|e| format!("source Auth.RoleGet('{rname}') failed: {e}"))?
+            .into_inner()
+            .perm;
+        let mut converted = Vec::with_capacity(perms.len());
+        for p in perms {
+            if let Ok(pt) = AuthPermType::from_i32(p.perm_type) {
+                converted.push(AuthPermission {
+                    perm_type: pt,
+                    key: p.key,
+                    range_end: p.range_end,
+                });
+            }
+        }
+        roles.insert(
+            rname.clone(),
+            AuthRole {
+                name: rname,
+                permissions: converted,
+            },
+        );
+    }
+
+    let user_list = auth_client
+        .user_list(with_auth(etcdserverpb::AuthUserListRequest {}, token))
+        .await
+        .map_err(|e| format!("source Auth.UserList failed: {e}"))?
+        .into_inner()
+        .users;
+
+    let known_cred = from_user_pass.and_then(|s| s.split_once(':'));
+    let mut users: BTreeMap<String, AuthUser> = BTreeMap::new();
+    let mut no_pw_users: Vec<String> = Vec::new();
+
+    for uname in user_list {
+        let uroles = auth_client
+            .user_get(with_auth(
+                etcdserverpb::AuthUserGetRequest {
+                    name: uname.clone(),
+                },
+                token,
+            ))
+            .await
+            .map_err(|e| format!("source Auth.UserGet('{uname}') failed: {e}"))?
+            .into_inner()
+            .roles;
+        let role_set: BTreeSet<String> = uroles.into_iter().collect();
+        let (hashed_password, no_password) = match known_cred {
+            Some((k_user, k_pw)) if k_user == uname => {
+                let mut salt = [0u8; 16];
+                rand::thread_rng().fill_bytes(&mut salt);
+                (hash_password_with_salt(k_pw, salt), false)
+            }
+            _ => {
+                no_pw_users.push(uname.clone());
+                (String::new(), true)
+            }
+        };
+        users.insert(
+            uname.clone(),
+            AuthUser {
+                name: uname,
+                hashed_password,
+                no_password,
+                roles: role_set,
+                password_gen: 1,
+            },
+        );
+    }
+
+    let mut signing_key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut signing_key);
+
+    let mut notes = Vec::new();
+    if !no_pw_users.is_empty() {
+        notes.push(format!(
+            "etcd v3 gRPC does not export password hashes; users [{}] migrated with --no-password (ready immediately for mTLS CN RBAC; run `etcdctl user passwd <user>` for password login)",
+            no_pw_users.join(", ")
+        ));
+    }
+
+    let state = AuthState {
+        enabled: source_enabled,
+        auth_revision: status.auth_revision.max(1),
+        signing_key,
+        users,
+        roles,
+    };
+    Ok((source_enabled, Some(state), notes))
+}
+
+async fn import_auth_online(
+    ch: Channel,
+    auth_state: &AuthState,
+    from_user_pass: Option<&str>,
+    to_token: Option<&str>,
+) -> Result<(), String> {
+    let mut auth_client = AuthClient::new(ch)
+        .max_decoding_message_size(MAX_MIGRATE_MSG_BYTES)
+        .max_encoding_message_size(MAX_MIGRATE_MSG_BYTES);
+
+    // 1. Create roles and grant all key/range permissions.
+    for role in auth_state.roles.values() {
+        let _ = auth_client
+            .role_add(with_auth(
+                etcdserverpb::AuthRoleAddRequest {
+                    name: role.name.clone(),
+                },
+                to_token,
+            ))
+            .await;
+        for perm in &role.permissions {
+            auth_client
+                .role_grant_permission(with_auth(
+                    etcdserverpb::AuthRoleGrantPermissionRequest {
+                        name: role.name.clone(),
+                        perm: Some(authpb::Permission {
+                            perm_type: perm.perm_type as i32,
+                            key: perm.key.clone(),
+                            range_end: perm.range_end.clone(),
+                        }),
+                    },
+                    to_token,
+                ))
+                .await
+                .map_err(|e| format!("target RoleGrantPermission('{}') failed: {e}", role.name))?;
+        }
+    }
+
+    // 2. Create users and grant their role bindings.
+    let known_cred = from_user_pass.and_then(|s| s.split_once(':'));
+    for user in auth_state.users.values() {
+        let (password, no_password) = match known_cred {
+            Some((ku, kp)) if ku == user.name => (kp.to_string(), false),
+            _ => (String::new(), true),
+        };
+        let _ = auth_client
+            .user_add(with_auth(
+                etcdserverpb::AuthUserAddRequest {
+                    name: user.name.clone(),
+                    password,
+                    options: Some(authpb::UserAddOptions { no_password }),
+                    hashed_password: String::new(),
+                },
+                to_token,
+            ))
+            .await;
+        for rname in &user.roles {
+            auth_client
+                .user_grant_role(with_auth(
+                    etcdserverpb::AuthUserGrantRoleRequest {
+                        user: user.name.clone(),
+                        role: rname.clone(),
+                    },
+                    to_token,
+                ))
+                .await
+                .map_err(|e| {
+                    format!(
+                        "target UserGrantRole('{}', '{}') failed: {e}",
+                        user.name, rname
+                    )
+                })?;
+        }
+    }
+
+    // 3. Enable Auth on target if source had Auth enabled and root user+role exist.
+    if auth_state.enabled
+        && auth_state
+            .users
+            .get("root")
+            .is_some_and(|u| u.roles.contains("root"))
+    {
+        auth_client
+            .auth_enable(with_auth(etcdserverpb::AuthEnableRequest {}, to_token))
+            .await
+            .map_err(|e| format!("target AuthEnable failed: {e}"))?;
+    }
+    Ok(())
 }
 
 async fn import_kvs_online(
@@ -603,6 +880,7 @@ mod tests {
             to_endpoints: Vec::new(),
             to_tls: TlsConfig::default(),
             to_user: None,
+            include_auth: false,
         })
         .await
         .expect("migrate");
@@ -677,6 +955,201 @@ mod tests {
             .find(|kv| kv.key.as_ref() == b"app/key-042")
             .expect("key 042");
         assert_eq!(k42.value.len(), 8192);
+
+        let _ = sd_tx.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_migrate_with_auth_rbac_preserves_users_roles_and_permissions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind p");
+        let peer_addr = p_sock.local_addr().expect("p addr");
+        drop(p_sock);
+        let c_sock = TcpListener::bind("127.0.0.1:0").await.expect("bind c");
+        let client_addr = c_sock.local_addr().expect("c addr");
+        drop(c_sock);
+
+        let cfg = ServerConfig {
+            node_id: 1,
+            name: "auth-mig-src".into(),
+            cluster_id: 1,
+            listen_client_addr: client_addr,
+            listen_peer_addr: peer_addr,
+            metrics_addr: None,
+            data_dir: tmp.path().join("src-data"),
+            peers: vec![PeerSpec {
+                id: 1,
+                name: "auth-mig-src".into(),
+                peer_addr,
+                client_addr,
+            }],
+            wal_sync_mode: SyncMode::None,
+            wal_segment_size: 4 * 1024 * 1024,
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 30,
+            snapshot_entries: 0,
+            lease_read_enabled: true,
+            peer_latency_ms: 0,
+            quota_backend_bytes: -1,
+            cold_cache_bytes: 1024 * 1024,
+            cold_segment_bytes: 1024 * 1024,
+            snapshot_rate_bytes_per_sec: 0,
+            watch_progress_notify_interval_secs: 10,
+            initial_cluster_state_existing: false,
+            client_tls: TlsConfig::default(),
+            peer_tls: TlsConfig::default(),
+            tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
+        };
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let node = crate::KvoxNode::start(cfg, sd_rx.clone()).expect("start src");
+        let srv_node = std::sync::Arc::clone(&node);
+        let srv_sd = sd_rx.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = crate::h2grpc::serve_h2_grpc(client_addr, srv_node, None, srv_sd).await;
+        });
+        for _ in 0..50 {
+            if node.is_leader() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(node.is_leader());
+
+        let ch = Endpoint::from_shared(format!("http://{client_addr}"))
+            .expect("ep")
+            .connect()
+            .await
+            .expect("connect");
+        let mut auth = AuthClient::new(ch.clone());
+        let mut kv = KvClient::new(ch);
+
+        kv.put(etcdserverpb::PutRequest {
+            key: Bytes::from_static(b"app/cfg"),
+            value: Bytes::from_static(b"hello-auth"),
+            ..Default::default()
+        })
+        .await
+        .expect("put");
+
+        // Configure Auth + RBAC on source cluster
+        auth.user_add(etcdserverpb::AuthUserAddRequest {
+            name: "root".into(),
+            password: "root-pw".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("root user");
+        auth.role_add(etcdserverpb::AuthRoleAddRequest {
+            name: "root".into(),
+        })
+        .await
+        .expect("root role");
+        auth.user_grant_role(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "root".into(),
+            role: "root".into(),
+        })
+        .await
+        .expect("grant root");
+        auth.role_add(etcdserverpb::AuthRoleAddRequest {
+            name: "app-rw".into(),
+        })
+        .await
+        .expect("app-rw role");
+        auth.role_grant_permission(etcdserverpb::AuthRoleGrantPermissionRequest {
+            name: "app-rw".into(),
+            perm: Some(authpb::Permission {
+                perm_type: authpb::permission::Type::Readwrite as i32,
+                key: Bytes::from_static(b"app/"),
+                range_end: Bytes::from_static(b"app0"),
+            }),
+        })
+        .await
+        .expect("grant perm");
+        auth.user_add(etcdserverpb::AuthUserAddRequest {
+            name: "alice".into(),
+            password: "alice-pw".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("alice");
+        auth.user_grant_role(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "alice".into(),
+            role: "app-rw".into(),
+        })
+        .await
+        .expect("grant alice");
+        auth.auth_enable(etcdserverpb::AuthEnableRequest {})
+            .await
+            .expect("enable");
+
+        let out_snap = tmp.path().join("auth-migrated.ksdb");
+        let summary = run_migrate(MigrateOptions {
+            from_endpoints: vec![format!("http://{client_addr}")],
+            from_tls: TlsConfig::default(),
+            from_user: Some("root:root-pw".into()),
+            page_size: 100,
+            revision: 0,
+            out_path: Some(out_snap.clone()),
+            to_endpoints: Vec::new(),
+            to_tls: TlsConfig::default(),
+            to_user: None,
+            include_auth: true,
+        })
+        .await
+        .expect("migrate with auth");
+
+        assert!(summary.source_auth_enabled);
+        assert!(summary.auth_migrated);
+        assert_eq!(summary.users_migrated, 2);
+        assert_eq!(summary.roles_migrated, 2);
+        assert_eq!(summary.permissions_migrated, 1);
+
+        // Restore KSDB snapshot and verify Auth/RBAC rules survived identically!
+        let restored_dir = tmp.path().join("restored-auth");
+        let peers = vec![PeerSpec {
+            id: 1,
+            name: "r1".into(),
+            peer_addr: "127.0.0.1:29301".parse::<SocketAddr>().expect("addr"),
+            client_addr: "127.0.0.1:29401".parse::<SocketAddr>().expect("addr"),
+        }];
+        restore_offline_snapshot(
+            &out_snap,
+            &restored_dir,
+            1,
+            "r1".into(),
+            &peers,
+            false,
+            false,
+            SyncMode::None,
+        )
+        .expect("restore");
+
+        let cold = std::sync::Arc::new(
+            kvox_storage::DiskColdLog::open(kvox_storage::ColdLogConfig::new(
+                restored_dir.join("cold"),
+                SyncMode::None,
+            ))
+            .expect("open cold"),
+        );
+        let restored_mvcc = MvccStore::with_cold_backend(cold, kvox_mvcc::MvccConfig::default());
+        let ss = kvox_storage::SnapshotStore::open(restored_dir.join("snap"), SyncMode::None)
+            .expect("ss");
+        let (base, _) = ss.load_latest_chain().expect("chain").expect("some");
+        let (_, _, app) = kvox_consensus::decode_snapshot_envelope_v2(&base.data);
+        restored_mvcc.restore_snapshot(&app).expect("restore mvcc");
+
+        assert!(restored_mvcc.is_auth_enabled());
+        // root password preserved from `--user root:root-pw`!
+        assert!(restored_mvcc
+            .auth_authenticate("root", "root-pw", 1000)
+            .is_ok());
+        // alice preserved for mTLS CN RBAC with exact prefix permissions!
+        assert!(restored_mvcc.auth_verify_cert_cn("alice").is_ok());
+        assert!(restored_mvcc.auth_is_range_permitted("alice", b"app/x", b"", true));
+        assert!(!restored_mvcc.auth_is_range_permitted("alice", b"secret/x", b"", false));
 
         let _ = sd_tx.send(true);
         let _ = srv_task.await;

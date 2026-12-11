@@ -100,6 +100,38 @@ impl KeyRange {
         }
     }
 
+    /// If this range is mathematically equivalent to a prefix match (`k.starts_with(prefix)`),
+    /// returns `Some(prefix)` with zero allocations.
+    ///
+    /// Matches both standard etcd prefix ranges `[p, prefix_end(p))` and all-`0xff` prefixes
+    /// `[0xff.., +inf)`.
+    #[inline]
+    pub fn as_prefix(&self) -> Option<&[u8]> {
+        let Self::Range { start, end } = self else {
+            return None;
+        };
+        if start.is_empty() {
+            return None;
+        }
+        match start.iter().rposition(|&b| b < 0xff) {
+            None => {
+                if end.is_none() {
+                    Some(start.as_ref())
+                } else {
+                    None
+                }
+            }
+            Some(idx) => {
+                let e = end.as_deref()?;
+                if e.len() == idx + 1 && e[..idx] == start[..idx] && e[idx] == start[idx] + 1 {
+                    Some(start.as_ref())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     pub fn bounds(&self) -> (Bound<Bytes>, Bound<Bytes>) {
         match self {
             Self::All => (Bound::Unbounded, Bound::Unbounded),
@@ -157,5 +189,17 @@ mod tests {
         let all = KeyRange::from_etcd(Bytes::from_static(&[0]), Bytes::from_static(&[0]));
         assert_eq!(all, KeyRange::All);
         assert!(all.overlaps(&a));
+
+        assert_eq!(prefix_foo.as_prefix(), Some(b"foo/".as_slice()));
+        let prefix_ff =
+            KeyRange::from_etcd(Bytes::from_static(&[b'a', 0xff]), prefix_end(&[b'a', 0xff]));
+        assert_eq!(prefix_ff.as_prefix(), Some([b'a', 0xff].as_slice()));
+        let prefix_all_ff =
+            KeyRange::from_etcd(Bytes::from_static(&[0xff, 0xff]), prefix_end(&[0xff, 0xff]));
+        assert_eq!(prefix_all_ff.as_prefix(), Some([0xff, 0xff].as_slice()));
+        let arbitrary = KeyRange::from_etcd(Bytes::from_static(b"a"), Bytes::from_static(b"z"));
+        assert_eq!(arbitrary.as_prefix(), None);
+        assert_eq!(a.as_prefix(), None);
+        assert_eq!(all.as_prefix(), None);
     }
 }

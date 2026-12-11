@@ -93,6 +93,11 @@ pub struct RaftCore {
 
     // CURP speculative pool
     spec_pool: SpecPool,
+    /// Highest Raft log index appended that is NOT tracked in `spec_pool` (normal Raft
+    /// proposals, conflicting CURP entries, or conf changes). When `applied_index >=
+    /// last_non_curp_index`, every unapplied entry is in `spec_pool`, allowing exact
+    /// speculative evaluation for conflict-free `DeleteRange` and `Txn` fast-path commands.
+    last_non_curp_index: LogIndex,
 
     // Staging buffers for Ready
     next_batch_id: u64,
@@ -249,6 +254,7 @@ impl RaftCore {
             current_read_round: 0,
             pending_reads: VecDeque::new(),
             spec_pool,
+            last_non_curp_index: persisted_index,
             next_batch_id: 1,
             dirty_hard_state: false,
             dirty_cluster_config: None,
@@ -445,6 +451,11 @@ impl RaftCore {
         self.spec_pool.len()
     }
 
+    #[inline]
+    pub fn last_non_curp_index(&self) -> LogIndex {
+        self.last_non_curp_index
+    }
+
     pub fn committed_curp_snapshot_ids(&self) -> Vec<ProposeId> {
         self.committed_curp_in_term.clone()
     }
@@ -593,6 +604,7 @@ impl RaftCore {
             };
             self.log.append(entry.clone());
             self.pending_entries.push(entry);
+            self.last_non_curp_index = idx;
             indices.push(idx);
         }
         // Immediately pipeline AppendEntries to followers IN PARALLEL with local WAL sync!
@@ -685,6 +697,7 @@ impl RaftCore {
         self.log.append(entry.clone());
         self.pending_entries.push(entry);
         self.pending_conf_index = idx;
+        self.last_non_curp_index = idx;
         self.broadcast_append(now_ms, false);
         Ok(idx)
     }
@@ -775,6 +788,7 @@ impl RaftCore {
                 };
                 self.log.append(entry.clone());
                 self.pending_entries.push(entry);
+                self.last_non_curp_index = idx;
                 self.broadcast_append(now_ms, false);
                 Some(idx)
             } else {

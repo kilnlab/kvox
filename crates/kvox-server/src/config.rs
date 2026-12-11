@@ -44,6 +44,11 @@ pub fn parse_url_socket_addr(raw: &str) -> Result<SocketAddr, String> {
             .map_err(|e| format!("invalid port in '{raw}': {e}"))?;
         return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
     }
+    if let Ok(mut addrs) = std::net::ToSocketAddrs::to_socket_addrs(host_port) {
+        if let Some(addr) = addrs.next() {
+            return Ok(addr);
+        }
+    }
     Err(format!("invalid socket address '{raw}'"))
 }
 

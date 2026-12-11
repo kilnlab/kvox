@@ -1,0 +1,193 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.5.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-binaries:
+    name: Build Release Archive (${{ matrix.asset_target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            asset_target: linux-x86_64
+            cross_linux_arm64: false
+          - os: ubuntu-latest
+            rust_target: aarch64-unknown-linux-gnu
+            asset_target: linux-aarch64
+            cross_linux_arm64: true
+          - os: macos-latest
+            rust_target: aarch64-apple-darwin
+            asset_target: darwin-aarch64
+            cross_linux_arm64: false
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Linux build & cross-compile dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.cross_linux_arm64 }}" = "true" ]; then
+            sudo apt-get install -y --no-install-recommends protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          else
+            sudo apt-get install -y --no-install-recommends protobuf-compiler
+          fi
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.rust_target }}
+
+      - name: Build release binaries
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target ${{ matrix.rust_target }} --bin kvox --bin kvoxutl
+
+      - name: Package tar.gz archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          STAGE="kvox-${TAG}-${{ matrix.asset_target }}"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.rust_target }}/release/kvox" "${STAGE}/kvox"
+          cp "target/${{ matrix.rust_target }}/release/kvoxutl" "${STAGE}/kvoxutl"
+          cp LICENSE README.md CHANGELOG.md "${STAGE}/"
+          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          mkdir -p dist
+          mv "${STAGE}.tar.gz" dist/
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.asset_target }}
+          path: dist/*.tar.gz
+
+  publish-github-release:
+    name: Publish GitHub Release + SHA256SUMS
+    needs: [build-binaries]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+
+  publish-container-images:
+    name: Build & Push Multi-Arch GHCR Images (runtime & distroless)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (runtime)
+        id: meta-runtime
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/spoonnotfound/kvox
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=runtime
+
+      - name: Build and push multi-arch runtime image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta-runtime.outputs.tags }}
+          labels: ${{ steps.meta-runtime.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Extract metadata (distroless)
+        id: meta-distroless
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/spoonnotfound/kvox
+          tags: |
+            type=semver,pattern={{version}}-distroless
+            type=semver,pattern={{major}}.{{minor}}-distroless
+            type=raw,value=distroless
+
+      - name: Build and push multi-arch distroless image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: distroless
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta-distroless.outputs.tags }}
+          labels: ${{ steps.meta-distroless.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

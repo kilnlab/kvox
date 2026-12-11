@@ -1,4 +1,4 @@
-.PHONY: bootstrap check fmt clippy test sim compat chaos k8s bench build-release clean
+.PHONY: bootstrap check fmt clippy test sim compat chaos k8s bench proxy-wan helm-lint build-release clean
 
 bootstrap:
 	bash scripts/bootstrap-tools.sh
@@ -31,6 +31,12 @@ k8s: build-release
 
 bench: build-release
 	bash scripts/bench-vs-etcd.sh
+
+proxy-wan: build-release
+	bash scripts/test-proxy-wan.sh
+
+helm-lint:
+	helm lint charts/kvox && helm template kvox charts/kvox >/dev/null
 
 clean:
 	cargo clean

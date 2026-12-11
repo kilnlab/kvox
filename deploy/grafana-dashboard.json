@@ -1,0 +1,241 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Production observability dashboard for kvox (v0.5.0+): QPS, p99/p999 RPC latency, WAL fsync latency, CURP 1-RTT & LeaseRead hit rates, MVCC hot/cold memory, Watch unsynced/fanout, Raft health, and TLS hot-reloads.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "Cluster Health & Security Overview",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "options": { "0": { "color": "red", "text": "NO LEADER" } }, "type": "value" },
+            { "options": { "1": { "color": "green", "text": "HEALTHY (1 Leader)" } }, "type": "value" }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "id": 1,
+      "targets": [{ "expr": "sum(kvox_raft_is_leader)", "legendFormat": "Leaders" }],
+      "title": "Cluster Leader Status",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "none" } },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "id": 2,
+      "targets": [{ "expr": "max(kvox_raft_term)", "legendFormat": "Raft Term" }],
+      "title": "Current Raft Term",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "id": 3,
+      "targets": [{ "expr": "max(kvox_mvcc_nospace_alarm)", "legendFormat": "NOSPACE" }],
+      "title": "NOSPACE Quota Alarm",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "none" } },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "id": 4,
+      "targets": [{ "expr": "sum(kvox_watch_active_watchers)", "legendFormat": "Active" }],
+      "title": "Active Watchers",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "orange", "value": 1 }, { "color": "red", "value": 50 }] }
+        }
+      },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "id": 5,
+      "targets": [{ "expr": "sum(kvox_watch_unsynced_watchers)", "legendFormat": "Unsynced" }],
+      "title": "Unsynced Slow Watchers",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "none" } },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "id": 6,
+      "targets": [{ "expr": "sum(kvox_tls_reloads_total)", "legendFormat": "TLS Reloads" }],
+      "title": "TLS Hot-Reloads Total",
+      "type": "stat"
+    },
+    {
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 },
+      "id": 101,
+      "title": "Throughput & Tail Latency (QPS, p99/p999, WAL fsync)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 6 },
+      "id": 10,
+      "targets": [
+        { "expr": "sum(rate(kvox_kv_range_total[1m]))", "legendFormat": "Range QPS" },
+        { "expr": "sum(rate(kvox_kv_put_total[1m]))", "legendFormat": "Put QPS" },
+        { "expr": "sum(rate(kvox_kv_delete_total[1m]))", "legendFormat": "Delete QPS" },
+        { "expr": "sum(rate(kvox_kv_txn_total[1m]))", "legendFormat": "Txn QPS" },
+        { "expr": "sum(rate(kvox_kv_compact_total[1m]))", "legendFormat": "Compact QPS" }
+      ],
+      "title": "KV Operations QPS",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 6 },
+      "id": 11,
+      "targets": [
+        { "expr": "histogram_quantile(0.99, sum by (le, op) (rate(kvox_request_duration_seconds_bucket[1m])))", "legendFormat": "{{op}} p99" },
+        { "expr": "histogram_quantile(0.999, sum by (le, op) (rate(kvox_request_duration_seconds_bucket[1m])))", "legendFormat": "{{op}} p999" }
+      ],
+      "title": "RPC Latency p99 / p999",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 6 },
+      "id": 12,
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le, instance) (rate(kvox_wal_fsync_duration_seconds_bucket[1m])))", "legendFormat": "{{instance}} fsync p50" },
+        { "expr": "histogram_quantile(0.99, sum by (le, instance) (rate(kvox_wal_fsync_duration_seconds_bucket[1m])))", "legendFormat": "{{instance}} fsync p99" },
+        { "expr": "rate(kvox_wal_fsync_duration_seconds_sum[1m]) / clamp_min(rate(kvox_wal_fsync_total[1m]), 1e-9)", "legendFormat": "{{instance}} fsync avg" }
+      ],
+      "title": "WAL F_FULLFSYNC / fdatasync Latency",
+      "type": "timeseries"
+    },
+    {
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 14 },
+      "id": 102,
+      "title": "Consensus Fast Paths (CURP 1-RTT & LeaseRead 0-RTT)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "max": 1, "min": 0, "unit": "percentunit" } },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 15 },
+      "id": 20,
+      "targets": [
+        {
+          "expr": "sum(rate(kvox_curp_fast_path_total[1m])) / clamp_min(sum(rate(kvox_curp_fast_path_total[1m])) + sum(rate(kvox_curp_slow_path_total[1m])), 1e-9)",
+          "legendFormat": "CURP 1-RTT Hit Ratio"
+        }
+      ],
+      "title": "CURP 1-RTT Fast-Path Hit Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "max": 1, "min": 0, "unit": "percentunit" } },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 15 },
+      "id": 21,
+      "targets": [
+        {
+          "expr": "sum(rate(kvox_lease_read_hits_total[1m])) / clamp_min(sum(rate(kvox_lease_read_hits_total[1m])) + sum(rate(kvox_read_index_fallbacks_total[1m])), 1e-9)",
+          "legendFormat": "LeaseRead 0-RTT Hit Ratio"
+        }
+      ],
+      "title": "LeaseRead 0-RTT Hit Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "none" } },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 15 },
+      "id": 22,
+      "targets": [
+        { "expr": "kvox_raft_commit_index - kvox_raft_applied_index", "legendFormat": "{{instance}} apply lag" },
+        { "expr": "rate(kvox_raft_proposals_total[1m]) / clamp_min(rate(kvox_raft_batches_total[1m]), 1e-9)", "legendFormat": "{{instance}} avg batch size" }
+      ],
+      "title": "Raft Apply Lag & Group-Commit Batching",
+      "type": "timeseries"
+    },
+    {
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 22 },
+      "id": 103,
+      "title": "MVCC Tiered Memory & Watch Hub Scalability",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 23 },
+      "id": 30,
+      "targets": [
+        { "expr": "kvox_mvcc_hot_ram_bytes", "legendFormat": "{{instance}} Hot RAM" },
+        { "expr": "kvox_mvcc_cold_disk_bytes", "legendFormat": "{{instance}} Cold Disk (ValueLog)" },
+        { "expr": "kvox_mvcc_db_size_bytes", "legendFormat": "{{instance}} Total Logical DB" }
+      ],
+      "title": "MVCC Hot RAM vs Cold Disk Tier",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "none" } },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 23 },
+      "id": 31,
+      "targets": [
+        { "expr": "kvox_watch_active_watchers", "legendFormat": "{{instance}} active watchers" },
+        { "expr": "kvox_watch_unsynced_watchers", "legendFormat": "{{instance}} unsynced watchers" },
+        { "expr": "rate(kvox_watch_events_sent_total[1m])", "legendFormat": "{{instance}} events/s" },
+        { "expr": "rate(kvox_watch_slow_recoveries_total[5m])", "legendFormat": "{{instance}} slow recoveries/s" }
+      ],
+      "title": "Watch Hub Fan-Out, Unsynced Backlog & Slow Recoveries",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["kvox", "etcd", "raft", "curp", "storage"],
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "query": "prometheus",
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": { "from": "now-15m", "to": "now" },
+  "title": "kvox Distributed KV Store Overview",
+  "uid": "kvox-cluster-overview",
+  "version": 1
+}

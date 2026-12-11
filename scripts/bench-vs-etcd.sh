@@ -312,6 +312,7 @@ CUR_REV=$("$ETCDCTL" --endpoints="$ETCD_LEADER" endpoint status --write-out=json
 echo "    [etcd] 3-node RSS after Compact + Watch fan-out: $(sum_rss_mb) MB"
 
 stop_cluster
+rm -rf "$TMPDIR"/etcd-n*
 
 echo ""
 echo ">>> [B] Starting 3-Node kvox Cluster (--wal-sync-mode=${SYNC_MODE})..."
@@ -358,6 +359,7 @@ CUR_REV=$("$ETCDCTL" --endpoints="$KVOX_LEADER" endpoint status --write-out=json
 echo "    [kvox] 3-node RSS after Compact + Watch fan-out: $(sum_rss_mb) MB"
 
 stop_cluster
+rm -rf "$TMPDIR"/kvox-n*-0
 
 echo ""
 echo ">>> [C] WAN Geo-Distributed Benchmark (40ms inter-node RTT = 20ms one-way)..."
@@ -369,6 +371,7 @@ echo "--- [WAN 40ms RTT] Native CURP 1-RTT Fast Path Put (parallel broadcast Lea
 "$KVOX_BENCH" --endpoints="$KVOX_ALL" --clients=8 wan-write --one-way-ms=20 --mode=curp --ops-per-client=20
 
 stop_cluster
+rm -rf "$TMPDIR"/kvox-n*-20
 
 echo ""
 echo ">>> [D] Full-Link Client mTLS + Peer mTLS: 3-Node Stock Go etcd v3.7.4..."
@@ -404,6 +407,7 @@ echo "--- [etcd mTLS] 5. Unified kvox-bench: Mixed 80% Linearizable Range / 20% 
 "$KVOX_BENCH" "${TLS_FLAGS[@]}" --endpoints="$ETCD_TLS_LEADER" --conns=16 --clients=128 --warmup-secs="$WARMUP" --duration-secs="$DURATION" mixed --key-space=1000 --val-size=64 --write-pct=20
 
 stop_cluster
+rm -rf "$TMPDIR"/etcd-tls-n*
 
 echo ""
 echo ">>> [E] Full-Link Client mTLS + Peer mTLS (pure rustls/ring): 3-Node kvox Cluster (--wal-sync-mode=${SYNC_MODE})..."

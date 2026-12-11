@@ -18,4 +18,7 @@ pub use error::{Result, StorageError};
 pub use fsync::{set_nocache, SyncMode};
 pub use pacer::{write_rate_limited, IoPacer};
 pub use snapshot::{Snapshot, SnapshotKind, SnapshotStore, DEFAULT_SNAP_RATE_BYTES_PER_SEC};
-pub use wal::{GroupCommitWal, Wal, WalConfig, WalMetrics, WalMetricsSnapshot, WalRecovery};
+pub use wal::{
+    GroupCommitWal, Wal, WalConfig, WalMetrics, WalMetricsSnapshot, WalRecovery,
+    WAL_FSYNC_BUCKET_BOUNDS_US,
+};

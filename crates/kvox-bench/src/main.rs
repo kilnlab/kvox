@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
-use fast_h2::{run_pipelined_h2_conn, PreEncodedHeaders};
+use fast_h2::{run_pipelined_h2_conn, run_pipelined_h2_conn_exact, PreEncodedHeaders};
 use hdrhistogram::Histogram;
 use kvox_client::KvoxClient;
 use kvox_proto::etcdserverpb;
@@ -115,6 +115,30 @@ enum BenchCmd {
         watchers: usize,
         #[arg(long, default_value_t = 200)]
         puts: usize,
+    },
+    /// Large-scale K8s-style prefix Watch scalability benchmark (e.g. 5,000 prefix watchers).
+    PrefixWatch {
+        /// Number of distinct prefix watchers to register (e.g. 5000).
+        #[arg(long, default_value_t = 5000)]
+        watchers: usize,
+        /// Number of multiplexed gRPC Watch streams carrying the watchers.
+        #[arg(long, default_value_t = 20)]
+        streams: usize,
+        /// Total Puts written across watched prefixes during steady-state measurement.
+        #[arg(long, default_value_t = 10000)]
+        puts: usize,
+        /// Number of concurrent writer tasks.
+        #[arg(long, default_value_t = 64)]
+        writers: usize,
+    },
+    /// Live end-to-end slow Watch backpressure (zero-drop replay) & Compact cancellation verifier.
+    WatchBackpressure {
+        /// Number of Puts written while Watch client consumption is intentionally blocked.
+        #[arg(long, default_value_t = 2200)]
+        puts: usize,
+        /// Key prefix watched by the slow consumer.
+        #[arg(long, default_value = "slowbp/")]
+        prefix: String,
     },
     /// WAN (30-50ms RTT) non-conflicting write benchmark: 2-RTT Raft vs 1-RTT CURP.
     WanWrite {
@@ -819,6 +843,370 @@ async fn main() -> anyhow::Result<()> {
             let elapsed = t_start.elapsed();
             let s = build_summary("watch-fanout", &total, 0, elapsed, None);
             print_summary(&s, cli.json);
+        }
+
+        BenchCmd::PrefixWatch {
+            watchers,
+            streams,
+            puts,
+            writers,
+        } => {
+            fn bench_prefix_end(prefix: &[u8]) -> Bytes {
+                let mut end = prefix.to_vec();
+                while let Some(last) = end.last_mut() {
+                    if *last < 0xff {
+                        *last += 1;
+                        return Bytes::from(end);
+                    }
+                    end.pop();
+                }
+                Bytes::from_static(&[0u8])
+            }
+
+            let num_streams = streams.max(1).min(watchers.max(1));
+            let pool = connect_pool(&endpoints, cli.conns.max(16), &tls).await?;
+            let (created_tx, mut created_rx) = mpsc::channel::<()>(watchers.clamp(64, 4096));
+            let received_total = Arc::new(AtomicU64::new(0));
+            let out_of_order = Arc::new(AtomicU64::new(0));
+            let target_puts = puts as u64;
+
+            let mut s_handles = Vec::with_capacity(num_streams);
+            let mut per_stream_expected = vec![0usize; num_streams];
+            for p_idx in 0..puts {
+                let w_idx = p_idx % watchers;
+                per_stream_expected[w_idx % num_streams] += 1;
+            }
+
+            for s_idx in 0..num_streams {
+                let ch = pool[s_idx % pool.len()].clone();
+                let c_tx = created_tx.clone();
+                let expected_evs = per_stream_expected[s_idx];
+                let recv_cnt = Arc::clone(&received_total);
+                let ooo_cnt = Arc::clone(&out_of_order);
+
+                let my_prefixes: Vec<usize> =
+                    (0..watchers).filter(|w| w % num_streams == s_idx).collect();
+
+                s_handles.push(tokio::spawn(async move {
+                    let mut wc = WatchClient::new(ch);
+                    let (req_tx, req_rx) = mpsc::channel(my_prefixes.len().max(16));
+                    let mut stream = wc.watch(ReceiverStream::new(req_rx)).await?.into_inner();
+                    for w_idx in &my_prefixes {
+                        let p = format!("/registry/pods/ns-{w_idx:05}/");
+                        let range_end = bench_prefix_end(p.as_bytes());
+                        req_tx
+                            .send(etcdserverpb::WatchRequest {
+                                request_union: Some(
+                                    etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                                        etcdserverpb::WatchCreateRequest {
+                                            key: Bytes::from(p),
+                                            range_end,
+                                            ..Default::default()
+                                        },
+                                    ),
+                                ),
+                            })
+                            .await?;
+                    }
+
+                    let mut created_here = 0usize;
+                    let mut got_here = 0usize;
+                    let mut last_rev_by_wid: std::collections::HashMap<i64, i64> =
+                        std::collections::HashMap::new();
+                    let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+
+                    while created_here < my_prefixes.len() || got_here < expected_evs {
+                        let Some(item) =
+                            tokio::time::timeout(Duration::from_secs(30), stream.next()).await?
+                        else {
+                            anyhow::bail!(
+                                "watch stream {s_idx} closed early (got {got_here}/{expected_evs})"
+                            );
+                        };
+                        let resp = item?;
+                        if resp.created {
+                            created_here += 1;
+                            let _ = c_tx.send(()).await;
+                            continue;
+                        }
+                        if resp.canceled {
+                            anyhow::bail!(
+                                "unexpected watch cancel on stream {s_idx}: {}",
+                                resp.cancel_reason
+                            );
+                        }
+                        let wid = resp.watch_id;
+                        for ev in &resp.events {
+                            if let Some(ref kv) = ev.kv {
+                                let prev = last_rev_by_wid.entry(wid).or_insert(0);
+                                if kv.mod_revision < *prev {
+                                    ooo_cnt.fetch_add(1, Ordering::Relaxed);
+                                }
+                                *prev = kv.mod_revision;
+                                if kv.value.len() >= 8 {
+                                    let sent_ns = u64::from_le_bytes(
+                                        kv.value[0..8].try_into().unwrap_or([0; 8]),
+                                    );
+                                    let now_ns = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_nanos()
+                                        as u64;
+                                    let lat_us = now_ns.saturating_sub(sent_ns) / 1000;
+                                    let _ = hist.record(lat_us.clamp(1, 60_000_000));
+                                }
+                                got_here += 1;
+                                recv_cnt.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    drop(req_tx);
+                    anyhow::Ok(hist)
+                }));
+            }
+
+            // Wait until ALL `watchers` prefix watchers are registered & acknowledged!
+            let reg_t0 = Instant::now();
+            let mut ready = 0usize;
+            while ready < watchers {
+                if tokio::time::timeout(Duration::from_secs(30), created_rx.recv())
+                    .await?
+                    .is_some()
+                {
+                    ready += 1;
+                } else {
+                    anyhow::bail!("watcher registration aborted at {ready}/{watchers}");
+                }
+            }
+            let reg_ms = reg_t0.elapsed().as_secs_f64() * 1000.0;
+
+            // Launch pipelined fast_h2 writer connections across all watched prefixes!
+            let next_put = Arc::new(AtomicU64::new(0));
+            let write_conns = cli.conns.max(1).min(writers.max(1));
+            let inflight_per_conn = (writers / write_conns).max(1);
+            let mut w_tasks = Vec::with_capacity(write_conns);
+            let t_start = Instant::now();
+            for c in 0..write_conns {
+                let ep = endpoints[c % endpoints.len()].clone();
+                let auth = ep
+                    .strip_prefix("http://")
+                    .or_else(|| ep.strip_prefix("https://"))
+                    .unwrap_or(&ep)
+                    .to_string();
+                let hdrs = Arc::new(vec![PreEncodedHeaders::new_with_scheme(
+                    &auth,
+                    "/etcdserverpb.KV/Put",
+                    is_https,
+                )]);
+                let counter = Arc::clone(&next_put);
+                let conn_tls = h2_tls.clone();
+                w_tasks.push(tokio::spawn(async move {
+                    run_pipelined_h2_conn_exact(ep, hdrs, inflight_per_conn, conn_tls, move || {
+                        let idx = counter.fetch_add(1, Ordering::Relaxed);
+                        if idx >= target_puts {
+                            return None;
+                        }
+                        let w_idx = (idx as usize) % watchers;
+                        let key = Bytes::from(format!("/registry/pods/ns-{w_idx:05}/pod-{idx:06}"));
+                        let now_ns = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as u64;
+                        let mut val = Vec::with_capacity(64);
+                        val.extend_from_slice(&now_ns.to_le_bytes());
+                        val.extend_from_slice(&idx.to_le_bytes());
+                        val.resize(64, b'p');
+                        let req = etcdserverpb::PutRequest {
+                            key,
+                            value: Bytes::from(val),
+                            ..Default::default()
+                        };
+                        Some((0, Bytes::from(req.encode_to_vec())))
+                    })
+                    .await
+                }));
+            }
+
+            let mut write_hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+            let mut write_errs = 0u64;
+            for h in w_tasks {
+                let (wh, we) = h.await??;
+                write_hist.add(&wh)?;
+                write_errs += we;
+            }
+            anyhow::ensure!(write_errs == 0, "prefix-watch write errors: {write_errs}");
+            let write_elapsed = t_start.elapsed();
+
+            let mut delivery_hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)?;
+            for h in s_handles {
+                delivery_hist.add(&h.await??)?;
+            }
+            let total_elapsed = t_start.elapsed();
+
+            let got = received_total.load(Ordering::Relaxed);
+            let ooo = out_of_order.load(Ordering::Relaxed);
+            anyhow::ensure!(
+                got == target_puts,
+                "prefix-watch event loss: received {got} != {target_puts}"
+            );
+            anyhow::ensure!(ooo == 0, "prefix-watch out-of-order events: {ooo}");
+
+            let ws = build_summary(
+                &format!("prefix-watch-writes(W={watchers})"),
+                &write_hist,
+                0,
+                write_elapsed,
+                None,
+            );
+            let ds = build_summary(
+                &format!("prefix-watch-delivery(W={watchers})"),
+                &delivery_hist,
+                0,
+                total_elapsed,
+                None,
+            );
+            println!(
+                "Registered {watchers} prefix watchers across {num_streams} streams in {reg_ms:.1}ms (events={got}/{target_puts}, ooo={ooo})"
+            );
+            print_summary(&ws, cli.json);
+            print_summary(&ds, cli.json);
+        }
+
+        BenchCmd::WatchBackpressure { puts, prefix } => {
+            fn bp_prefix_end(p: &[u8]) -> Bytes {
+                let mut end = p.to_vec();
+                while let Some(last) = end.last_mut() {
+                    if *last < 0xff {
+                        *last += 1;
+                        return Bytes::from(end);
+                    }
+                    end.pop();
+                }
+                Bytes::from_static(&[0u8])
+            }
+
+            let scheme = if tls.is_enabled() { "https" } else { "http" };
+            let ep_raw = endpoints[0]
+                .strip_prefix("http://")
+                .or_else(|| endpoints[0].strip_prefix("https://"))
+                .unwrap_or(&endpoints[0]);
+            let uri = format!("{scheme}://{ep_raw}");
+            let domain = ep_raw.split(':').next().unwrap_or("127.0.0.1");
+
+            // Connect slow Watch client with standard 64 KiB RFC 7540 window.
+            let mut w_ep = Endpoint::from_shared(uri.clone())?
+                .tcp_nodelay(true)
+                .initial_connection_window_size(65_535)
+                .initial_stream_window_size(65_535);
+            if let Some(tcfg) = tls.build_tonic_tls(domain)? {
+                w_ep = w_ep.tls_config(tcfg)?;
+            }
+            let watch_ch = w_ep.connect().await?;
+            let write_pool = connect_pool(&endpoints, 2, &tls).await?;
+            let mut wc = WatchClient::new(watch_ch);
+            let mut kv = KvClient::new(write_pool[0].clone());
+
+            let (req_tx, req_rx) = mpsc::channel(8);
+            req_tx
+                .send(etcdserverpb::WatchRequest {
+                    request_union: Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                        etcdserverpb::WatchCreateRequest {
+                            key: Bytes::from(prefix.clone()),
+                            range_end: bp_prefix_end(prefix.as_bytes()),
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .await?;
+            let mut stream = wc.watch(ReceiverStream::new(req_rx)).await?.into_inner();
+            let created = stream
+                .next()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("watch closed before created"))??;
+            anyhow::ensure!(created.created, "expected created WatchResponse");
+
+            // 1. Write `puts` (~1 KiB each) while Watch client does NOT read -> triggers backpressure!
+            let pad = "B".repeat(900);
+            for i in 1..=puts {
+                kv.put(etcdserverpb::PutRequest {
+                    key: Bytes::from(format!("{prefix}k-{:04}", i % 100)),
+                    value: Bytes::from(format!("{i:06}:{pad}")),
+                    ..Default::default()
+                })
+                .await?;
+            }
+
+            // Resume consumption and assert 100% continuous gap-free delivery!
+            let mut got = 0usize;
+            let mut prev_rev = 0i64;
+            while got < puts {
+                let resp = tokio::time::timeout(Duration::from_secs(20), stream.next())
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("stream closed early at {got}/{puts}"))??;
+                anyhow::ensure!(
+                    !resp.canceled,
+                    "unexpected watch cancel: {}",
+                    resp.cancel_reason
+                );
+                for ev in resp.events {
+                    let kv_pb = ev.kv.ok_or_else(|| anyhow::anyhow!("missing kv"))?;
+                    anyhow::ensure!(
+                        kv_pb.mod_revision > prev_rev,
+                        "non-monotonic revision {} <= {}",
+                        kv_pb.mod_revision,
+                        prev_rev
+                    );
+                    prev_rev = kv_pb.mod_revision;
+                    let s = std::str::from_utf8(&kv_pb.value)?;
+                    let seq: usize = s[..6].parse()?;
+                    got += 1;
+                    anyhow::ensure!(
+                        seq == got,
+                        "event gap/reorder: got seq {seq}, expected {got}"
+                    );
+                }
+            }
+
+            // 2. Write 1,500 more Puts while blocked, then Compact past lagging rev -> expect compact_revision cancel!
+            let mut last_rev = 0i64;
+            for i in 1..=1_500usize {
+                let r = kv
+                    .put(etcdserverpb::PutRequest {
+                        key: Bytes::from(format!("{prefix}c-{:04}", i % 50)),
+                        value: Bytes::from(format!("{i:06}:{pad}")),
+                        ..Default::default()
+                    })
+                    .await?
+                    .into_inner();
+                last_rev = r.header.map_or(0, |h| h.revision);
+            }
+            let compact_target = last_rev - 5;
+            kv.compact(etcdserverpb::CompactionRequest {
+                revision: compact_target,
+                physical: false,
+            })
+            .await?;
+
+            let mut saw_cancel = false;
+            for _ in 0..2_000 {
+                let resp = tokio::time::timeout(Duration::from_secs(15), stream.next())
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("stream closed before compact cancel"))??;
+                if resp.canceled {
+                    anyhow::ensure!(
+                        resp.compact_revision == compact_target,
+                        "expected compact_revision={compact_target}, got {}",
+                        resp.compact_revision
+                    );
+                    saw_cancel = true;
+                    break;
+                }
+            }
+            anyhow::ensure!(saw_cancel, "did not receive compact_revision cancellation");
+            println!(
+                "PASS watch-backpressure: recovered {got}/{puts} continuous events with zero gaps + exact compact_revision={compact_target} cancel!"
+            );
+            drop(req_tx);
         }
 
         BenchCmd::WanWrite {

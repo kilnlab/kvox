@@ -1,0 +1,54 @@
+{{- if and .Values.tls.certManager.enabled .Values.tls.client.enabled (not .Values.tls.client.existingSecret) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "kvox.fullname" . }}-client-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kvox.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "kvox.clientTlsSecretName" . }}
+  duration: {{ .Values.tls.certManager.duration }}
+  renewBefore: {{ .Values.tls.certManager.renewBefore }}
+  commonName: {{ include "kvox.fullname" . }}
+  usages:
+    - server auth
+    - client auth
+  dnsNames:
+    - {{ include "kvox.fullname" . }}
+    - {{ include "kvox.fullname" . }}.{{ .Release.Namespace }}.svc
+    - {{ include "kvox.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local
+    - "*.{{ include "kvox.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local"
+    - localhost
+  ipAddresses:
+    - 127.0.0.1
+  issuerRef:
+    name: {{ .Values.tls.certManager.issuerRef.name }}
+    kind: {{ .Values.tls.certManager.issuerRef.kind }}
+{{- end }}
+{{- if and .Values.tls.certManager.enabled .Values.tls.peer.enabled (not .Values.tls.peer.existingSecret) }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "kvox.fullname" . }}-peer-tls
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kvox.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "kvox.peerTlsSecretName" . }}
+  duration: {{ .Values.tls.certManager.duration }}
+  renewBefore: {{ .Values.tls.certManager.renewBefore }}
+  commonName: {{ include "kvox.fullname" . }}-peer
+  usages:
+    - server auth
+    - client auth
+  dnsNames:
+    - "*.{{ include "kvox.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.cluster.local"
+    - localhost
+  ipAddresses:
+    - 127.0.0.1
+  issuerRef:
+    name: {{ .Values.tls.certManager.issuerRef.name }}
+    kind: {{ .Values.tls.certManager.issuerRef.kind }}
+{{- end }}

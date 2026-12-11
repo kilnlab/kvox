@@ -2,10 +2,62 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use kvox_storage::WalMetrics;
+use kvox_storage::{WalMetrics, WAL_FSYNC_BUCKET_BOUNDS_US};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+
+/// Prometheus histogram upper bounds (in microseconds) for RPC request duration.
+pub const REQ_LATENCY_BUCKET_BOUNDS_US: [u64; 11] = [
+    100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 500_000,
+];
+
+/// Lock-free fixed-bucket Prometheus latency histogram (~10ns per observation).
+#[derive(Debug, Default)]
+pub struct AtomicLatencyHistogram {
+    buckets: [AtomicU64; 11],
+    overflow: AtomicU64,
+    sum_ns: AtomicU64,
+    count: AtomicU64,
+}
+
+impl AtomicLatencyHistogram {
+    #[inline]
+    pub fn observe_ns(&self, elapsed_ns: u64) {
+        self.sum_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let us = elapsed_ns / 1_000;
+        for (i, &bound) in REQ_LATENCY_BUCKET_BOUNDS_US.iter().enumerate() {
+            if us <= bound {
+                self.buckets[i].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.overflow.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn render_prometheus(&self, metric_name: &str, op_label: &str, out: &mut String) {
+        use std::fmt::Write;
+        let mut cumulative = 0u64;
+        for (i, &bound_us) in REQ_LATENCY_BUCKET_BOUNDS_US.iter().enumerate() {
+            cumulative += self.buckets[i].load(Ordering::Relaxed);
+            let le = (bound_us as f64) / 1_000_000.0;
+            let _ = writeln!(
+                out,
+                "{metric_name}_bucket{{op=\"{op_label}\",le=\"{le}\"}} {cumulative}"
+            );
+        }
+        let total = self.count.load(Ordering::Relaxed);
+        let inf = cumulative.max(total);
+        let _ = writeln!(
+            out,
+            "{metric_name}_bucket{{op=\"{op_label}\",le=\"+Inf\"}} {inf}"
+        );
+        let sum_secs = (self.sum_ns.load(Ordering::Relaxed) as f64) / 1e9;
+        let _ = writeln!(out, "{metric_name}_sum{{op=\"{op_label}\"}} {sum_secs:.6}");
+        let _ = writeln!(out, "{metric_name}_count{{op=\"{op_label}\"}} {total}");
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
@@ -32,14 +84,20 @@ pub struct ServerMetrics {
     pub snapshots_full_total: AtomicU64,
     pub snapshots_delta_total: AtomicU64,
     pub watch_active_watchers: AtomicU64,
+    pub watch_unsynced_watchers: AtomicU64,
     pub watch_events_sent_total: AtomicU64,
+    pub watch_slow_recoveries_total: AtomicU64,
     pub tls_reloads_total: AtomicU64,
+    pub range_latency: AtomicLatencyHistogram,
+    pub put_latency: AtomicLatencyHistogram,
+    pub txn_latency: AtomicLatencyHistogram,
 }
 
 impl ServerMetrics {
     pub fn render_prometheus(&self, wal: &WalMetrics) -> String {
+        use std::fmt::Write;
         let w = wal.snapshot();
-        format!(
+        let mut out = format!(
             "# HELP kvox_kv_range_total Total KV Range requests\n\
              # TYPE kvox_kv_range_total counter\n\
              kvox_kv_range_total {}\n\
@@ -89,12 +147,16 @@ impl ServerMetrics {
              kvox_wal_fsync_total {}\n\
              # TYPE kvox_wal_bytes_written_total counter\n\
              kvox_wal_bytes_written_total {}\n\
-             # TYPE kvox_wal_fsync_duration_seconds_sum counter\n\
-             kvox_wal_fsync_duration_seconds_sum {:.6}\n\
              # TYPE kvox_watch_active_watchers gauge\n\
              kvox_watch_active_watchers {}\n\
+             # HELP kvox_watch_unsynced_watchers Watchers currently catching up from MVCC/ColdLog after backpressure or historical start_revision\n\
+             # TYPE kvox_watch_unsynced_watchers gauge\n\
+             kvox_watch_unsynced_watchers {}\n\
              # TYPE kvox_watch_events_sent_total counter\n\
              kvox_watch_events_sent_total {}\n\
+             # HELP kvox_watch_slow_recoveries_total Total slow watchers recovered from unsynced back to synced without event loss\n\
+             # TYPE kvox_watch_slow_recoveries_total counter\n\
+             kvox_watch_slow_recoveries_total {}\n\
              # TYPE kvox_tls_reloads_total counter\n\
              kvox_tls_reloads_total {}\n",
             self.kv_range_total.load(Ordering::Relaxed),
@@ -121,11 +183,50 @@ impl ServerMetrics {
             self.snapshots_delta_total.load(Ordering::Relaxed),
             w.fsync_count,
             w.bytes_written,
-            (w.total_fsync_ns as f64) / 1e9,
             self.watch_active_watchers.load(Ordering::Relaxed),
+            self.watch_unsynced_watchers.load(Ordering::Relaxed),
             self.watch_events_sent_total.load(Ordering::Relaxed),
+            self.watch_slow_recoveries_total.load(Ordering::Relaxed),
             self.tls_reloads_total.load(Ordering::Relaxed),
-        )
+        );
+
+        // WAL fsync duration Prometheus histogram
+        out.push_str("# TYPE kvox_wal_fsync_duration_seconds histogram\n");
+        let mut wal_cum = 0u64;
+        for (i, &bound_us) in WAL_FSYNC_BUCKET_BOUNDS_US.iter().enumerate() {
+            wal_cum += w.fsync_buckets[i];
+            let le = (bound_us as f64) / 1_000_000.0;
+            let _ = writeln!(
+                out,
+                "kvox_wal_fsync_duration_seconds_bucket{{le=\"{le}\"}} {wal_cum}"
+            );
+        }
+        let wal_inf = wal_cum.max(w.fsync_count);
+        let _ = writeln!(
+            out,
+            "kvox_wal_fsync_duration_seconds_bucket{{le=\"+Inf\"}} {wal_inf}"
+        );
+        let _ = writeln!(
+            out,
+            "kvox_wal_fsync_duration_seconds_sum {:.6}",
+            (w.total_fsync_ns as f64) / 1e9
+        );
+        let _ = writeln!(
+            out,
+            "kvox_wal_fsync_duration_seconds_count {}",
+            w.fsync_count
+        );
+
+        // Request latency Prometheus histograms
+        out.push_str("# TYPE kvox_request_duration_seconds histogram\n");
+        self.range_latency
+            .render_prometheus("kvox_request_duration_seconds", "range", &mut out);
+        self.put_latency
+            .render_prometheus("kvox_request_duration_seconds", "put", &mut out);
+        self.txn_latency
+            .render_prometheus("kvox_request_duration_seconds", "txn", &mut out);
+
+        out
     }
 }
 

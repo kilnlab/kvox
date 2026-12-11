@@ -1,0 +1,122 @@
+# Default production values for kvox Helm chart.
+
+replicaCount: 3
+
+image:
+  repository: ghcr.io/spoonnotfound/kvox
+  pullPolicy: IfNotPresent
+  tag: "0.5.0"
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+cluster:
+  id: 1
+  walSyncMode: full
+  walSegmentMib: 64
+  leaseRead: true
+  electionTimeoutMinMs: 300
+  electionTimeoutMaxMs: 600
+  heartbeatIntervalMs: 50
+  snapshotEntries: 25000
+  quotaBackendBytes: 2147483648
+  coldCacheMib: 16
+  coldSegmentMib: 16
+  snapshotRateMib: 16
+  watchProgressNotifyIntervalSecs: 10
+  tlsReloadIntervalSecs: 2
+  extraArgs: []
+
+service:
+  type: ClusterIP
+  clientPort: 2379
+  peerPort: 2380
+  metricsPort: 9091
+  annotations: {}
+
+updateStrategy:
+  type: RollingUpdate
+
+podManagementPolicy: Parallel
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "9091"
+  prometheus.io/path: "/metrics"
+
+podLabels: {}
+
+podSecurityContext:
+  fsGroup: 10001
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    cpu: "4"
+    memory: 4Gi
+
+persistence:
+  enabled: true
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 20Gi
+  annotations: {}
+
+tls:
+  # Optional cert-manager integration: creates Issuer-backed client & peer mTLS Certificates automatically.
+  certManager:
+    enabled: false
+    issuerRef:
+      name: kvox-ca-issuer
+      kind: ClusterIssuer
+    duration: 2160h
+    renewBefore: 360h
+
+  client:
+    enabled: false
+    clientCertAuth: false
+    # Existing Kubernetes Secret containing `tls.crt`, `tls.key`, and `ca.crt`
+    existingSecret: ""
+    certFilename: tls.crt
+    keyFilename: tls.key
+    caFilename: ca.crt
+
+  peer:
+    enabled: false
+    clientCertAuth: false
+    existingSecret: ""
+    certFilename: tls.crt
+    keyFilename: tls.key
+    caFilename: ca.crt
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    namespace: ""
+    additionalLabels: {}
+
+podAntiAffinityPreset: soft
+affinity: {}
+
+nodeSelector: {}
+tolerations: []

@@ -1,0 +1,192 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "kvox.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kvox.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "kvox.headlessServiceName" . }}
+  replicas: {{ .Values.replicaCount }}
+  podManagementPolicy: {{ .Values.podManagementPolicy }}
+  updateStrategy:
+    {{- toYaml .Values.updateStrategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "kvox.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kvox.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: kvox
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              ORDINAL="${POD_NAME##*-}"
+              NODE_ID="$((ORDINAL + 1))"
+              set -- \
+                --id="${NODE_ID}" \
+                --name="${POD_NAME}" \
+                --cluster-id={{ .Values.cluster.id }} \
+                --listen-client-addr="0.0.0.0:{{ .Values.service.clientPort }}" \
+                --listen-peer-addr="0.0.0.0:{{ .Values.service.peerPort }}" \
+                --metrics-addr="0.0.0.0:{{ .Values.service.metricsPort }}" \
+                --data-dir=/var/lib/kvox \
+                --peers="{{ include "kvox.peersSpec" . }}" \
+                --wal-sync-mode={{ .Values.cluster.walSyncMode }} \
+                --wal-segment-mib={{ .Values.cluster.walSegmentMib }} \
+                --lease-read={{ .Values.cluster.leaseRead }} \
+                --election-timeout-min-ms={{ .Values.cluster.electionTimeoutMinMs }} \
+                --election-timeout-max-ms={{ .Values.cluster.electionTimeoutMaxMs }} \
+                --heartbeat-interval-ms={{ .Values.cluster.heartbeatIntervalMs }} \
+                --snapshot-entries={{ .Values.cluster.snapshotEntries | int64 }} \
+                --quota-backend-bytes={{ .Values.cluster.quotaBackendBytes | int64 }} \
+                --cold-cache-mib={{ .Values.cluster.coldCacheMib }} \
+                --cold-segment-mib={{ .Values.cluster.coldSegmentMib }} \
+                --snapshot-rate-mib={{ .Values.cluster.snapshotRateMib }} \
+                --watch-progress-notify-interval-secs={{ .Values.cluster.watchProgressNotifyIntervalSecs }} \
+                --tls-reload-interval-secs={{ .Values.cluster.tlsReloadIntervalSecs }}
+              {{- if .Values.tls.client.enabled }}
+              set -- "$@" \
+                --cert-file="/etc/kvox/tls/client/{{ .Values.tls.client.certFilename }}" \
+                --key-file="/etc/kvox/tls/client/{{ .Values.tls.client.keyFilename }}" \
+                --trusted-ca-file="/etc/kvox/tls/client/{{ .Values.tls.client.caFilename }}"
+              {{- if .Values.tls.client.clientCertAuth }}
+              set -- "$@" --client-cert-auth
+              {{- end }}
+              {{- end }}
+              {{- if .Values.tls.peer.enabled }}
+              set -- "$@" \
+                --peer-cert-file="/etc/kvox/tls/peer/{{ .Values.tls.peer.certFilename }}" \
+                --peer-key-file="/etc/kvox/tls/peer/{{ .Values.tls.peer.keyFilename }}" \
+                --peer-trusted-ca-file="/etc/kvox/tls/peer/{{ .Values.tls.peer.caFilename }}"
+              {{- if .Values.tls.peer.clientCertAuth }}
+              set -- "$@" --peer-client-cert-auth
+              {{- end }}
+              {{- end }}
+              {{- range .Values.cluster.extraArgs }}
+              set -- "$@" {{ . | quote }}
+              {{- end }}
+              exec /usr/local/bin/kvox "$@"
+          ports:
+            - name: client
+              containerPort: {{ .Values.service.clientPort }}
+              protocol: TCP
+            - name: peer
+              containerPort: {{ .Values.service.peerPort }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.service.metricsPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/kvox
+            {{- if .Values.tls.client.enabled }}
+            - name: client-tls
+              mountPath: /etc/kvox/tls/client
+              readOnly: true
+            {{- end }}
+            {{- if .Values.tls.peer.enabled }}
+            - name: peer-tls
+              mountPath: /etc/kvox/tls/peer
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.tls.client.enabled }}
+        - name: client-tls
+          secret:
+            secretName: {{ include "kvox.clientTlsSecretName" . }}
+        {{- end }}
+        {{- if .Values.tls.peer.enabled }}
+        - name: peer-tls
+          secret:
+            secretName: {{ include "kvox.peerTlsSecretName" . }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if .Values.podAntiAffinityPreset }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "kvox.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
+        {{- if .Values.persistence.storageClassName }}
+        storageClassName: {{ .Values.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

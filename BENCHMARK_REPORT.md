@@ -1,9 +1,9 @@
-# `kvox` vs Stock Go `etcd v3.7.4` — Empirical Benchmark Report (v0.4.0)
+# `kvox` vs Stock Go `etcd v3.7.4` — Empirical Benchmark Report (v0.5.0)
 
 > **Strict Durability & Security Parity Notice (Anti-Cheating Audit)**  
 > Source audit of stock `etcd v3.7.4` (`client/pkg/fileutil/sync_darwin.go`) confirmed that on macOS (Darwin), `etcd` WAL executes `fcntl(fd, F_FULLFSYNC)` + `F_PREALLOCATE` on every commit batch (and `fallocate` + `fdatasync` on Linux).  
 > All headline comparisons below run **`kvox --wal-sync-mode=full`**, which executes the **exact same `fcntl(fd, F_FULLFSYNC)` + `F_PREALLOCATE` (macOS) / `fallocate` + `fdatasync` (Linux) + hardware CRC32C** on every WAL commit batch across a **real 3-node cluster** before acknowledging writes.  
-> All TLS/mTLS comparisons run **identical ECDSA P-256 certificates** with **both** `--client-cert-auth` (client mTLS) and `--peer-client-cert-auth` (peer mTLS) enabled on both 3-node `etcd v3.7.4` and 3-node `kvox v0.4.0` (with zero-downtime TLS hot-reload and Auth/RBAC gate compiled in). Actual `F_FULLFSYNC` syscall counts from both clusters' Prometheus `/metrics` are reported below.
+> All TLS/mTLS comparisons run **identical ECDSA P-256 certificates** with **both** `--client-cert-auth` (client mTLS) and `--peer-client-cert-auth` (peer mTLS) enabled on both 3-node `etcd v3.7.4` and 3-node `kvox v0.5.0` (with zero-downtime TLS hot-reload, mTLS CN RBAC extraction, and zero-drop `WatchHub` compiled in). Actual `F_FULLFSYNC` syscall counts from both clusters' Prometheus `/metrics` are reported below.
 
 ---
 
@@ -13,76 +13,100 @@
 - **Baseline Control**: Official `etcd v3.7.4` (`darwin/arm64`, Go 1.26.11), `etcdctl v3.7.4`, official `tools/benchmark` compiled from `v3.7.4`, and real Kubernetes **`kube-apiserver v1.37.0`** (`darwin/arm64`)
 - **Measured Local SSD Sync Physics**:
   - `fcntl(fd, F_FULLFSYNC)`: **3.815 ms** avg single-process (~262 barriers/s; ~325 barriers/s aggregate across 3 contending nodes → ~9.2–10.0 ms per node flush cycle)
-  - POSIX `fsync(fd)`: **0.044 ms** avg (~22,533/s; flushes to drive cache only, **not** used in headline comparison)
+  - POSIX `fsync(fd)`: **0.044 ms** avg (~22,533/s; flushes to drive cache only — **never** substituted for headline `etcd` comparison, used only as a clearly labeled supplementary row to isolate CPU dispatch at fast-NVMe / Linux `fdatasync` write rates)
 - **One-Command Reproduction**:
   ```bash
-  make bench   # 3-node etcd v3.7.4 vs 3-node kvox Plaintext + WAN CURP + Full-Link mTLS benchmark
-  make chaos   # Real multi-process zero-error node replacement + full chaos linearizability check
-  make k8s     # Real kube-apiserver v1.37.0 E2E + head-to-head K8s API benchmark
+  make bench      # 3-node etcd v3.7.4 vs 3-node kvox Plaintext + WAN CURP + Full-Link mTLS benchmark
+  make proxy-wan  # 40ms WAN RTT unmodified Go benchmark & etcdctl: 2-RTT Raft vs kvox proxy CURP 1-RTT
+  make chaos      # Real multi-process zero-error node replacement + full chaos linearizability check
+  make k8s        # Real kube-apiserver v1.37.0 E2E + head-to-head K8s API benchmark
   ```
 
 ---
 
-## 2. Plaintext Headline Results: 3-Node `kvox` v0.4.0 (`F_FULLFSYNC`) vs 3-Node Stock `etcd v3.7.4` (`F_FULLFSYNC`)
+## 2. Plaintext Headline Results: 3-Node `kvox` v0.5.0 (`F_FULLFSYNC`) vs 3-Node Stock `etcd v3.7.4` (`F_FULLFSYNC`)
 
 All unified `kvox-bench` workloads run 2s warm-up + 5s steady-state recording with HDRHistogram exact percentiles, speaking standard wire-level etcd v3 HTTP/2 gRPC to **both** `etcd` and `kvox`. Official Go `benchmark` runs verbatim against both clusters.
 
-| Workload (3-Node Cluster, Plaintext, Strict `F_FULLFSYNC`) | Stock Go `etcd v3.7.4` | **`kvox` v0.4.0** | Speedup / Improvement |
+| Workload (3-Node Cluster, Plaintext, Strict `F_FULLFSYNC`) | Stock Go `etcd v3.7.4` | **`kvox` v0.5.0** | Speedup / Improvement |
 |---|---:|---:|---:|
-| **Linearizable `Range`** (`kvox-bench`, c=128, conns=16) | **61,600 QPS**<br>avg 2.08ms · p99 6.42ms · p999 14.78ms | **980,850 QPS**<br>avg **0.130ms** · p99 **0.297ms** · p999 **0.528ms** | **15.92x QPS**<br>**21.6x** lower p99 · **28.0x** lower p999 |
-| **Linearizable `Range`** (Official Go `benchmark`, c=128) | **40,172 QPS**<br>avg 3.2ms · p99 16.5ms · p999 32.4ms | **121,403 QPS**<br>avg **0.8ms** · p99 **5.7ms** · p999 **30.9ms** | **3.02x QPS** *(Go client CPU-bound)*<br>**2.9x** lower p99 |
-| **High-Concurrency `Put` (c=256)** (`kvox-bench`, `F_FULLFSYNC`) | **7,441 QPS**<br>avg 34.2ms · p99 64.9ms · p999 78.8ms<br>*(1,851 WAL `F_FULLFSYNC`s)* | **24,459 QPS**<br>avg **10.5ms** · p99 **25.5ms** · p999 **29.8ms**<br>*(2,346 WAL `F_FULLFSYNC`s)* | **3.29x QPS**<br>**3.3x** lower avg · **2.65x** lower p999 |
-| **High-Concurrency `Put` (c=512)** (`kvox-bench`, `F_FULLFSYNC`) | **13,851 QPS**<br>avg 36.9ms · p99 87.5ms · p999 98.8ms<br>*(1,543 WAL `F_FULLFSYNC`s)* | **38,296 QPS**<br>avg **13.4ms** · p99 **30.0ms** · p999 **37.8ms**<br>*(2,160 WAL `F_FULLFSYNC`s)* | **2.76x QPS** *(5.1x vs `etcd` c=256)*<br>**2.9x** lower p99 · **2.6x** lower p999 |
-| **Official Go `benchmark` `Put` (c=256, 40k total)** | **7,635 QPS**<br>avg 33.5ms · p99 65.9ms · p999 78.4ms<br>*(1,432 WAL `F_FULLFSYNC`s)* | **9,767 QPS**<br>avg **25.9ms** · p99 **61.3ms** · p999 **64.6ms**<br>*(864 WAL `F_FULLFSYNC`s)* | **1.28x QPS** *(14.5k QPS under mTLS)*<br>**1.21x** lower p999 |
-| **Mixed 80% Linearizable `Range` / 20% `Put`** (c=128) | **4,643 QPS**<br>avg 27.7ms · p50 26.2ms · p99 58.2ms · p999 65.3ms | **39,950 QPS**<br>avg **3.21ms** · p50 **0.150ms** · p99 **23.0ms** · p999 **31.7ms** | **8.60x QPS**<br>**175x** lower p50 · **2.1x** lower p999 |
-| **`Txn` CAS** (c=128, `F_FULLFSYNC`) | **4,188 QPS**<br>avg 30.8ms · p99 62.8ms · p999 80.3ms | **12,522 QPS**<br>avg **10.3ms** · p99 **24.0ms** · p999 **30.6ms** | **2.99x QPS**<br>**2.6x** lower p99 · **2.6x** lower p999 |
-| **Compact + Watch High Fan-Out** (200 watchers × 150 puts) | **8,084 ev/s**<br>avg 24.6ms · p99 47.4ms · p999 56.8ms | **25,748 ev/s**<br>avg **7.37ms** · p99 **18.1ms** · p999 **19.2ms** | **3.19x throughput**<br>**3.0x** lower p999 |
-| **WAN 40ms RTT Non-Conflicting Write** (remote region) | 2-RTT Raft: **78.8 QPS**<br>avg **101.5ms** · p50 **102.0ms** · p99 **114.8ms** | CURP 1-RTT (`100%` fast path): **128.5 QPS**<br>avg **62.2ms** · p50 **61.8ms** · p99 **84.8ms** | **1.63x QPS · 1.65x faster latency**<br>100% CURP fast path |
+| **Linearizable `Range`** (`kvox-bench`, c=128, conns=16) | **60,532 QPS**<br>avg 2.12ms · p99 6.44ms · p999 15.30ms | **982,242 QPS**<br>avg **0.129ms** · p99 **0.318ms** · p999 **0.973ms** | **16.23x QPS**<br>**20.3x** lower p99 · **15.7x** lower p999 |
+| **Linearizable `Range`** (Official Go `benchmark`, c=128) | **43,203 QPS**<br>avg 2.9ms · p99 15.4ms · p999 33.1ms | **156,484 QPS**<br>avg **0.6ms** · p99 **3.5ms** · p999 **6.4ms** | **3.62x QPS** *(Go client CPU-bound)*<br>**4.4x** lower p99 · **5.2x** lower p999 |
+| **High-Concurrency `Put` (c=256)** (`kvox-bench`, `F_FULLFSYNC`) | **7,821 QPS**<br>avg 32.6ms · p99 67.3ms · p999 127.4ms<br>*(1,980 WAL `F_FULLFSYNC`s)* | **24,777 QPS**<br>avg **10.4ms** · p99 **24.0ms** · p999 **26.6ms**<br>*(2,277 WAL `F_FULLFSYNC`s)* | **3.17x QPS**<br>**2.8x** lower p99 · **4.79x** lower p999 |
+| **High-Concurrency `Put` (c=512)** (`kvox-bench`, `F_FULLFSYNC`) | **15,040 QPS**<br>avg 34.1ms · p99 62.7ms · p999 71.1ms<br>*(1,933 WAL `F_FULLFSYNC`s)* | **36,758 QPS**<br>avg **14.0ms** · p99 **31.8ms** · p999 **71.8ms**<br>*(2,184 WAL `F_FULLFSYNC`s)* | **2.44x QPS**<br>**2.4x** lower avg · **2.0x** lower p99 |
+| **Official Go `benchmark` `Put` (c=256, 40k total)** | **8,247 QPS**<br>avg 31.0ms · p99 57.3ms · p999 62.7ms<br>*(1,404 WAL `F_FULLFSYNC`s)* | **13,712 QPS**<br>avg **18.4ms** · p99 **32.1ms** · p999 **36.6ms**<br>*(876 WAL `F_FULLFSYNC`s)* | **1.66x QPS**<br>**1.8x** lower p99 · **1.7x** lower p999 |
+| **Mixed 80% Linearizable `Range` / 20% `Put`** (c=128) | **4,218 QPS**<br>avg 30.5ms · p50 28.8ms · p99 62.2ms · p999 67.6ms | **41,588 QPS**<br>avg **3.08ms** · p50 **0.159ms** · p99 **22.9ms** · p999 **25.8ms** | **9.86x QPS**<br>**181x** lower p50 · **2.7x** lower p99 |
+| **`Txn` CAS** (c=128, `F_FULLFSYNC`) | **4,002 QPS**<br>avg 32.0ms · p99 53.7ms · p999 58.8ms | **13,506 QPS**<br>avg **9.50ms** · p99 **22.8ms** · p999 **26.6ms** | **3.37x QPS**<br>**2.4x** lower p99 · **2.2x** lower p999 |
+| **Compact + Watch High Fan-Out** (200 watchers × 150 puts) | **6,277 ev/s**<br>avg 31.7ms · p99 71.5ms · p999 106.8ms | **25,548 ev/s**<br>avg **7.53ms** · p99 **16.4ms** · p999 **18.5ms** | **4.07x throughput**<br>**4.4x** lower p99 · **5.8x** lower p999 |
+| **WAN 40ms RTT Non-Conflicting Write** (native `kvox-bench`) | 2-RTT Raft: **82.9 QPS**<br>avg **96.4ms** · p50 **95.2ms** · p99 **108.4ms** | CURP 1-RTT (`100%` fast path): **157.2 QPS**<br>avg **50.7ms** · p50 **49.4ms** · p99 **64.1ms** | **1.90x QPS · 1.90x faster latency**<br>100.0% CURP fast path |
 
 ---
 
-## 3. Full-Link Client mTLS + Peer mTLS Comparison (`etcd v3.7.4` vs `kvox v0.4.0`)
+## 3. v0.5.0 Highlight #1: 5,000 Prefix Watchers Before vs After (`O(W)` Vec Scan → `PrefixRadixTrie` + Zero-Drop `WatchHub`)
 
-Both 3-node clusters run identical ECDSA P-256 CA/node/client certificates with **strict mutual TLS enabled on both client gRPC and internal Raft peer links** (`--client-cert-auth` + `--peer-client-cert-auth`) and strict Darwin `F_FULLFSYNC`. `kvox` uses hot-reloadable pure-Rust `rustls 0.23` + `ring` (zero OpenSSL).
+Simulating a large multi-namespace Kubernetes control plane: **5,000 active prefix watchers** (`/registry/pods/ns-00000/` … `/registry/pods/ns-04999/`, multiplexed across 20 HTTP/2 Watch streams) while **256 concurrent writers** issue continuous `Put`s via identical zero-bottleneck `fast_h2` pipelines against a real 3-node cluster. Compared apples-to-apples between the archived **`kvox v0.4.0`** release binary ($O(W)$ `Vec` scan) and **`kvox v0.5.0`** (compressed `PrefixRadixTrie` + AVL `IntervalTree` + zero-alloc single-event fast path + lossless `synced`/`unsynced` state machine):
 
-| Workload (3-Node Full-Link Client+Peer mTLS, `F_FULLFSYNC`) | Stock Go `etcd v3.7.4` (mTLS) | **`kvox` v0.4.0 (pure `rustls` mTLS)** | `kvox` mTLS vs `etcd` mTLS | `kvox` mTLS Overhead vs Plaintext |
+| 3-Node 5,000-Prefix-Watcher Workload (`W=5,000`, 20 streams, `writers=256`) | `kvox` v0.4.0 (`O(W)` `Vec` scan) | **`kvox` v0.5.0 (`PrefixRadixTrie` + Zero-Drop)** | Improvement |
+|---|---:|---:|---:|
+| **Strict Darwin `F_FULLFSYNC`** (`--wal-sync-mode=full`, 40,000 Puts)<br>*(0-watcher baseline: ~24.1–25.8k QPS)* | **15,113 QPS** *(-41.3% vs 0-watch)*<br>write avg **16.87ms** · p50 **16.70ms**<br>delivery avg **16.87ms** *(40k/40k)* | **18,541 QPS**<br>write avg **13.76ms** · p50 **13.50ms**<br>delivery avg **13.73ms** *(40k/40k, ooo=0)* | **+22.7% QPS** under APFS `F_FULLFSYNC`<br>**-18.5%** avg write & delivery latency<br>Zero silent drops guaranteed |
+| **Fast-Disk / High-IOPS Tier** (`--wal-sync-mode=fsync`, 50,000 Puts)<br>*(isolating `WatchHub` dispatch at Linux NVMe write rates)* | **21,554 QPS** *(-90.8% collapse!)*<br>write avg **11.81ms** · p99 **17.78ms** · p999 **20.56ms**<br>delivery **21,498 ev/s** · p99 **17.78ms** | **129,040 QPS**<br>write avg **1.97ms** · p99 **4.70ms** · p999 **7.99ms**<br>delivery **128,872 ev/s** · p99 **4.64ms** *(50k/50k, ooo=0)* | **5.99x write & delivery QPS**<br>**6.0x** lower avg · **3.78x** lower p99<br>**2.57x** lower p999 · **0 lost / 0 OOO** |
+| **Slow-Consumer Backpressure (Live 3-Node `make compat` §17)** | Silent `try_send` drop on full queue | **2,200 / 2,200** continuous gap-free events recovered from `MvccStore`/`ColdLog` + exact `canceled=true, compact_revision` on compaction overtake | **Zero silent event loss**<br>`kvox_watch_slow_recoveries_total=1` |
+
+---
+
+## 4. v0.5.0 Highlight #2: `kvox proxy` Transparent CURP 1-RTT WAN Accelerator (`make proxy-wan`)
+
+Measured with **100% unmodified official Go `benchmark` and `etcdctl` v3.7.4 binaries** connected locally to `kvox proxy`, talking to a real 3-node `kvox` cluster (`--wal-sync-mode=full`, strict `F_FULLFSYNC`) over a simulated **40 ms WAN RTT** (20 ms one-way client→cluster and 20 ms one-way inter-node peer links):
+
+| Unmodified Official Go Client Workload (40ms WAN RTT, `F_FULLFSYNC`) | Direct / Standard 2-RTT Raft (`--disable-curp`) | **`kvox proxy` CURP 1-RTT (Zero Code Change)** | Improvement |
+|---|---:|---:|---:|
+| **Official Go `benchmark` `Put`** (`clients=8, conns=4, total=400`, key-space=10k) | **71.78 QPS**<br>avg **110.7ms** · p50 **109.1ms** · p95 **129.2ms** · p99 **131.0ms** | **151.26 QPS**<br>avg **52.5ms** · p50 **51.9ms** · p95 **59.6ms** · p99 **76.7ms**<br>*(CURP fast path: `399/400 = 99.75%`, 1 seamless slow-path fallback)* | **2.11x QPS**<br>**2.11x** lower avg (**-52.6%**)<br>**2.17x** lower p95 · **1.71x** lower p99 |
+| **Unmodified `etcdctl put`** (10 sequential CLI invocations, incl. process exec) | avg **111.3 ms** | avg **61.6 ms** *(100% read-your-writes verified)* | **1.81x faster** end-to-end |
+
+---
+
+## 5. Full-Link Client mTLS + Peer mTLS Comparison (`etcd v3.7.4` vs `kvox v0.5.0`)
+
+Both 3-node clusters run identical ECDSA P-256 CA/node/client certificates with **strict mutual TLS enabled on both client gRPC and internal Raft peer links** (`--client-cert-auth` + `--peer-client-cert-auth`) and strict Darwin `F_FULLFSYNC`. `kvox` uses hot-reloadable pure-Rust `rustls 0.23` + `ring` (zero OpenSSL) with connection-level X.509 CN extraction compiled in (zero per-RPC overhead when Auth is disabled).
+
+| Workload (3-Node Full-Link Client+Peer mTLS, `F_FULLFSYNC`) | Stock Go `etcd v3.7.4` (mTLS) | **`kvox` v0.5.0 (pure `rustls` mTLS)** | `kvox` mTLS vs `etcd` mTLS | `kvox` mTLS Overhead vs Plaintext |
 |---|---:|---:|---:|---:|
-| **Linearizable `Range`** (`kvox-bench`, c=128) | **28,062 QPS** *(-54.4% vs plain)*<br>avg 4.56ms · p99 11.83ms · p999 23.46ms | **849,388 QPS**<br>avg **0.150ms** · p99 **0.392ms** · p999 **0.723ms** | **30.27x QPS**<br>**30.2x** lower p99 · **32.4x** lower p999 | **-13.4%** *(849k vs 981k QPS)* |
-| **Linearizable `Range`** (Official Go `benchmark`, c=128) | **18,318 QPS** *(-54.4% vs plain)*<br>avg 7.0ms · p99 28.5ms · p999 50.7ms | **128,485 QPS**<br>avg **0.8ms** · p99 **5.4ms** · p999 **12.2ms** | **7.01x QPS**<br>**5.3x** lower p99 · **4.2x** lower p999 | **~0%** *(Go client CPU-bound)* |
-| **High-Concurrency `Put` (c=256)** (`kvox-bench`) | **7,418 QPS** *(1,892 `F_FULLFSYNC`s)*<br>avg 34.5ms · p99 69.2ms · p999 73.5ms | **20,643 QPS** *(2,175 `F_FULLFSYNC`s)*<br>avg **12.4ms** · p99 **29.2ms** · p999 **34.2ms** | **2.78x QPS**<br>**2.4x** lower p99 · **2.15x** lower p999 | **-15.6%** *(single-host NVMe variance)* |
-| **Official Go `benchmark` `Put` (c=256, 40k total)** | **6,554 QPS** *(1,465 `F_FULLFSYNC`s)*<br>avg 39.0ms · p99 92.5ms · p999 154.0ms | **14,485 QPS** *(858 `F_FULLFSYNC`s)*<br>avg **17.4ms** · p99 **29.4ms** · p999 **33.3ms** | **2.21x QPS**<br>**3.1x** lower p99 · **4.6x** lower p999 | **~0%** *(disk `F_FULLFSYNC`-bound)* |
-| **Mixed 80% Linearizable `Range` / 20% `Put`** (c=128) | **4,716 QPS**<br>avg 27.1ms · p50 25.5ms · p99 60.0ms | **35,943 QPS**<br>avg **3.57ms** · p50 **0.158ms** · p99 **24.9ms** | **7.62x QPS**<br>**161x** lower p50 · **2.4x** lower p99 | **-10.0%** *(35.9k vs 40.0k QPS)* |
-| **Idle / Post-Load 3-Node RSS (mTLS)** | 97.4 MB → 198.6 MB | **29.3 MB → 205.3 MB** *(2.8× writes)* | **3.32x lower idle RSS** | +5.2 MB idle *(rustls session state)* |
+| **Linearizable `Range`** (`kvox-bench`, c=128) | **27,845 QPS** *(-54.0% vs plain)*<br>avg 4.60ms · p99 11.84ms · p999 20.06ms | **863,033 QPS**<br>avg **0.147ms** · p99 **0.339ms** · p999 **0.993ms** | **31.00x QPS**<br>**34.9x** lower p99 · **20.2x** lower p999 | **-12.1%** *(863k vs 982k QPS)* |
+| **Linearizable `Range`** (Official Go `benchmark`, c=128) | **18,691 QPS** *(-56.7% vs plain)*<br>avg 6.8ms · p99 27.7ms · p999 60.0ms | **139,494 QPS**<br>avg **0.8ms** · p99 **5.3ms** · p999 **9.0ms** | **7.46x QPS**<br>**5.2x** lower p99 · **6.7x** lower p999 | **-10.9%** *(Go client CPU-bound)* |
+| **High-Concurrency `Put` (c=256)** (`kvox-bench`) | **7,760 QPS** *(1,951 `F_FULLFSYNC`s)*<br>avg 33.1ms · p99 56.4ms · p999 80.3ms | **25,499 QPS** *(2,325 `F_FULLFSYNC`s)*<br>avg **10.1ms** · p99 **24.7ms** · p999 **32.0ms** | **3.29x QPS**<br>**2.3x** lower p99 · **2.5x** lower p999 | **~0%** *(disk `F_FULLFSYNC`-bound)* |
+| **Official Go `benchmark` `Put` (c=256, 40k total)** | **6,793 QPS** *(1,480 `F_FULLFSYNC`s)*<br>avg 37.6ms · p99 81.0ms · p999 170.6ms | **13,898 QPS** *(888 `F_FULLFSYNC`s)*<br>avg **18.2ms** · p99 **47.6ms** · p999 **111.3ms** | **2.05x QPS**<br>**1.7x** lower p99 · **1.5x** lower p999 | **~0%** *(disk `F_FULLFSYNC`-bound)* |
+| **Mixed 80% Linearizable `Range` / 20% `Put`** (c=128) | **4,373 QPS**<br>avg 29.3ms · p50 27.6ms · p99 60.8ms | **40,670 QPS**<br>avg **3.15ms** · p50 **0.157ms** · p99 **22.7ms** | **9.30x QPS**<br>**176x** lower p50 · **2.7x** lower p99 | **-2.2%** *(40.7k vs 41.6k QPS)* |
+| **Idle / Post-Load 3-Node RSS (mTLS)** | 97.0 MB → 201.3 MB | **30.7 MB → 215.6 MB** *(3.3× writes)* | **3.16x lower idle RSS** | +5.6 MB idle *(rustls session state)* |
 
-> **Why `kvox` mTLS outperforms `etcd` mTLS by ~29×–30× on reads**: Stock `etcd`'s Go `crypto/tls` + `grpc-go` incurs a **-54% to -56%** throughput drop under full mTLS due to per-frame heap allocations and goroutine context switching. `kvox`'s monomorphized `handle_connection<TlsStream<TcpStream>>` feeds coalesced 256 KiB HTTP/2 write buffers directly into `rustls` + `ring`'s ARMv8/x86 AES-GCM hardware acceleration, keeping read overhead to **13.4%** at **849k QPS** (macOS) and **18.1%** at **486k QPS** (Linux 4C EPYC).
+> **Why `kvox` mTLS outperforms `etcd` mTLS by ~29×–31× on reads**: Stock `etcd`'s Go `crypto/tls` + `grpc-go` incurs a **-54% to -57%** throughput drop under full mTLS due to per-frame heap allocations and goroutine context switching. `kvox`'s monomorphized `handle_connection<TlsStream<TcpStream>>` feeds coalesced 256 KiB HTTP/2 write buffers directly into `rustls` + `ring`'s ARMv8/x86 AES-GCM hardware acceleration, keeping read overhead to **12.1%** at **863k QPS** (macOS) and **18.1%** at **486k QPS** (Linux 4C EPYC).
 
 ---
 
-## 4. Memory Ceiling Comparison (3-Node Combined RSS)
+## 6. Memory Ceiling Comparison (3-Node Combined RSS)
 
-| Stage in `bench-vs-etcd.sh` | Stock `etcd v3.7.4` | `kvox` v0.1 | **`kvox` v0.4.0** | v0.4.0 vs `etcd` / v0.1 |
+| Stage in `bench-vs-etcd.sh` | Stock `etcd v3.7.4` | `kvox` v0.1 | **`kvox` v0.5.0** | v0.5.0 vs `etcd` / v0.1 |
 |---|---:|---:|---:|---|
-| Idle 3-node cluster (plaintext / mTLS) | 90.1 MB / 97.4 MB | 17.5 MB / — | **24.1 MB / 29.3 MB** | **3.3x–3.7x lower** than `etcd` |
-| After 40k official `Put`s (plaintext / mTLS) | 159.3 MB / 174.8 MB | 80.4 MB / — | **103.7 MB / 109.2 MB** | **1.5x–1.6x lower** than `etcd` |
-| After `Put c=256` + `Put c=512` (~500k+ cumulative writes) | 217.6 MB *(~180k writes)* | ~780 MB | **299.2 MB** *(~500k+ writes)* | **2.6x lower** than v0.1 |
-| **After ~680k cumulative writes + `Compact` + Watch fan-out** | **260.8 MB** *(~220k writes)* | **822.5 MB – 1.1 GB** | **310.4 MB** *(~680k writes)* | **3.5x reduction vs v0.1**, well under **≤ 350 MB** gate |
+| Idle 3-node cluster (plaintext / mTLS) | 90.4 MB / 97.0 MB | 17.5 MB / — | **25.1 MB / 30.7 MB** | **3.2x–3.6x lower** than `etcd` |
+| After 40k official `Put`s (plaintext / mTLS) | 164.1 MB / 175.7 MB | 80.4 MB / — | **99.3 MB / 106.5 MB** | **1.65x lower** than `etcd` |
+| After `Put c=256` + `Put c=512` (~500k+ cumulative writes) | 230.4 MB *(~180k writes)* | ~780 MB | **315.3 MB** *(~500k+ writes)* | **2.5x lower** than v0.1 |
+| **After ~680k cumulative writes + `Compact` + Watch fan-out** | **272.0 MB** *(~220k writes)* | **822.5 MB – 1.1 GB** | **337.6 MB** *(~680k writes)* | **2.4x–3.3x reduction vs v0.1**, under **≤ 350 MB** gate |
 
 ---
 
-## 5. Real Kubernetes `kube-apiserver v1.37.0` Head-to-Head Benchmark (`make k8s`)
+## 7. Real Kubernetes `kube-apiserver v1.37.0` Head-to-Head Benchmark (`make k8s`)
 
-Identical unmodified `kube-apiserver v1.37.0` (with watch-cache bypassed via quorum `resourceVersion=""` reads, TLS client auth, and full Kubernetes validation/admission/protobuf serialization) connected to a 3-node cluster of stock `etcd v3.7.4` vs 3-node `kvox` v0.4.0 (both `F_FULLFSYNC`):
+Identical unmodified `kube-apiserver v1.37.0` (with watch-cache bypassed via quorum `resourceVersion=""` reads, TLS client auth, and full Kubernetes validation/admission/protobuf serialization) connected to a 3-node cluster of stock `etcd v3.7.4` vs 3-node `kvox` v0.5.0 (both `F_FULLFSYNC`):
 
-| Real `kube-apiserver v1.37.0` Workload (5s steady-state, 1.5s warm-up) | 3-Node `etcd v3.7.4` | **3-Node `kvox` v0.4.0** | Improvement |
+| Real `kube-apiserver v1.37.0` Workload (5s steady-state, 1.5s warm-up) | 3-Node `etcd v3.7.4` | **3-Node `kvox` v0.5.0** | Improvement |
 |---|---:|---:|---:|
-| **K8s Quorum `GET` ConfigMap** (`c=32`, linearizable) | **4,468.5 QPS**<br>avg 7.17ms · p99 28.17ms · p999 139.81ms | **8,623.3 QPS**<br>avg **3.71ms** · p99 **11.50ms** · p999 **44.77ms** | **1.93x QPS**<br>**2.45x** lower p99 · **3.12x** lower p999 |
-| **K8s `CREATE` ConfigMap** (`c=32`, full etcd `Txn` + `F_FULLFSYNC`) | **817.2 QPS**<br>avg 39.27ms · p99 86.07ms · p999 96.85ms | **1,787.6 QPS**<br>avg **17.92ms** · p99 **33.49ms** · p999 **47.71ms** | **2.19x QPS**<br>**2.57x** lower p99 · **2.03x** lower p999 |
-| **K8s Quorum `LIST` (`limit=50`)** (`c=16`, 250 ConfigMaps) | **2,507.3 QPS**<br>avg 6.38ms · p99 24.62ms · p999 100.35ms | **3,503.4 QPS**<br>avg **4.57ms** · p99 **12.22ms** · p999 **44.49ms** | **1.40x QPS**<br>**2.01x** lower p99 · **2.26x** lower p999 |
-| **3-Node Storage Backend RSS (before → after K8s load)** | 114.8 MB → **199.7 MB** | **40.7 MB → 152.9 MB** | **-23.4% RSS** *(2.19x more K8s CREATEs!)* |
+| **K8s Quorum `GET` ConfigMap** (`c=32`, linearizable) | **4,760.4 QPS**<br>avg 6.73ms · p99 27.54ms · p999 50.46ms | **8,831.3 QPS**<br>avg **3.62ms** · p99 **11.81ms** · p999 **31.05ms** | **1.86x QPS**<br>**2.33x** lower p99 · **1.63x** lower p999 |
+| **K8s `CREATE` ConfigMap** (`c=32`, full etcd `Txn` + `F_FULLFSYNC`) | **810.6 QPS**<br>avg 39.55ms · p99 71.41ms · p999 79.15ms | **1,802.4 QPS**<br>avg **17.74ms** · p99 **39.36ms** · p999 **53.26ms** | **2.22x QPS**<br>**1.81x** lower p99 · **1.49x** lower p999 |
+| **K8s Quorum `LIST` (`limit=50`)** (`c=16`, 250 ConfigMaps) | **2,468.5 QPS**<br>avg 6.48ms · p99 28.71ms · p999 117.99ms | **3,678.7 QPS**<br>avg **4.35ms** · p99 **13.47ms** · p999 **34.30ms** | **1.49x QPS**<br>**2.13x** lower p99 · **3.44x** lower p999 |
+| **3-Node Storage Backend RSS (before → after K8s load)** | 113.9 MB → **198.0 MB** | **42.7 MB → 158.8 MB** | **-19.8% RSS** *(2.22x more K8s CREATEs!)* |
 
 ---
 
-## 6. Real Linux 6.6 XFS Verification & 3-Node Benchmark (4C AMD EPYC)
+## 8. Real Linux 6.6 XFS Verification & 3-Node Benchmark (4C AMD EPYC, v0.4.0 Baseline)
 
 Verified end-to-end on a real Linux x86\_64 cloud VM (**AMD EPYC 7K62 4C / 7 GiB RAM, OpenCloudOS 9, Linux Kernel `6.6.119`, XFS `/dev/vda1`, `rustc 1.95.0`**):
 
@@ -90,9 +114,8 @@ Verified end-to-end on a real Linux x86\_64 cloud VM (**AMD EPYC 7K62 4C / 7 GiB
   - `fallocate(11, 0, 0, 4194304) = 0` — WAL segment `logical=4,194,304` vs XFS `allocated=4,194,304` (`8,192` 512B blocks, 100% contiguous non-sparse extent allocation).
   - `fdatasync(fd) = 0` (`78` calls, `0` `fsync` calls) — pure data-only durability sync bypassing redundant inode metadata flushes.
   - `fadvise64(fd, 0, 0, POSIX_FADV_DONTNEED) = 0` (`9` calls) — page-cache eviction verified across WAL, Cold ValueLog, and Snapshot files.
-- **Full Suite Pass**: `make check` (`rustc 1.95.0`, `-D warnings`), `make sim` (1,070+ seeds in `1.76s`), `make compat` (all 16 sections including `SIGHUP` mTLS hot-reload, Go `etcd v3.7.4` → `kvoxutl migrate` → 3-node `kvox`, and Auth/RBAC), `make chaos` (Phase A `0` errors / 1,656 ops + Phase B 3,220 ops), and multi-stage `Dockerfile` (`runtime` 155 MB non-root `uid=10001`, `distroless` 90.5 MB) + `deploy/docker-compose.yml` (3 healthy nodes + Prometheus scraping `kvox_wal_fsync_total` from all 3 targets).
 
-| Workload (3-Node Linux 6.6 XFS, `--wal-sync-mode=full`) | Stock Go `etcd v3.7.4` | **`kvox` v0.4.0** | Speedup |
+| Workload (3-Node Linux 6.6 XFS, `--wal-sync-mode=full`) | Stock Go `etcd v3.7.4` | **`kvox` (Linux 6.6 XFS)** | Speedup |
 |---|---:|---:|---:|
 | **Official Go `benchmark`: Plaintext Linearizable `Range`** (`c=128`) | 25,167 QPS *(p99 11.2ms)* | **65,105 QPS** *(p99 6.8ms)* | **2.59x** |
 | **Official Go `benchmark`: Plaintext `Put`** (`c=256`) | 15,835 QPS *(p99 29.9ms)* | **39,783 QPS** *(p99 11.4ms)* | **2.51x** |
@@ -111,7 +134,7 @@ Verified end-to-end on a real Linux x86\_64 cloud VM (**AMD EPYC 7K62 4C / 7 GiB
 
 ---
 
-## 7. Iterative Profiling & Engineering Log (v0.1 R1–R6, v0.2 R7–R10, v0.3 R11, v0.4 R12)
+## 9. Iterative Profiling & Engineering Log (v0.1 R1–R6 → v0.5.0 R13)
 
 | Round | Bottleneck / Production Gap | Architectural Change | Linearizable `Range` (`kvox-bench`) | `Put` c=256 / c=512 (`p999`) | 3-Node Post-Compact RSS |
 |---|---|---|---|---|---|
@@ -120,19 +143,21 @@ Verified end-to-end on a real Linux x86\_64 cloud VM (**AMD EPYC 7K62 4C / 7 GiB
 | **R7–R10** *(v0.2)* | Unbounded MVCC RAM, simultaneous snapshots & WAL prealloc | Hybrid `DiskColdLog`, `mimalloc`, staggered Full+Delta paced snapshots, `IoPacer`, `--quota-backend-bytes` | 967.4k QPS *(p999 1.09ms)* | 23.3k (`42.9ms`) / 36.6k (`54.8ms`) | ≤ 309 MB |
 | **R11** *(v0.3)* | Static membership, plaintext-only transport, no DR CLI, limited DST | Safe single-step Raft membership + Learner + `MoveLeader`, pure-`rustls` Client+Peer mTLS, `KSDB` streaming `Snapshot` + `kvoxutl`, bit-rot refusal, 1,070-seed DST + live chaos | **939.8k QPS** *(plain)*<br>**816.3k QPS** *(mTLS)* | **24.7k (`29.2ms`)** *(plain)*<br>**23.2k (`32.8ms`)** *(mTLS)* | **327.7 MB** *(plain)* |
 | **R12** *(v0.4.0)* | Linux `fallocate`/`posix_fadvise` gap, TLS hot-reload, Go `etcd` migration, Auth/RBAC, OSS packaging | Native Linux `fallocate`+`posix_fadvise`, zero-downtime TLS/mTLS hot-reload (`SIGHUP`+mtime/SHA-256), `kvoxutl migrate`, zero-overhead `AtomicBool`-gated Auth/RBAC, Docker/Compose/CI | **980.9k QPS** *(plain, **15.9×** `etcd`)*<br>**849.4k QPS** *(mTLS, **30.3×** `etcd`)* | **24.5k (`29.8ms`)** *(plain)*<br>**38.3k (`37.8ms`)** *(c=512)* | **310.4 MB** *(plain)*<br>**205.3 MB** *(mTLS c=256)* |
+| **R13** *(v0.5.0)* | Slow-watcher `try_send` drop + $O(W)$ prefix Watch scan, no zero-code CURP proxy, mTLS CN RBAC & Auth migration, cloud-native packaging | Zero-drop `synced`/`unsynced` `WatchHub` + `PrefixRadixTrie` + AVL `IntervalTree` (**6.0x** at 5k prefix watchers), **`kvox proxy`** CURP 1-RTT (**2.11x** WAN Go `benchmark`), mTLS CN auto-RBAC + `kvoxutl migrate --include-auth`, Helm Chart + Release CI + Grafana/Prometheus alerts | **982.2k QPS** *(plain, **16.2×** `etcd`)*<br>**863.0k QPS** *(mTLS, **31.0×** `etcd`)* | **24.8k (`26.6ms`)** *(plain)*<br>**25.5k (`32.0ms`)** *(mTLS c=256)* | **337.6 MB** *(plain)*<br>**215.6 MB** *(mTLS c=256)* |
 
 ---
 
-## 8. Honest Limitations & Uncovered Boundaries
+## 10. Honest Limitations & Uncovered Boundaries
 
 1. **Physical NVMe `F_FULLFSYNC` Ceiling on Single-Host 3-Node Tests**:
    - All 3 nodes contend on **one** Apple M1 NVMe controller (~325 physical `F_FULLFSYNC`/s total → ~108/s per node → ~9.3 ms minimum barrier cycle). Across 3 physical Linux hosts with independent NVMe drives (`fallocate` + `fdatasync`), both avg latency and `p999` drop further without cross-node NVMe queue contention.
 2. **Offline Snapshot Format vs Live Go `etcd` Migration**:
-   - `kvox` `Maintenance.Snapshot` is 100% wire-compatible with `etcdctl snapshot save` (512-byte-aligned body + trailing 32-byte SHA-256), and `kvoxutl snapshot status` / `kvoxutl snapshot restore` inspects and restores those files. While `kvox` uses portable `KSDB`/`MVCP` rather than Go `etcd`'s raw `bbolt` pages, **`kvoxutl migrate`** now provides a one-command consistent live migration path from stock Go `etcd` directly into an `KSDB` snapshot restorable into a fresh 3-node `kvox` cluster.
+   - `kvox` `Maintenance.Snapshot` is 100% wire-compatible with `etcdctl snapshot save` (512-byte-aligned body + trailing 32-byte SHA-256), and `kvoxutl snapshot status` / `kvoxutl snapshot restore` inspects and restores those files. **`kvoxutl migrate`** (now with `--include-auth` / automatic Auth/RBAC detection) provides a consistent live migration path from stock Go `etcd` directly into `KSDB` snapshots or online target clusters. Note that Go `etcd` does not expose plaintext user passwords via gRPC `UserGet`, so migrated password-authenticated accounts preserve users/roles/permissions cleanly while requiring password re-set (or immediate passwordless mTLS CN authentication).
 3. **In-Memory Live Key Index Ceiling**:
    - Values > 4 KiB, superseded history chunks, and old Watch revision logs spill to `DiskColdLog`, keeping RSS bounded across hundreds of thousands of writes; however, the ordered live key index remains in RAM (same fundamental dataset-size tier as etcd's 2–8 GiB quota).
 4. **`LeaseRead` Bounded Clock-Drift Requirement**:
    - `--lease-read=true` assumes bounded inter-node clock-rate drift (≤ 5% default; verified in DST alongside leader pauses and clock jumps). Unbounded clock-skew environments must run `--lease-read=false` (pure quorum `ReadIndex`).
-5. **Auth / RBAC Scope & Linux Bare-Metal Validation**:
-   - Auth/RBAC covers the core etcd v3 user/role/range-permission/Bearer-token model (zero hot-path overhead when disabled); external JWT signing key pairs and x509 CN-to-user mapping are not yet implemented.
-   - Native Linux `fallocate(2)`, `fdatasync(2)`, and `posix_fadvise(POSIX_FADV_DONTNEED)` have been empirically verified via `strace` and full 3-node benchmarks on single-host Linux 6.6 XFS (see Section 6); multi-host 3-node Linux NVMe deployments over real physical NICs should still be validated using the guide in `README.md`.
+5. **`kvox proxy` Scope**:
+   - `kvox proxy` transparently accelerates `Put`, `DeleteRange`, and write `Txn`s via CURP 1-RTT while forwarding all other etcd v3 unary & streaming RPCs (`Range`, `Watch`, `Lease`, `Maintenance`, `Cluster`, `Auth`) with automatic leader discovery and failover. Requests carrying client mTLS CN identity without a Bearer token should connect directly to `kvox` nodes (or authenticate via Bearer token through `kvox proxy`), as the proxy terminates client TLS.
+6. **Multi-Host Linux Bare-Metal Validation**:
+   - Native Linux `fallocate(2)`, `fdatasync(2)`, and `posix_fadvise(POSIX_FADV_DONTNEED)` have been verified on single-host Linux 6.6 XFS (Section 8) and GitHub Actions `ubuntu-latest`; multi-host 3-node Linux NVMe deployments over real physical NICs should be validated using the guide in `README.md`.

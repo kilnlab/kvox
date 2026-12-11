@@ -671,11 +671,19 @@ impl ColdBackend for DiskColdLog {
                 }
             }
         }
-        self.total_disk_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(freed))
-            })
-            .ok();
+        let mut cur = self.total_disk_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(freed);
+            match self.total_disk_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         Ok(freed)
     }
 

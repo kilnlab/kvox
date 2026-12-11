@@ -82,6 +82,10 @@ enum TopCmd {
         /// Optional explicit MVCC revision to pin the consistent export at (0 = current revision from Status).
         #[arg(long, default_value_t = 0)]
         revision: i64,
+
+        /// Export and migrate Auth/RBAC Users, Roles, and Permissions (auto-enabled when source Auth is enabled).
+        #[arg(long, default_value_t = false)]
+        include_auth: bool,
     },
 }
 
@@ -193,6 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             to_user,
             page_size,
             revision,
+            include_auth,
         } => {
             let from_tls = TlsConfig {
                 cert_file: cert,
@@ -224,6 +229,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 to_endpoints: to_eps,
                 to_tls,
                 to_user,
+                include_auth,
             }))?;
             println!(
                 "migrated from {} (version={}, revision={}, compact_revision={}, keys={}, leases={}, pages={}, value_bytes={}, hash={:08x})",
@@ -237,6 +243,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 summary.total_value_bytes,
                 summary.kv_hash
             );
+            if summary.auth_migrated {
+                println!(
+                    "migrated Auth/RBAC (source_auth_enabled={}, users={}, roles={}, permissions={})",
+                    summary.source_auth_enabled,
+                    summary.users_migrated,
+                    summary.roles_migrated,
+                    summary.permissions_migrated
+                );
+                for note in &summary.auth_notes {
+                    println!("note: {note}");
+                }
+            }
             if let (Some(path), Some(info)) = (out, summary.snapshot_info) {
                 println!(
                     "wrote KSDB snapshot '{}' (size={} bytes, sha256={})",

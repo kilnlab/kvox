@@ -401,6 +401,47 @@ impl AuthState {
         Ok(AuthIdentity { username, is_root })
     }
 
+    /// Resolves a live RBAC user identity directly from a verified mTLS client certificate
+    /// X.509 `CommonName (CN)` (matching native etcd `--client-cert-auth` semantics).
+    pub fn verify_cert_cn(&self, cn: &str) -> Result<AuthIdentity> {
+        if !self.enabled {
+            return Err(MvccError::AuthNotEnabled);
+        }
+        let trimmed = cn.trim();
+        if trimmed.is_empty() {
+            return Err(MvccError::InvalidAuthToken);
+        }
+        let Some(user) = self.users.get(trimmed) else {
+            return Err(MvccError::InvalidAuthToken);
+        };
+        let is_root = user.roles.contains(ROOT_ROLE);
+        Ok(AuthIdentity {
+            username: trimmed.to_string(),
+            is_root,
+        })
+    }
+
+    /// Mints a short-lived cluster-verifiable HMAC-SHA256 token for a verified mTLS `CN` user
+    /// so a follower can transparently forward mTLS-CN-authenticated requests to the leader
+    /// without losing the client's RBAC identity (works for both password and `--no-password` users).
+    pub fn mint_cert_token(&self, cn: &str, now_unix_secs: u64) -> Result<String> {
+        if !self.enabled {
+            return Err(MvccError::AuthNotEnabled);
+        }
+        let Some(user) = self.users.get(cn) else {
+            return Err(MvccError::InvalidAuthToken);
+        };
+        let exp = now_unix_secs.saturating_add(60);
+        let payload = format!(
+            "kvox.v1.{}.{}.{}",
+            hex_encode(cn.as_bytes()),
+            user.password_gen,
+            exp
+        );
+        let sig = sign_token_hmac(&self.signing_key, payload.as_bytes());
+        Ok(format!("{payload}.{}", hex_encode(&sig)))
+    }
+
     /// Checks whether `username` holds `READ` (when `!need_write`) or `WRITE` (when `need_write`)
     /// permission covering the entire requested etcd range `[req_key, req_range_end)`.
     pub fn is_range_permitted(

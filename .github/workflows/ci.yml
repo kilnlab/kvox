@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,24 +13,15 @@ env:
 
 jobs:
   check-and-sim:
-    name: Check, Test & 1,070-Seed DST (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Check, Test & 1,070-Seed DST (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install protoc (Linux)
-        if: runner.os == 'Linux'
+      - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
-
-      - name: Install protoc (macOS)
-        if: runner.os == 'macOS'
-        run: brew install protobuf
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,24 +44,15 @@ jobs:
         run: make sim
 
   compat-and-chaos:
-    name: Compat (etcdctl + Hot Reload + Migrate + Auth) & Live Chaos (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Compat (etcdctl + Watch + Proxy + mTLS CN + Hot Reload + Migrate + Auth) & Live Chaos (ubuntu-latest)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Install dependencies (Linux)
-        if: runner.os == 'Linux'
+      - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler openssl curl python3
-
-      - name: Install dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install protobuf
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -95,13 +78,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build production runtime image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: runtime
@@ -114,13 +97,67 @@ jobs:
       - name: Verify runtime image versions
         run: |
           docker run --rm --entrypoint /usr/local/bin/kvox kvox:ci-runtime --version
+          docker run --rm --entrypoint /usr/local/bin/kvox kvox:ci-runtime proxy --help >/dev/null
           docker run --rm --entrypoint /usr/local/bin/kvoxutl kvox:ci-runtime --version
 
       - name: Build distroless image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: distroless
           push: false
           tags: kvox:ci-distroless
           cache-from: type=gha
+
+  helm-lint:
+    name: Helm Chart Lint & Template Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Helm
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          helm version
+
+      - name: Lint and render Helm chart matrices
+        run: |
+          helm lint charts/kvox
+          helm template kvox charts/kvox >/dev/null
+          helm template kvox charts/kvox \
+            --set tls.client.enabled=true \
+            --set tls.client.clientCertAuth=true \
+            --set tls.peer.enabled=true \
+            --set tls.peer.clientCertAuth=true \
+            --set tls.certManager.enabled=true \
+            --set metrics.serviceMonitor.enabled=true \
+            --set podDisruptionBudget.enabled=true >/dev/null
+
+  macos-manual:
+    name: Check & DST (macos-latest, manual dispatch)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install protoc
+        run: brew install protobuf
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check & DST
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          make sim

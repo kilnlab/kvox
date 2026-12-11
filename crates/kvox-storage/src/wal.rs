@@ -42,6 +42,11 @@ impl WalConfig {
     }
 }
 
+/// Prometheus histogram upper bounds (in microseconds) for WAL fsync duration.
+pub const WAL_FSYNC_BUCKET_BOUNDS_US: [u64; 10] = [
+    500, 1_000, 2_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 1_000_000,
+];
+
 #[derive(Debug, Default)]
 pub struct WalMetrics {
     pub fsync_count: AtomicU64,
@@ -49,16 +54,34 @@ pub struct WalMetrics {
     pub batches_committed: AtomicU64,
     pub records_written: AtomicU64,
     pub total_fsync_ns: AtomicU64,
+    pub fsync_buckets: [AtomicU64; 10],
 }
 
 impl WalMetrics {
+    #[inline]
+    pub fn observe_fsync_ns(&self, elapsed_ns: u64) {
+        self.total_fsync_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+        let us = elapsed_ns / 1_000;
+        for (i, &bound) in WAL_FSYNC_BUCKET_BOUNDS_US.iter().enumerate() {
+            if us <= bound {
+                self.fsync_buckets[i].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> WalMetricsSnapshot {
+        let mut buckets = [0u64; 10];
+        for (dst, src) in buckets.iter_mut().zip(self.fsync_buckets.iter()) {
+            *dst = src.load(Ordering::Relaxed);
+        }
         WalMetricsSnapshot {
             fsync_count: self.fsync_count.load(Ordering::Relaxed),
             bytes_written: self.bytes_written.load(Ordering::Relaxed),
             batches_committed: self.batches_committed.load(Ordering::Relaxed),
             records_written: self.records_written.load(Ordering::Relaxed),
             total_fsync_ns: self.total_fsync_ns.load(Ordering::Relaxed),
+            fsync_buckets: buckets,
         }
     }
 }
@@ -70,6 +93,8 @@ pub struct WalMetricsSnapshot {
     pub batches_committed: u64,
     pub records_written: u64,
     pub total_fsync_ns: u64,
+    /// Per-bucket exclusive counts for `WAL_FSYNC_BUCKET_BOUNDS_US` (cumulative computed at render).
+    pub fsync_buckets: [u64; 10],
 }
 
 #[derive(Debug, Default)]
@@ -382,9 +407,7 @@ impl Wal {
         self.metrics
             .records_written
             .fetch_add(records.len() as u64, Ordering::Relaxed);
-        self.metrics
-            .total_fsync_ns
-            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        self.metrics.observe_fsync_ns(elapsed_ns);
         Ok(())
     }
 
