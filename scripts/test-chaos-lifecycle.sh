@@ -521,10 +521,13 @@ for id in 1 2 3; do
 done
 wait_healthy "$Q_EPS"
 
-Q_PAYLOAD="$(python3 -c 'import os, base64; print(base64.b64encode(os.urandom(200000)).decode()[:262144], end="")')"
+# Keep per-arg payload <= 64 KiB (strictly below Linux MAX_ARG_STRLEN = 128 KiB).
+Q_PAYLOAD="$(python3 -c 'import os, base64; print(base64.b64encode(os.urandom(50000)).decode()[:65536], end="")')"
 HIT_NOSPACE=0
-for i in $(seq 1 30); do
+LAST_ERR=""
+for i in $(seq 1 60); do
   if ! OUT=$("$ETCDCTL" --endpoints="$Q_EPS" put "qfill/k-${i}" "$Q_PAYLOAD" 2>&1); then
+    LAST_ERR="$OUT"
     if echo "$OUT" | grep -qi "space exceeded"; then
       HIT_NOSPACE=1
       break
@@ -532,7 +535,7 @@ for i in $(seq 1 30); do
   fi
 done
 if [[ "$HIT_NOSPACE" != "1" ]]; then
-  echo "ERROR: low-quota cluster did not trigger NOSPACE!" >&2
+  echo "ERROR: low-quota cluster did not trigger NOSPACE! last_err=$LAST_ERR" >&2
   exit 1
 fi
 "$ETCDCTL" --endpoints="$Q_EPS" alarm list | grep -q "NOSPACE"
