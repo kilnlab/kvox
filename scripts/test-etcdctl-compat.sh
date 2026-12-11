@@ -1069,9 +1069,13 @@ PIDS[201]=""
 rm -rf "$TMPDIR/oom-redline"
 
 echo "=== 21. Disk Watermark Protection (statvfs proactive NOSPACE + Self-Healing Without Disk Resize) ==="
+# Flush any pending extent reclamation from Section 20b rm -rf before sampling real filesystem free space.
+sync
+sleep 0.3
 AVAIL_BYTES=$(python3 -c 'import os,sys; st=os.statvfs(sys.argv[1]); print(st.f_bavail * st.f_frsize)' "$TMPDIR")
-# Set min-free-bytes 12 MiB below current real filesystem free space so writing ~16 MiB crosses it safely!
-DISK_MIN_FREE=$((AVAIL_BYTES - 12 * 1024 * 1024))
+# Set min-free-bytes 14 MiB below current real filesystem free space:
+# active WAL (4 MiB) + prealloc next (4 MiB) = 8 MiB baseline, leaving 6 MiB clean recovery margin after Defrag!
+DISK_MIN_FREE=$((AVAIL_BYTES - 14 * 1024 * 1024))
 "$KVOX" \
   --id 1 --name disk-guard-node \
   --listen-peer-addr 127.0.0.1:25841 \
@@ -1081,7 +1085,6 @@ DISK_MIN_FREE=$((AVAIL_BYTES - 12 * 1024 * 1024))
   --peers "1=127.0.0.1:25841|127.0.0.1:25851" \
   --wal-sync-mode full \
   --wal-segment-mib 4 \
-  --snapshot-bytes 16777216 \
   --quota-backend-bytes -1 \
   --disk-min-free-bytes "$DISK_MIN_FREE" \
   --cold-segment-mib 2 \
@@ -1098,17 +1101,21 @@ done
 # Write 256 KiB values until statvfs watermark proactively triggers NOSPACE!
 DISK_BLOB=$(python3 -c "print('D' * 262144)")
 GOT_DISK_NOSPACE=0
-for i in $(seq 1 120); do
+for i in $(seq 1 240); do
   OUT=$("$ETCDCTL" --endpoints=127.0.0.1:25851 put "disk/k/${i}" "$DISK_BLOB" 2>&1 || true)
   if echo "$OUT" | grep -q "database space exceeded"; then
     GOT_DISK_NOSPACE=1
     break
   fi
-  if (( i % 8 == 0 )); then
-    sleep 0.15
+  if (( i % 10 == 0 )); then
+    sleep 0.2
   fi
 done
-[[ "$GOT_DISK_NOSPACE" == "1" ]] || { echo "FAIL: statvfs disk watermark did not trigger proactive NOSPACE!" >&2; exit 1; }
+if [[ "$GOT_DISK_NOSPACE" != "1" ]]; then
+  echo "FAIL: statvfs disk watermark did not trigger proactive NOSPACE! (min_free=$DISK_MIN_FREE)" >&2
+  curl -sf http://127.0.0.1:25861/metrics | grep -E "disk|nospace" >&2 || true
+  exit 1
+fi
 "$ETCDCTL" --endpoints=127.0.0.1:25851 alarm list | grep -q "NOSPACE" || { echo "FAIL: disk watermark missing NOSPACE alarm" >&2; exit 1; }
 
 # Self-heal WITHOUT resizing disk: Delete + Compact + Defragment must reclaim segments & auto-disarm!

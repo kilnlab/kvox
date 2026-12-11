@@ -252,6 +252,7 @@ impl GrpcService {
 
     /// Waits briefly for leadership handoff (`MoveLeader`) to converge to a remote leader
     /// when this node is not leader or is actively draining for graceful shutdown.
+    #[allow(clippy::result_large_err)]
     async fn resolve_remote_leader_channel(
         &self,
         attempt: usize,
