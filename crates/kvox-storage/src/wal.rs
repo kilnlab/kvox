@@ -12,9 +12,10 @@ use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Mutex, RwLock};
 
 use crate::codec::{
-    decode_record, encode_record, DecodeOutcome, WalCurpSpec, WalEntry, WalHardState, WalRecord,
-    FRAME_HEADER_LEN,
+    decode_record_with_crypto, encode_record_with_crypto, DecodeOutcome, WalCurpSpec, WalEntry,
+    WalHardState, WalRecord, FLAG_ENCRYPTED, FRAME_HEADER_LEN,
 };
+use crate::crypto::EncryptionProvider;
 use crate::error::{Result, StorageError};
 use crate::fsync::{preallocate, set_nocache, sync_dir, sync_file, SyncMode};
 use crate::pacer::IoPacer;
@@ -29,6 +30,8 @@ pub struct WalConfig {
     pub max_batch_bytes: usize,
     pub max_batch_reqs: usize,
     pub pacer: Arc<IoPacer>,
+    /// Optional AES-256-GCM Encryption-at-Rest provider (`None` = zero-overhead plaintext).
+    pub encryption: Option<Arc<EncryptionProvider>>,
 }
 
 impl WalConfig {
@@ -40,6 +43,7 @@ impl WalConfig {
             max_batch_bytes: 4 * 1024 * 1024,
             max_batch_reqs: 512,
             pacer: Arc::new(IoPacer::new()),
+            encryption: None,
         }
     }
 }
@@ -110,10 +114,18 @@ pub struct WalRecovery {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct WalEntryLoc {
-    seg_id: u64,
-    data_offset: u64,
-    data_len: u32,
+enum WalEntryLoc {
+    Plain {
+        seg_id: u64,
+        data_offset: u64,
+        data_len: u32,
+    },
+    EncryptedFrame {
+        seg_id: u64,
+        frame_offset: u64,
+        frame_len: u32,
+        entry_pos: u32,
+    },
 }
 
 #[derive(Default)]
@@ -124,26 +136,59 @@ struct WalReadIndex {
 
 /// Lock-free positional `pread` reader for persisted WAL entries, allowing `RaftLog`
 /// to evict non-hot large entry payloads from RAM and fetch them on demand if a lagging
-/// follower ever requests them.
+/// follower ever requests them (supports both plaintext and AES-256-GCM encrypted frames).
 #[derive(Clone)]
 pub struct WalEntryReader {
     index: Arc<RwLock<WalReadIndex>>,
+    encryption: Option<Arc<EncryptionProvider>>,
 }
 
 impl WalEntryReader {
     pub fn read_entry_data(&self, log_index: u64) -> Option<Bytes> {
-        let (file, offset, len) = {
+        let (file, loc) = {
             let idx = self.index.read();
-            let loc = idx.entries.get(&log_index)?;
-            let f = idx.seg_readers.get(&loc.seg_id)?;
-            (Arc::clone(f), loc.data_offset, loc.data_len as usize)
+            let loc = *idx.entries.get(&log_index)?;
+            let seg_id = match loc {
+                WalEntryLoc::Plain { seg_id, .. } | WalEntryLoc::EncryptedFrame { seg_id, .. } => {
+                    seg_id
+                }
+            };
+            let f = idx.seg_readers.get(&seg_id)?;
+            (Arc::clone(f), loc)
         };
-        if len == 0 {
-            return Some(Bytes::new());
+        match loc {
+            WalEntryLoc::Plain {
+                data_offset,
+                data_len,
+                ..
+            } => {
+                let len = data_len as usize;
+                if len == 0 {
+                    return Some(Bytes::new());
+                }
+                let mut buf = vec![0u8; len];
+                read_exact_at_wal(&file, &mut buf, data_offset).ok()?;
+                Some(Bytes::from(buf))
+            }
+            WalEntryLoc::EncryptedFrame {
+                frame_offset,
+                frame_len,
+                entry_pos,
+                ..
+            } => {
+                let mut frame = vec![0u8; frame_len as usize];
+                read_exact_at_wal(&file, &mut frame, frame_offset).ok()?;
+                match decode_record_with_crypto(&frame, frame_offset, self.encryption.as_deref())
+                    .ok()?
+                {
+                    DecodeOutcome::Record {
+                        record: WalRecord::EntryBatch(entries),
+                        ..
+                    } => entries.into_iter().nth(entry_pos as usize).map(|e| e.data),
+                    _ => None,
+                }
+            }
         }
-        let mut buf = vec![0u8; len];
-        read_exact_at_wal(&file, &mut buf, offset).ok()?;
-        Some(Bytes::from(buf))
     }
 
     pub fn indexed_entries(&self) -> usize {
@@ -234,29 +279,38 @@ impl Wal {
             let mut saw_torn_tail = false;
 
             while pos < raw.len() {
-                match decode_record(&raw[pos..], pos as u64)? {
+                match decode_record_with_crypto(&raw[pos..], pos as u64, cfg.encryption.as_deref())?
+                {
                     DecodeOutcome::Record { record, consumed } => {
+                        let is_encrypted_frame = raw[pos + 3] == FLAG_ENCRYPTED;
                         match record {
                             WalRecord::HardState(hs) => {
                                 hard_state = Some(hs);
                             }
                             WalRecord::EntryBatch(batch) => {
                                 let mut cur_off = pos + FRAME_HEADER_LEN + 4;
-                                for e in batch {
+                                for (entry_pos, e) in batch.into_iter().enumerate() {
                                     let data_off = (cur_off + 20) as u64;
                                     let data_len = e.data.len() as u32;
                                     cur_off += 20 + e.data.len();
                                     if e.index > seg_max_index {
                                         seg_max_index = e.index;
                                     }
-                                    read_index_inner.entries.insert(
-                                        e.index,
-                                        WalEntryLoc {
+                                    let loc = if is_encrypted_frame {
+                                        WalEntryLoc::EncryptedFrame {
+                                            seg_id,
+                                            frame_offset: pos as u64,
+                                            frame_len: consumed as u32,
+                                            entry_pos: entry_pos as u32,
+                                        }
+                                    } else {
+                                        WalEntryLoc::Plain {
                                             seg_id,
                                             data_offset: data_off,
                                             data_len,
-                                        },
-                                    );
+                                        }
+                                    };
+                                    read_index_inner.entries.insert(e.index, loc);
                                     entry_map.insert(e.index, e);
                                 }
                             }
@@ -302,7 +356,13 @@ impl Wal {
                         //   bytes after zeros can come from an out-of-order cross-page NVMe power-loss
                         //   flush of an uncommitted batch -> safely zero out the torn tail.
                         if raw[pos..].iter().any(|&b| b != 0) {
-                            if !is_last || has_valid_subsequent_frame(&raw, pos + 1) {
+                            if !is_last
+                                || has_valid_subsequent_frame(
+                                    &raw,
+                                    pos + 1,
+                                    cfg.encryption.as_deref(),
+                                )
+                            {
                                 return Err(StorageError::Corruption {
                                     offset: pos as u64,
                                     reason: format!(
@@ -318,7 +378,9 @@ impl Wal {
                     DecodeOutcome::BadHeader { reason } => {
                         // Distinguish 1–2 byte torn header at the tail of an active segment
                         // from bit-rot in a closed segment or preceding any subsequent valid frame.
-                        if !is_last || has_valid_subsequent_frame(&raw, pos + 1) {
+                        if !is_last
+                            || has_valid_subsequent_frame(&raw, pos + 1, cfg.encryption.as_deref())
+                        {
                             return Err(StorageError::Corruption {
                                 offset: pos as u64,
                                 reason: format!("{reason} in {:020}.wal at offset {pos}", seg_id),
@@ -328,7 +390,9 @@ impl Wal {
                         break;
                     }
                     DecodeOutcome::TornTail => {
-                        if !is_last || has_valid_subsequent_frame(&raw, pos + 12) {
+                        if !is_last
+                            || has_valid_subsequent_frame(&raw, pos + 12, cfg.encryption.as_deref())
+                        {
                             return Err(StorageError::Corruption {
                                 offset: pos as u64,
                                 reason: format!(
@@ -344,7 +408,8 @@ impl Wal {
                         break;
                     }
                     DecodeOutcome::CrcMismatch { frame_len } => {
-                        let has_more_valid = has_valid_subsequent_frame(&raw, pos + 12);
+                        let has_more_valid =
+                            has_valid_subsequent_frame(&raw, pos + 12, cfg.encryption.as_deref());
                         if !is_last || has_more_valid {
                             return Err(StorageError::Corruption {
                                 offset: pos as u64,
@@ -444,6 +509,7 @@ impl Wal {
     pub fn entry_reader(&self) -> WalEntryReader {
         WalEntryReader {
             index: Arc::clone(&self.read_index),
+            encryption: self.cfg.encryption.clone(),
         }
     }
 
@@ -463,13 +529,17 @@ impl Wal {
         self.scratch.clear();
         let mut batch_max_idx = self.active_max_index;
         enum IndexOp {
-            Insert(u64, u64, u32),
+            InsertPlain(u64, u64, u32),
+            InsertEncrypted(u64, u64, u32, u32),
             Truncate(u64),
             Compact(u64),
         }
         let mut index_ops: Vec<IndexOp> = Vec::new();
         for r in records {
             let rec_start = self.scratch.len();
+            let encrypted =
+                encode_record_with_crypto(r, self.cfg.encryption.as_deref(), &mut self.scratch)?;
+            let frame_len = (self.scratch.len() - rec_start) as u32;
             match r {
                 WalRecord::EntryBatch(entries) => {
                     if let Some(last) = entries.last() {
@@ -477,11 +547,26 @@ impl Wal {
                             batch_max_idx = last.index;
                         }
                     }
-                    let mut cur = rec_start + FRAME_HEADER_LEN + 4;
-                    for e in entries {
-                        let data_rel = (cur + 20) as u64;
-                        index_ops.push(IndexOp::Insert(e.index, data_rel, e.data.len() as u32));
-                        cur += 20 + e.data.len();
+                    if encrypted {
+                        for (epos, e) in entries.iter().enumerate() {
+                            index_ops.push(IndexOp::InsertEncrypted(
+                                e.index,
+                                rec_start as u64,
+                                frame_len,
+                                epos as u32,
+                            ));
+                        }
+                    } else {
+                        let mut cur = rec_start + FRAME_HEADER_LEN + 4;
+                        for e in entries {
+                            let data_rel = (cur + 20) as u64;
+                            index_ops.push(IndexOp::InsertPlain(
+                                e.index,
+                                data_rel,
+                                e.data.len() as u32,
+                            ));
+                            cur += 20 + e.data.len();
+                        }
                     }
                 }
                 WalRecord::Truncate { keep_through } => {
@@ -492,7 +577,6 @@ impl Wal {
                 }
                 _ => {}
             }
-            encode_record(r, &mut self.scratch);
         }
 
         let write_len = self.scratch.len() as u64;
@@ -561,14 +645,13 @@ impl Wal {
                 WalRecord::HardState(hs) => {
                     self.latest_hard_state = Some(hs.clone());
                 }
-                WalRecord::ClusterConfig { commit_index, data } => {
+                WalRecord::ClusterConfig { commit_index, data }
                     if self
                         .latest_cluster_config
                         .as_ref()
-                        .is_none_or(|(ci, _)| *commit_index >= *ci)
-                    {
-                        self.latest_cluster_config = Some((*commit_index, data.clone()));
-                    }
+                        .is_none_or(|(ci, _)| *commit_index >= *ci) =>
+                {
+                    self.latest_cluster_config = Some((*commit_index, data.clone()));
                 }
                 WalRecord::ClusterId(cid) => {
                     self.latest_cluster_id = Some(*cid);
@@ -587,13 +670,24 @@ impl Wal {
             let mut idx = self.read_index.write();
             for op in index_ops {
                 match op {
-                    IndexOp::Insert(log_idx, rel_off, dlen) => {
+                    IndexOp::InsertPlain(log_idx, rel_off, dlen) => {
                         idx.entries.insert(
                             log_idx,
-                            WalEntryLoc {
+                            WalEntryLoc::Plain {
                                 seg_id,
                                 data_offset: base_offset + rel_off,
                                 data_len: dlen,
+                            },
+                        );
+                    }
+                    IndexOp::InsertEncrypted(log_idx, frame_rel_off, frame_len, entry_pos) => {
+                        idx.entries.insert(
+                            log_idx,
+                            WalEntryLoc::EncryptedFrame {
+                                seg_id,
+                                frame_offset: base_offset + frame_rel_off,
+                                frame_len,
+                                entry_pos,
                             },
                         );
                     }
@@ -770,23 +864,29 @@ impl Wal {
         // witness records into the new segment and fsync BEFORE retiring the old segment so
         // `purge_before` can NEVER erase voted_for/term/cluster metadata!
         let mut preamble = Vec::new();
+        let crypto = self.cfg.encryption.as_deref();
         if let Some(ref hs) = self.latest_hard_state {
-            encode_record(&WalRecord::HardState(hs.clone()), &mut preamble);
+            encode_record_with_crypto(&WalRecord::HardState(hs.clone()), crypto, &mut preamble)?;
         }
         if let Some(cid) = self.latest_cluster_id {
-            encode_record(&WalRecord::ClusterId(cid), &mut preamble);
+            encode_record_with_crypto(&WalRecord::ClusterId(cid), crypto, &mut preamble)?;
         }
         if let Some((ci, ref data)) = self.latest_cluster_config {
-            encode_record(
+            encode_record_with_crypto(
                 &WalRecord::ClusterConfig {
                     commit_index: ci,
                     data: data.clone(),
                 },
+                crypto,
                 &mut preamble,
-            );
+            )?;
         }
         for spec in self.active_curp_specs.values() {
-            encode_record(&WalRecord::CurpSpecInsert(spec.clone()), &mut preamble);
+            encode_record_with_crypto(
+                &WalRecord::CurpSpecInsert(spec.clone()),
+                crypto,
+                &mut preamble,
+            )?;
         }
         let preamble_len = preamble.len() as u64;
         if preamble_len > 0 {
@@ -826,15 +926,37 @@ impl Wal {
         Ok(())
     }
 
+    /// Forces immediate WAL segment rotation (retiring the current active segment and starting a
+    /// fresh segment whose preamble is encrypted under the currently active key).
+    pub fn rotate_segment_now(&mut self) -> Result<()> {
+        if self.active_offset == 0 {
+            return Ok(());
+        }
+        self.rotate_segment()
+    }
+
     /// Removes closed segments whose entries are all `<= snapshot_index`.
     /// Unlinking obsolete segments runs off the foreground WAL I/O thread so `sync_dir`
     /// never stalls active commits (crash recovery safely skips entries `<= snapshot_index`).
     pub fn purge_before(&mut self, snapshot_index: u64) -> Result<usize> {
+        self.purge_before_inner(snapshot_index, false)
+    }
+
+    /// Synchronously removes closed segments whose entries are all `<= snapshot_index`
+    /// (used after key rotation / defragmentation so retired-key WAL files are immediately gone).
+    pub fn purge_before_sync(&mut self, snapshot_index: u64) -> Result<usize> {
+        self.purge_before_inner(snapshot_index, true)
+    }
+
+    fn purge_before_inner(&mut self, snapshot_index: u64, sync_unlink: bool) -> Result<usize> {
         let mut to_remove = Vec::new();
         let mut removed_ids = Vec::new();
         let mut retained = Vec::with_capacity(self.closed_segments.len());
         for seg in self.closed_segments.drain(..) {
-            if seg.max_raft_index > 0 && seg.max_raft_index <= snapshot_index {
+            // Note: `rotate_segment()` ALWAYS re-flushes authoritative HardState, ClusterId,
+            // ClusterConfig, and CURP specs into the successor segment before sealing `seg`, so
+            // any closed segment with `max_raft_index <= snapshot_index` (including `0`) is safe.
+            if seg.max_raft_index <= snapshot_index {
                 removed_ids.push(seg.id);
                 to_remove.push(seg.path);
             } else {
@@ -851,20 +973,27 @@ impl Wal {
         }
         let removed = to_remove.len();
         if removed > 0 {
-            self.reap_finished_bg();
-            let to_remove_fallback = to_remove.clone();
-            match thread::Builder::new()
-                .name("kvox-wal-unlink".into())
-                .spawn(move || {
-                    for p in to_remove {
-                        let _ = fs::remove_file(p);
-                    }
-                }) {
-                Ok(h) => self.bg_handles.push(h),
-                Err(_) => {
-                    // Fallback to synchronous unlink if OS thread spawn fails.
-                    for p in to_remove_fallback {
-                        let _ = fs::remove_file(p);
+            if sync_unlink {
+                for p in to_remove {
+                    let _ = fs::remove_file(p);
+                }
+                let _ = sync_dir(&self.cfg.dir, self.cfg.sync_mode);
+            } else {
+                self.reap_finished_bg();
+                let to_remove_fallback = to_remove.clone();
+                match thread::Builder::new()
+                    .name("kvox-wal-unlink".into())
+                    .spawn(move || {
+                        for p in to_remove {
+                            let _ = fs::remove_file(p);
+                        }
+                    }) {
+                    Ok(h) => self.bg_handles.push(h),
+                    Err(_) => {
+                        // Fallback to synchronous unlink if OS thread spawn fails.
+                        for p in to_remove_fallback {
+                            let _ = fs::remove_file(p);
+                        }
                     }
                 }
             }
@@ -891,7 +1020,11 @@ enum WalCmd {
     },
     Purge {
         snapshot_index: u64,
+        sync_unlink: bool,
         ack: crossbeam_channel::Sender<Result<usize>>,
+    },
+    Rotate {
+        ack: crossbeam_channel::Sender<Result<()>>,
     },
     Shutdown,
 }
@@ -1036,6 +1169,15 @@ impl GroupCommitWal {
 
     /// Purges closed WAL segments strictly covered by `snapshot_index`.
     pub fn purge_before(&self, snapshot_index: u64) -> Result<usize> {
+        self.purge_before_impl(snapshot_index, false)
+    }
+
+    /// Synchronously purges closed WAL segments covered by `snapshot_index` (blocking until unlinked).
+    pub fn purge_before_sync(&self, snapshot_index: u64) -> Result<usize> {
+        self.purge_before_impl(snapshot_index, true)
+    }
+
+    fn purge_before_impl(&self, snapshot_index: u64, sync_unlink: bool) -> Result<usize> {
         if self.is_poisoned() {
             return Err(self.poisoned_err());
         }
@@ -1043,8 +1185,21 @@ impl GroupCommitWal {
         self.tx
             .send(WalCmd::Purge {
                 snapshot_index,
+                sync_unlink,
                 ack: ack_tx,
             })
+            .map_err(|_| StorageError::Closed)?;
+        ack_rx.recv().map_err(|_| StorageError::Closed)?
+    }
+
+    /// Forces immediate WAL segment rotation so subsequent frames & preamble use the active key.
+    pub fn rotate_segment(&self) -> Result<()> {
+        if self.is_poisoned() {
+            return Err(self.poisoned_err());
+        }
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        self.tx
+            .send(WalCmd::Rotate { ack: ack_tx })
             .map_err(|_| StorageError::Closed)?;
         ack_rx.recv().map_err(|_| StorageError::Closed)?
     }
@@ -1092,6 +1247,11 @@ fn wal_io_loop(
                         "WAL poisoned: {pmsg}"
                     )))));
                 }
+                WalCmd::Rotate { ack } => {
+                    let _ = ack.send(Err(StorageError::Io(std::io::Error::other(format!(
+                        "WAL poisoned: {pmsg}"
+                    )))));
+                }
             }
             continue;
         }
@@ -1105,9 +1265,15 @@ fn wal_io_loop(
             WalCmd::Shutdown => break,
             WalCmd::Purge {
                 snapshot_index,
+                sync_unlink,
                 ack,
             } => {
-                let res = wal.purge_before(snapshot_index);
+                let res = wal.purge_before_inner(snapshot_index, sync_unlink);
+                let _ = ack.send(res);
+                continue;
+            }
+            WalCmd::Rotate { ack } => {
+                let res = wal.rotate_segment_now();
                 let _ = ack.send(res);
                 continue;
             }
@@ -1129,6 +1295,7 @@ fn wal_io_loop(
                 }
                 Ok(WalCmd::Purge {
                     snapshot_index,
+                    sync_unlink,
                     ack,
                 }) => {
                     // Flush current writes first, then purge.
@@ -1150,8 +1317,31 @@ fn wal_io_loop(
                         )))));
                         break;
                     }
-                    let pres = wal.purge_before(snapshot_index);
+                    let pres = wal.purge_before_inner(snapshot_index, sync_unlink);
                     let _ = ack.send(pres);
+                }
+                Ok(WalCmd::Rotate { ack }) => {
+                    // Flush current writes first, then rotate active segment.
+                    let wres = wal.append_batch(&pending_records);
+                    if let Err(ref e) = wres {
+                        mark_poisoned(
+                            &e.to_string(),
+                            &mut poisoned_msg,
+                            &poisoned_flag,
+                            &poison_reason,
+                        );
+                    }
+                    notify_acks(&mut pending_acks, wres);
+                    pending_records.clear();
+                    approx_bytes = 0;
+                    if let Some(ref pmsg) = poisoned_msg {
+                        let _ = ack.send(Err(StorageError::Io(std::io::Error::other(format!(
+                            "WAL poisoned: {pmsg}"
+                        )))));
+                        break;
+                    }
+                    let rres = wal.rotate_segment_now();
+                    let _ = ack.send(rres);
                 }
                 Ok(WalCmd::Shutdown) => {
                     shutdown = true;
@@ -1220,7 +1410,7 @@ fn cleanup_stale_prep_files(dir: &Path) {
     }
 }
 
-fn segment_path(dir: &Path, id: u64) -> PathBuf {
+pub fn segment_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:020}.wal"))
 }
 
@@ -1251,7 +1441,11 @@ fn read_exact_at_wal(file: &File, buf: &mut [u8], offset: u64) -> std::io::Resul
 /// Scans `raw[start..]` for any subsequent CRC32C-verified WAL frame (`RW` magic).
 /// If one exists, a preceding `TornTail` or `CrcMismatch` is provably mid-segment bit-rot
 /// (e.g., corrupted `payload_len` header field) rather than an EOF crash torn tail.
-fn has_valid_subsequent_frame(raw: &[u8], start: usize) -> bool {
+fn has_valid_subsequent_frame(
+    raw: &[u8],
+    start: usize,
+    crypto: Option<&EncryptionProvider>,
+) -> bool {
     if start + 12 > raw.len() {
         return false;
     }
@@ -1261,7 +1455,7 @@ fn has_valid_subsequent_frame(raw: &[u8], start: usize) -> bool {
         if raw[i] == b'R'
             && raw[i + 1] == b'W'
             && matches!(
-                decode_record(&raw[i..], i as u64),
+                decode_record_with_crypto(&raw[i..], i as u64, crypto),
                 Ok(DecodeOutcome::Record { .. })
             )
         {
@@ -1272,7 +1466,7 @@ fn has_valid_subsequent_frame(raw: &[u8], start: usize) -> bool {
     false
 }
 
-fn list_segment_ids(dir: &Path) -> Result<Vec<u64>> {
+pub fn list_segment_ids(dir: &Path) -> Result<Vec<u64>> {
     let mut ids = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -1307,6 +1501,7 @@ fn create_segment(dir: &Path, id: u64, size: u64, sync_mode: SyncMode) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::encode_record;
     use bytes::Bytes;
     use tempfile::tempdir;
 
@@ -1793,5 +1988,152 @@ mod tests {
         assert_eq!(rec.entries.len(), 2);
         assert_eq!(rec.entries[0].index, 1);
         assert_eq!(rec.entries[1].index, 2);
+    }
+
+    #[test]
+    fn test_encrypted_wal_zero_plaintext_pread_rotation_and_tamper_rejection() {
+        use crate::crypto::{EncryptionConfig, EncryptionKeySpec, EncryptionProvider};
+
+        let dir = tempdir().expect("tempdir");
+        let k1 = EncryptionKeySpec {
+            name: "wal-key-1".into(),
+            secret: [0x1Au8; 32],
+        };
+        let k2 = EncryptionKeySpec {
+            name: "wal-key-2".into(),
+            secret: [0x2Bu8; 32],
+        };
+        let prov1 = EncryptionProvider::from_config(
+            &EncryptionConfig::from_aesgcm_keys(vec![k1.clone()], false).expect("cfg1"),
+        )
+        .expect("prov1");
+
+        let secret_marker = b"ULTRA_SECRET_WAL_PAYLOAD_XYZ123456";
+        let mut cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_size = 4096;
+        cfg.encryption = Some(Arc::clone(&prov1));
+
+        {
+            let (mut wal, _) = Wal::open(cfg.clone()).expect("open enc wal");
+            let reader = wal.entry_reader();
+            wal.append_batch(&[
+                WalRecord::HardState(WalHardState {
+                    term: 2,
+                    voted_for: Some(1),
+                }),
+                WalRecord::EntryBatch(vec![
+                    WalEntry {
+                        index: 1,
+                        term: 2,
+                        data: Bytes::from_static(secret_marker),
+                    },
+                    WalEntry {
+                        index: 2,
+                        term: 2,
+                        data: Bytes::from_static(b"second-entry-in-encrypted-batch"),
+                    },
+                ]),
+            ])
+            .expect("append enc");
+
+            // `WalEntryReader` MUST transparently decrypt on-demand preads!
+            assert_eq!(
+                reader.read_entry_data(1),
+                Some(Bytes::from_static(secret_marker))
+            );
+            assert_eq!(
+                reader.read_entry_data(2),
+                Some(Bytes::from_static(b"second-entry-in-encrypted-batch"))
+            );
+
+            // Binary scan of segment 1 MUST find 0 occurrences of plaintext secret!
+            let seg1_raw = fs::read(segment_path(dir.path(), 1)).expect("read seg1");
+            assert!(
+                !seg1_raw
+                    .windows(secret_marker.len())
+                    .any(|w| w == secret_marker),
+                "plaintext secret MUST NOT appear on disk in encrypted .wal!"
+            );
+
+            // Hot-rotate key to [wal-key-2, wal-key-1], rotate WAL segment, write entry 3, purge <= 2!
+            prov1
+                .update_config(
+                    &EncryptionConfig::from_aesgcm_keys(vec![k2.clone(), k1.clone()], false)
+                        .expect("cfg12"),
+                )
+                .expect("update_config");
+            wal.rotate_segment_now().expect("rotate");
+            wal.append_batch(&[WalRecord::EntryBatch(vec![WalEntry {
+                index: 3,
+                term: 2,
+                data: Bytes::from_static(b"after-rotation-secret-entry"),
+            }])])
+            .expect("append after rotate");
+            let purged = wal.purge_before_sync(2).expect("purge <= 2");
+            assert_eq!(purged, 1, "old key-1 WAL segment must be purged");
+        }
+
+        // 1. Opening WITHOUT encryption config MUST fail closed!
+        let mut plain_cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        plain_cfg.segment_size = 4096;
+        assert!(matches!(
+            Wal::open(plain_cfg),
+            Err(StorageError::Encryption(_))
+        ));
+
+        // 2. Opening with ONLY key-1 (old retired key) MUST fail closed!
+        let mut old_only_cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        old_only_cfg.segment_size = 4096;
+        old_only_cfg.encryption = Some(
+            EncryptionProvider::from_config(
+                &EncryptionConfig::from_aesgcm_keys(vec![k1], false).expect("k1"),
+            )
+            .expect("prov k1"),
+        );
+        assert!(matches!(
+            Wal::open(old_only_cfg),
+            Err(StorageError::Encryption(_))
+        ));
+
+        // 3. Opening with ONLY key-2 (after removing old key-1) MUST recover 100%!
+        let mut new_only_cfg = WalConfig::new(dir.path(), SyncMode::Fsync);
+        new_only_cfg.segment_size = 4096;
+        new_only_cfg.encryption = Some(
+            EncryptionProvider::from_config(
+                &EncryptionConfig::from_aesgcm_keys(vec![k2], false).expect("k2"),
+            )
+            .expect("prov k2"),
+        );
+        {
+            let (wal2, rec) = Wal::open(new_only_cfg.clone()).expect("reopen with k2 only");
+            assert_eq!(
+                rec.hard_state,
+                Some(WalHardState {
+                    term: 2,
+                    voted_for: Some(1)
+                })
+            );
+            assert_eq!(rec.entries.len(), 1);
+            assert_eq!(rec.entries[0].index, 3);
+            assert_eq!(
+                wal2.entry_reader().read_entry_data(3),
+                Some(Bytes::from_static(b"after-rotation-secret-entry"))
+            );
+        }
+
+        // 4. Tamper 1 byte of ciphertext AND recompute CRC32C -> AEAD MUST still fail closed!
+        let seg2 = segment_path(dir.path(), 2);
+        let mut raw = fs::read(&seg2).expect("read seg2");
+        let plen = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+        raw[FRAME_HEADER_LEN + plen - 1] ^= 0x01; // flip last tag bit in frame 0
+        let mut h = crc32fast::Hasher::new();
+        h.update(&raw[2..8]);
+        h.update(&raw[FRAME_HEADER_LEN..FRAME_HEADER_LEN + plen]);
+        raw[8..12].copy_from_slice(&h.finalize().to_le_bytes());
+        fs::write(&seg2, &raw).expect("write tampered seg2");
+        assert!(
+            matches!(Wal::open(new_only_cfg), Err(StorageError::Encryption(_))),
+            "1-byte AEAD tamper with recomputed CRC32C MUST fail closed"
+        );
     }
 }

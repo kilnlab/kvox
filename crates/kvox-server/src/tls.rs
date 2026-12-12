@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use kvox_storage::EncryptionProvider;
 use parking_lot::{Mutex, RwLock};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig as RustlsServerConfig};
@@ -853,10 +854,10 @@ pub fn spawn_tls_hot_reloader(
     );
 }
 
-/// Extended TLS hot-reloader supporting server client/peer TLS AND optional `kvox proxy`
-/// backend TLS hot-reload (`ReloadableBackendTls`), all executed off the async reactor via
-/// `spawn_blocking`.
-#[allow(clippy::too_many_arguments)]
+/// Extended TLS & Encryption-at-Rest hot-reloader supporting server client/peer TLS,
+/// `kvox proxy` backend TLS (`ReloadableBackendTls`), and `--encryption-config` key rotation,
+/// all executed off the async reactor via `spawn_blocking` on periodic tick + Unix `SIGHUP`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn spawn_tls_hot_reloader_with_backend(
     client_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
     peer_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
@@ -866,12 +867,42 @@ pub fn spawn_tls_hot_reloader_with_backend(
     on_client_reload: Option<Arc<dyn Fn() + Send + Sync>>,
     on_backend_reload: Option<Arc<dyn Fn() + Send + Sync>>,
     metrics: Option<Arc<ServerMetrics>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    spawn_security_hot_reloader(
+        client_acceptor,
+        peer_acceptor,
+        peer_connector,
+        backend_tls,
+        None,
+        interval,
+        on_client_reload,
+        on_backend_reload,
+        None,
+        metrics,
+        shutdown,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn spawn_security_hot_reloader(
+    client_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
+    peer_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
+    peer_connector: Option<Arc<ReloadableTlsConnector>>,
+    backend_tls: Option<Arc<ReloadableBackendTls>>,
+    encryption: Option<Arc<EncryptionProvider>>,
+    interval: Duration,
+    on_client_reload: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_backend_reload: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_encryption_reload: Option<Arc<dyn Fn(Option<String>, Option<String>) + Send + Sync>>,
+    metrics: Option<Arc<ServerMetrics>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     if client_acceptor.is_none()
         && peer_acceptor.is_none()
         && peer_connector.is_none()
         && backend_tls.is_none()
+        && encryption.is_none()
     {
         return;
     }
@@ -921,7 +952,7 @@ pub fn spawn_tls_hot_reloader_with_backend(
                 }
                 _ = tick_fut => false,
                 _ = hup_fut => {
-                    tracing::info!("received SIGHUP, checking TLS certificates for hot reload");
+                    tracing::info!("received SIGHUP, checking TLS certificates & encryption config for hot reload");
                     true
                 }
             };
@@ -930,8 +961,10 @@ pub fn spawn_tls_hot_reloader_with_backend(
             let pa = peer_acceptor.clone();
             let pc = peer_connector.clone();
             let bt = backend_tls.clone();
+            let enc = encryption.clone();
             let on_c = on_client_reload.clone();
             let on_b = on_backend_reload.clone();
+            let on_e = on_encryption_reload.clone();
             let m = metrics.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let mut reloaded_any = 0u64;
@@ -985,6 +1018,35 @@ pub fn spawn_tls_hot_reloader_with_backend(
                     if let Some(ref m) = m {
                         m.tls_reloads_total
                             .fetch_add(reloaded_any, Ordering::Relaxed);
+                    }
+                }
+                if let Some(ref enc) = enc {
+                    match enc.try_reload(force) {
+                        Ok(Some((old_kid, new_kid))) => {
+                            tracing::info!(
+                                old_key_id = ?old_kid,
+                                new_key_id = ?new_kid,
+                                "encryption-at-rest configuration hot-reloaded"
+                            );
+                            if let Some(ref m) = m {
+                                m.encryption_enabled
+                                    .store(u64::from(enc.is_encrypting()), Ordering::Relaxed);
+                                if old_kid != new_kid {
+                                    m.encryption_key_rotations_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            if let Some(ref cb) = on_e {
+                                cb(old_kid, new_kid);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "encryption-at-rest hot-reload skipped (keeping active keys)"
+                            );
+                        }
                     }
                 }
             })

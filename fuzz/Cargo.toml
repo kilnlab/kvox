@@ -1,0 +1,59 @@
+[package]
+name = "kvox-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1.9"
+libfuzzer-sys = "0.4"
+prost = "0.13"
+kvox-consensus = { path = "../crates/kvox-consensus" }
+kvox-proto = { path = "../crates/kvox-proto" }
+kvox-server = { path = "../crates/kvox-server" }
+kvox-storage = { path = "../crates/kvox-storage" }
+
+[[bin]]
+name = "fuzz_h2_frames"
+path = "fuzz_targets/fuzz_h2_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hpack"
+path = "fuzz_targets/fuzz_hpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_fast_proto"
+path = "fuzz_targets/fuzz_fast_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_peer_wire"
+path = "fuzz_targets/fuzz_peer_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wal_codec"
+path = "fuzz_targets/fuzz_wal_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_x509_der"
+path = "fuzz_targets/fuzz_x509_der.rs"
+test = false
+doc = false
+bench = false

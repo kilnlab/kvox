@@ -5,7 +5,7 @@ replicaCount: 3
 image:
   repository: ghcr.io/kilnlab/kvox
   pullPolicy: IfNotPresent
-  tag: "0.6.0"
+  tag: "0.7.0"
 
 imagePullSecrets: []
 nameOverride: ""
@@ -128,6 +128,41 @@ tls:
     certFilename: tls.crt
     keyFilename: tls.key
     caFilename: ca.crt
+
+encryption:
+  # Optional pure-Rust AES-256-GCM Encryption-at-Rest (`--encryption-config`) mounted from an existing Secret.
+  enabled: false
+  existingSecret: ""
+  filename: encryption-config.yaml
+
+auditLog:
+  # Optional structured JSONL security audit logging (`--audit-log-path`, `--audit-log-max-mb`).
+  enabled: false
+  path: /var/log/kvox/audit.jsonl
+  maxMb: 100
+
+backupCronJob:
+  # Optional Kubernetes CronJob taking periodic offline `KSDB` snapshots using `kvoxutl`.
+  enabled: false
+  schedule: "0 */6 * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  concurrencyPolicy: Forbid
+  # Defaults to http(s)://<fullname>:<clientPort> when empty.
+  endpoint: ""
+  # Optional PVC claim name for persistent backup storage (uses emptyDir if empty).
+  existingClaim: ""
+  mountPath: /backups
+  retentionCount: 12
+  # Optional Kubernetes Secret containing `user` and `password` keys when Auth is enabled.
+  authSecretName: ""
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
 
 podDisruptionBudget:
   enabled: true

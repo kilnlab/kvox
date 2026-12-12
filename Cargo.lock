@@ -707,7 +707,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kvox-bench"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "kvox-client"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "futures",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "kvox-consensus"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "kvox-mvcc"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "kvox-proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "prost",
@@ -785,12 +785,14 @@ dependencies = [
 
 [[package]]
 name = "kvox-server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "crc32fast",
  "crossbeam-channel",
+ "flate2",
  "futures",
  "http",
  "http-body",
@@ -809,6 +811,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde",
+ "serde_json",
  "serde_norway",
  "sha2",
  "smallvec",
@@ -826,9 +829,10 @@ dependencies = [
 
 [[package]]
 name = "kvox-sim"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
+ "crc32fast",
  "kvox-consensus",
  "kvox-mvcc",
  "kvox-proto",
@@ -844,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "kvox-storage"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -853,7 +857,9 @@ dependencies = [
  "mimalloc",
  "parking_lot",
  "proptest",
+ "ring",
  "rustc-hash",
+ "serde_norway",
  "tempfile",
  "thiserror",
  "tracing",

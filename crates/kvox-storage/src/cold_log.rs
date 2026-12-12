@@ -15,12 +15,18 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::crypto::{
+    peek_envelope_key_id, EncryptionProvider, AEAD_NONCE_LEN, AEAD_TAG_LEN, MAX_KEY_ID_LEN,
+};
 use crate::error::{Result, StorageError};
 use crate::fsync::{set_nocache, sync_dir, sync_file, SyncMode};
 use crate::pacer::IoPacer;
 
 const COLD_MAGIC: [u8; 2] = *b"CL";
+const COLD_ENC_MAGIC: [u8; 2] = *b"CE";
 const COLD_HEADER_LEN: usize = 10; // magic(2) + len(4) + crc32c(4)
+const COLD_AAD_DOMAIN: &[u8] = b"kvox-cold-v1";
+const COLD_ENC_MAX_OVERHEAD: usize = 1 + MAX_KEY_ID_LEN + AEAD_NONCE_LEN + AEAD_TAG_LEN;
 
 pub const DEFAULT_COLD_SEGMENT_BYTES: u32 = 16 * 1024 * 1024; // 16 MiB
 pub const DEFAULT_COLD_CACHE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
@@ -191,6 +197,8 @@ pub struct ColdLogConfig {
     pub cache_bytes: usize,
     pub sync_mode: SyncMode,
     pub pacer: Option<Arc<IoPacer>>,
+    /// Optional AES-256-GCM Encryption-at-Rest provider (`None` = zero-overhead plaintext).
+    pub encryption: Option<Arc<EncryptionProvider>>,
 }
 
 impl ColdLogConfig {
@@ -201,6 +209,7 @@ impl ColdLogConfig {
             cache_bytes: DEFAULT_COLD_CACHE_BYTES,
             sync_mode,
             pacer: None,
+            encryption: None,
         }
     }
 }
@@ -524,9 +533,15 @@ impl DiskColdLog {
                 None => !is_last,
             };
             let valid_len = if must_strict_closed {
-                validate_closed_segment(&path)?
+                validate_closed_segment(&path, seg_id, cfg.encryption.as_deref())?
             } else {
-                validate_and_truncate_tail(&path, cfg.sync_mode, is_referenced)?
+                validate_and_truncate_tail(
+                    &path,
+                    seg_id,
+                    cfg.sync_mode,
+                    is_referenced,
+                    cfg.encryption.as_deref(),
+                )?
             };
             let reader = Arc::new(File::open(&path)?);
             total_bytes += valid_len;
@@ -636,7 +651,7 @@ impl DiskColdLog {
         let frame_len = COLD_HEADER_LEN + ptr.len as usize;
         let mut raw = vec![0u8; frame_len];
         read_exact_at_compat(&reader, &mut raw, ptr.offset as u64)?;
-        verify_and_extract_frame(&raw, ptr)
+        verify_and_extract_frame(&raw, ptr, self.cfg.encryption.as_deref())
     }
 
     fn read_inner(&self, ptr: ColdPtr, populate_cache: bool) -> Result<Bytes> {
@@ -647,6 +662,7 @@ impl DiskColdLog {
         }
 
         let frame_len = COLD_HEADER_LEN + ptr.len as usize;
+        let crypto = self.cfg.encryption.as_deref();
 
         // 1. Check active userspace tail buffer.
         {
@@ -655,7 +671,7 @@ impl DiskColdLog {
                 let rel = (ptr.offset - w.flushed_offset) as usize;
                 let end = rel + frame_len;
                 if end <= w.buf.len() {
-                    let data = verify_and_extract_frame(&w.buf[rel..end], ptr)?;
+                    let data = verify_and_extract_frame(&w.buf[rel..end], ptr, crypto)?;
                     if populate_cache {
                         self.cache.lock().insert(ptr, data.clone());
                     }
@@ -672,7 +688,7 @@ impl DiskColdLog {
                     let rel = (ptr.offset - pf.start_offset) as usize;
                     let end = rel + frame_len;
                     if end <= pf.data.len() {
-                        let data = verify_and_extract_frame(&pf.data[rel..end], ptr)?;
+                        let data = verify_and_extract_frame(&pf.data[rel..end], ptr, crypto)?;
                         if populate_cache {
                             self.cache.lock().insert(ptr, data.clone());
                         }
@@ -703,17 +719,17 @@ impl ColdBackend for DiskColdLog {
                 "cold log flusher poisoned: {reason}"
             ))));
         }
-        let payload_len = u32::try_from(payload.len()).map_err(|_| {
-            StorageError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "cold payload exceeds u32::MAX",
-            ))
-        })?;
-        let frame_len = COLD_HEADER_LEN + payload.len();
+        let max_est_frame = COLD_HEADER_LEN
+            + payload.len()
+            + if self.cfg.encryption.is_some() {
+                COLD_ENC_MAX_OVERHEAD
+            } else {
+                0
+            };
 
         let mut w = self.writer.lock();
         let cur_off = w.logical_offset() as u64;
-        if cur_off > 0 && cur_off + frame_len as u64 > self.cfg.segment_bytes as u64 {
+        if cur_off > 0 && cur_off + max_est_frame as u64 > self.cfg.segment_bytes as u64 {
             w.enqueue_buf(&self.inflight, &self.flush_tx);
             w.seg_id = w.seg_id.saturating_add(1);
             w.flushed_offset = 0;
@@ -721,15 +737,41 @@ impl ColdBackend for DiskColdLog {
 
         let offset = w.logical_offset();
         let seg_id = w.seg_id;
-        let crc = compute_cold_crc(payload_len, payload);
+        let hdr_pos = w.buf.len();
+        w.buf.extend_from_slice(&[0u8; COLD_HEADER_LEN]);
 
-        w.buf.extend_from_slice(&COLD_MAGIC);
-        w.buf.extend_from_slice(&payload_len.to_le_bytes());
-        w.buf.extend_from_slice(&crc.to_le_bytes());
-        w.buf.extend_from_slice(payload);
+        let encrypted = if let Some(ref enc) = self.cfg.encryption {
+            let ctx = cold_aad_ctx(seg_id, offset);
+            enc.seal_envelope_into(COLD_AAD_DOMAIN, &ctx, payload, &mut w.buf)?
+                .is_some()
+        } else {
+            false
+        };
+        if !encrypted {
+            w.buf.extend_from_slice(payload);
+        }
 
+        let stored_len = u32::try_from(w.buf.len() - hdr_pos - COLD_HEADER_LEN).map_err(|_| {
+            w.buf.truncate(hdr_pos);
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cold record frame exceeds u32::MAX",
+            ))
+        })?;
+        let magic = if encrypted {
+            COLD_ENC_MAGIC
+        } else {
+            COLD_MAGIC
+        };
+        let crc =
+            compute_cold_crc_for_magic(magic, stored_len, &w.buf[hdr_pos + COLD_HEADER_LEN..]);
+        w.buf[hdr_pos..hdr_pos + 2].copy_from_slice(&magic);
+        w.buf[hdr_pos + 2..hdr_pos + 6].copy_from_slice(&stored_len.to_le_bytes());
+        w.buf[hdr_pos + 6..hdr_pos + 10].copy_from_slice(&crc.to_le_bytes());
+
+        let actual_frame_len = COLD_HEADER_LEN + stored_len as usize;
         self.total_disk_bytes
-            .fetch_add(frame_len as u64, Ordering::Relaxed);
+            .fetch_add(actual_frame_len as u64, Ordering::Relaxed);
 
         if w.buf.len() >= WRITE_BUF_FLUSH_THRESHOLD {
             w.enqueue_buf(&self.inflight, &self.flush_tx);
@@ -738,7 +780,7 @@ impl ColdBackend for DiskColdLog {
         Ok(ColdPtr {
             seg_id,
             offset,
-            len: payload_len,
+            len: stored_len,
         })
     }
 
@@ -996,6 +1038,7 @@ impl ColdBackend for DiskColdLog {
 /// defragmentation, and optional unsynced-data crash loss simulation!
 pub struct MemColdLog {
     segment_bytes: u32,
+    encryption: Option<Arc<EncryptionProvider>>,
     inner: RwLock<MemColdInner>,
 }
 
@@ -1015,10 +1058,18 @@ impl Default for MemColdLog {
 
 impl MemColdLog {
     pub fn new(segment_bytes: u32) -> Self {
+        Self::with_encryption(segment_bytes, None)
+    }
+
+    pub fn with_encryption(
+        segment_bytes: u32,
+        encryption: Option<Arc<EncryptionProvider>>,
+    ) -> Self {
         let mut segments = BTreeMap::new();
         segments.insert(1, Vec::new());
         Self {
             segment_bytes: segment_bytes.max(1024),
+            encryption,
             inner: RwLock::new(MemColdInner {
                 active_seg: 1,
                 synced_segments: segments.clone(),
@@ -1026,6 +1077,34 @@ impl MemColdLog {
                 synced_active_seg: 1,
             }),
         }
+    }
+
+    /// Returns a cloned copy of all currently stored raw segment bytes (for binary plaintext scans in DST).
+    pub fn snapshot_raw_segments(&self) -> Vec<(u32, Vec<u8>)> {
+        self.inner
+            .read()
+            .segments
+            .iter()
+            .map(|(&id, v)| (id, v.clone()))
+            .collect()
+    }
+
+    /// Flips 1 bit inside the first non-empty synced segment (for DST ciphertext tamper tests).
+    pub fn flip_bit_for_test(&self, seg_id: u32, byte_offset: usize, mask: u8) -> bool {
+        let mut g = self.inner.write();
+        let mut flipped = false;
+        if let Some(buf) = g.segments.get_mut(&seg_id) {
+            if let Some(b) = buf.get_mut(byte_offset) {
+                *b ^= mask;
+                flipped = true;
+            }
+        }
+        if let Some(buf) = g.synced_segments.get_mut(&seg_id) {
+            if let Some(b) = buf.get_mut(byte_offset) {
+                *b ^= mask;
+            }
+        }
+        flipped
     }
 
     /// Simulates a sudden power-loss crash: discards all writes appended since the last `sync()`.
@@ -1042,12 +1121,17 @@ impl MemColdLog {
 
 impl ColdBackend for MemColdLog {
     fn append(&self, payload: &[u8]) -> Result<ColdPtr> {
-        let payload_len = payload.len() as u32;
-        let frame_len = COLD_HEADER_LEN + payload.len();
+        let max_est_frame = COLD_HEADER_LEN
+            + payload.len()
+            + if self.encryption.is_some() {
+                COLD_ENC_MAX_OVERHEAD
+            } else {
+                0
+            };
         let mut g = self.inner.write();
 
         let cur_len = g.segments.get(&g.active_seg).map_or(0, Vec::len);
-        if cur_len > 0 && cur_len + frame_len > self.segment_bytes as usize {
+        if cur_len > 0 && cur_len + max_est_frame > self.segment_bytes as usize {
             let next_seg = g.active_seg.saturating_add(1);
             g.active_seg = next_seg;
             g.segments.insert(next_seg, Vec::new());
@@ -1056,16 +1140,35 @@ impl ColdBackend for MemColdLog {
         let seg_id = g.active_seg;
         let seg = g.segments.entry(seg_id).or_default();
         let offset = seg.len() as u32;
-        let crc = compute_cold_crc(payload_len, payload);
-        seg.extend_from_slice(&COLD_MAGIC);
-        seg.extend_from_slice(&payload_len.to_le_bytes());
-        seg.extend_from_slice(&crc.to_le_bytes());
-        seg.extend_from_slice(payload);
+        let hdr_pos = seg.len();
+        seg.extend_from_slice(&[0u8; COLD_HEADER_LEN]);
+
+        let encrypted = if let Some(ref enc) = self.encryption {
+            let ctx = cold_aad_ctx(seg_id, offset);
+            enc.seal_envelope_into(COLD_AAD_DOMAIN, &ctx, payload, seg)?
+                .is_some()
+        } else {
+            false
+        };
+        if !encrypted {
+            seg.extend_from_slice(payload);
+        }
+
+        let stored_len = (seg.len() - hdr_pos - COLD_HEADER_LEN) as u32;
+        let magic = if encrypted {
+            COLD_ENC_MAGIC
+        } else {
+            COLD_MAGIC
+        };
+        let crc = compute_cold_crc_for_magic(magic, stored_len, &seg[hdr_pos + COLD_HEADER_LEN..]);
+        seg[hdr_pos..hdr_pos + 2].copy_from_slice(&magic);
+        seg[hdr_pos + 2..hdr_pos + 6].copy_from_slice(&stored_len.to_le_bytes());
+        seg[hdr_pos + 6..hdr_pos + 10].copy_from_slice(&crc.to_le_bytes());
 
         Ok(ColdPtr {
             seg_id,
             offset,
-            len: payload_len,
+            len: stored_len,
         })
     }
 
@@ -1085,7 +1188,7 @@ impl ColdBackend for MemColdLog {
                 reason: "mem cold record out of bounds".into(),
             });
         }
-        verify_and_extract_frame(&seg[start..end], ptr)
+        verify_and_extract_frame(&seg[start..end], ptr, self.encryption.as_deref())
     }
 
     fn sync(&self) -> Result<()> {
@@ -1191,21 +1294,37 @@ impl ColdBackend for MemColdLog {
 }
 
 #[inline]
-fn compute_cold_crc(payload_len: u32, payload: &[u8]) -> u32 {
+fn cold_aad_ctx(seg_id: u32, offset: u32) -> [u8; 8] {
+    let mut ctx = [0u8; 8];
+    ctx[0..4].copy_from_slice(&seg_id.to_le_bytes());
+    ctx[4..8].copy_from_slice(&offset.to_le_bytes());
+    ctx
+}
+
+#[inline]
+fn compute_cold_crc_for_magic(magic: [u8; 2], payload_len: u32, payload: &[u8]) -> u32 {
     let mut h = crc32fast::Hasher::new();
+    if magic == COLD_ENC_MAGIC {
+        h.update(&magic);
+    }
     h.update(&payload_len.to_le_bytes());
     h.update(payload);
     h.finalize()
 }
 
-fn verify_and_extract_frame(frame: &[u8], ptr: ColdPtr) -> Result<Bytes> {
+fn verify_and_extract_frame(
+    frame: &[u8],
+    ptr: ColdPtr,
+    crypto: Option<&EncryptionProvider>,
+) -> Result<Bytes> {
     if frame.len() != COLD_HEADER_LEN + ptr.len as usize {
         return Err(StorageError::Corruption {
             offset: ptr.offset as u64,
             reason: "cold record frame length mismatch".into(),
         });
     }
-    if frame[0..2] != COLD_MAGIC {
+    let magic = [frame[0], frame[1]];
+    if magic != COLD_MAGIC && magic != COLD_ENC_MAGIC {
         return Err(StorageError::Corruption {
             offset: ptr.offset as u64,
             reason: "cold record bad magic".into(),
@@ -1223,14 +1342,35 @@ fn verify_and_extract_frame(frame: &[u8], ptr: ColdPtr) -> Result<Bytes> {
         });
     }
     let payload = &frame[COLD_HEADER_LEN..];
-    let computed = compute_cold_crc(stored_len, payload);
+    let computed = compute_cold_crc_for_magic(magic, stored_len, payload);
     if computed != stored_crc {
         return Err(StorageError::Corruption {
             offset: ptr.offset as u64,
             reason: "cold record crc32c mismatch".into(),
         });
     }
-    Ok(Bytes::copy_from_slice(payload))
+    if magic == COLD_ENC_MAGIC {
+        let Some(provider) = crypto else {
+            let kid = peek_envelope_key_id(payload).unwrap_or("<corrupt>");
+            return Err(StorageError::Encryption(format!(
+                "encrypted cold record (key_id='{kid}') at seg={} offset={} requires --encryption-config",
+                ptr.seg_id, ptr.offset
+            )));
+        };
+        let ctx = cold_aad_ctx(ptr.seg_id, ptr.offset);
+        let (_kid, plain) = provider.open_envelope(COLD_AAD_DOMAIN, &ctx, payload)?;
+        Ok(Bytes::from(plain))
+    } else {
+        if let Some(provider) = crypto {
+            if !provider.allows_plaintext() {
+                return Err(StorageError::Encryption(format!(
+                    "unencrypted cold record at seg={} offset={} rejected because encryption config has no 'identity' provider",
+                    ptr.seg_id, ptr.offset
+                )));
+            }
+        }
+        Ok(Bytes::copy_from_slice(payload))
+    }
 }
 
 #[cfg(unix)]
@@ -1246,11 +1386,11 @@ fn read_exact_at_compat(file: &File, buf: &mut [u8], offset: u64) -> std::io::Re
     f.read_exact(buf)
 }
 
-fn cold_seg_path(dir: &Path, seg_id: u32) -> PathBuf {
+pub fn cold_seg_path(dir: &Path, seg_id: u32) -> PathBuf {
     dir.join(format!("cold-{seg_id:010}.vlog"))
 }
 
-fn list_cold_segment_ids(dir: &Path) -> Result<Vec<u32>> {
+pub fn list_cold_segment_ids(dir: &Path) -> Result<Vec<u32>> {
     let mut ids = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -1288,9 +1428,13 @@ fn create_cold_segment(dir: &Path, seg_id: u32) -> Result<(File, DiskSegment)> {
     Ok((f, seg))
 }
 
-/// Verifies EVERY frame's magic, length, and CRC32C in a closed cold segment on startup.
-/// Any mismatch indicates silent disk bit-rot and refuses startup immediately.
-fn validate_closed_segment(path: &Path) -> Result<u64> {
+/// Verifies EVERY frame's magic, length, CRC32C, and (when encrypted) AES-256-GCM AEAD tag
+/// in a closed cold segment on startup. Any mismatch refuses startup immediately fail-closed.
+fn validate_closed_segment(
+    path: &Path,
+    seg_id: u32,
+    crypto: Option<&EncryptionProvider>,
+) -> Result<u64> {
     let mut raw = Vec::new();
     {
         let mut f = File::open(path)?;
@@ -1307,7 +1451,8 @@ fn validate_closed_segment(path: &Path) -> Result<u64> {
                 ),
             });
         }
-        if raw[pos..pos + 2] != COLD_MAGIC {
+        let magic = [raw[pos], raw[pos + 1]];
+        if magic != COLD_MAGIC && magic != COLD_ENC_MAGIC {
             return Err(StorageError::Corruption {
                 offset: pos as u64,
                 reason: format!(
@@ -1319,7 +1464,8 @@ fn validate_closed_segment(path: &Path) -> Result<u64> {
         let len = u32::from_le_bytes([raw[pos + 2], raw[pos + 3], raw[pos + 4], raw[pos + 5]]);
         let crc = u32::from_le_bytes([raw[pos + 6], raw[pos + 7], raw[pos + 8], raw[pos + 9]]);
         let end = pos
-            .checked_add(COLD_HEADER_LEN + len as usize)
+            .checked_add(COLD_HEADER_LEN)
+            .and_then(|v| v.checked_add(len as usize))
             .ok_or_else(|| StorageError::Corruption {
                 offset: pos as u64,
                 reason: "cold frame length overflow".into(),
@@ -1333,7 +1479,8 @@ fn validate_closed_segment(path: &Path) -> Result<u64> {
                 ),
             });
         }
-        if compute_cold_crc(len, &raw[pos + COLD_HEADER_LEN..end]) != crc {
+        let payload = &raw[pos + COLD_HEADER_LEN..end];
+        if compute_cold_crc_for_magic(magic, len, payload) != crc {
             return Err(StorageError::Corruption {
                 offset: pos as u64,
                 reason: format!(
@@ -1342,21 +1489,51 @@ fn validate_closed_segment(path: &Path) -> Result<u64> {
                 ),
             });
         }
+        validate_cold_frame_crypto(magic, seg_id, pos as u32, payload, crypto)?;
         pos = end;
     }
     Ok(raw.len() as u64)
+}
+
+fn validate_cold_frame_crypto(
+    magic: [u8; 2],
+    seg_id: u32,
+    offset: u32,
+    payload: &[u8],
+    crypto: Option<&EncryptionProvider>,
+) -> Result<()> {
+    if magic == COLD_ENC_MAGIC {
+        let Some(provider) = crypto else {
+            let kid = peek_envelope_key_id(payload).unwrap_or("<corrupt>");
+            return Err(StorageError::Encryption(format!(
+                "encrypted cold record (key_id='{kid}') in seg={seg_id} offset={offset} requires --encryption-config"
+            )));
+        };
+        let ctx = cold_aad_ctx(seg_id, offset);
+        let _ = provider.open_envelope(COLD_AAD_DOMAIN, &ctx, payload)?;
+    } else if let Some(provider) = crypto {
+        if !provider.allows_plaintext() {
+            return Err(StorageError::Encryption(format!(
+                "unencrypted cold record in seg={seg_id} offset={offset} rejected because encryption config has no 'identity' provider"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Scans the tail (or unreferenced post-snapshot) segment on startup:
 /// - Rejects mid-segment bit-rot (non-zero bytes after bad magic or bad CRC before EOF).
 /// - When `is_referenced` is `true`, ALSO rejects bad CRC on the final complete frame so bit-rot
 ///   in a snapshot-pinned frame on the active segment still fails closed!
+/// - Verifies AEAD tags & key availability on all complete encrypted frames.
 /// - Cleanly truncates a genuine partial/torn uncommitted tail frame or an all-zero unwritten
 ///   extent left at EOF after an interrupted write / power loss.
 fn validate_and_truncate_tail(
     path: &Path,
+    seg_id: u32,
     sync_mode: SyncMode,
     is_referenced: bool,
+    crypto: Option<&EncryptionProvider>,
 ) -> Result<u64> {
     let mut raw = Vec::new();
     {
@@ -1365,7 +1542,8 @@ fn validate_and_truncate_tail(
     }
     let mut pos = 0usize;
     while pos + COLD_HEADER_LEN <= raw.len() {
-        if raw[pos..pos + 2] != COLD_MAGIC {
+        let magic = [raw[pos], raw[pos + 1]];
+        if magic != COLD_MAGIC && magic != COLD_ENC_MAGIC {
             // An all-zero suffix at EOF can occur when an unbuffered (`F_NOCACHE`) append extends
             // EOF right before process termination / power loss. Any non-zero byte past bad magic
             // indicates mid-segment corruption and MUST refuse startup!
@@ -1385,13 +1563,17 @@ fn validate_and_truncate_tail(
         }
         let len = u32::from_le_bytes([raw[pos + 2], raw[pos + 3], raw[pos + 4], raw[pos + 5]]);
         let crc = u32::from_le_bytes([raw[pos + 6], raw[pos + 7], raw[pos + 8], raw[pos + 9]]);
-        let Some(end) = pos.checked_add(COLD_HEADER_LEN + len as usize) else {
+        let Some(end) = pos
+            .checked_add(COLD_HEADER_LEN)
+            .and_then(|v| v.checked_add(len as usize))
+        else {
             break;
         };
         if end > raw.len() {
             break;
         }
-        if compute_cold_crc(len, &raw[pos + COLD_HEADER_LEN..end]) != crc {
+        let payload = &raw[pos + COLD_HEADER_LEN..end];
+        if compute_cold_crc_for_magic(magic, len, payload) != crc {
             if end < raw.len() || is_referenced {
                 return Err(StorageError::Corruption {
                     offset: pos as u64,
@@ -1400,6 +1582,7 @@ fn validate_and_truncate_tail(
             }
             break;
         }
+        validate_cold_frame_crypto(magic, seg_id, pos as u32, payload, crypto)?;
         pos = end;
     }
     if pos < raw.len() {
@@ -1408,6 +1591,113 @@ fn validate_and_truncate_tail(
         sync_file(&f, sync_mode)?;
     }
     Ok(pos as u64)
+}
+
+/// Summary produced by offline read-only cold segment inspection (`kvoxutl inspect`/`verify`).
+#[derive(Debug, Clone, Default)]
+pub struct ColdSegmentInspection {
+    pub seg_id: u32,
+    pub size_bytes: u64,
+    pub total_records: u64,
+    pub plaintext_records: u64,
+    pub encrypted_records: u64,
+    pub key_id_counts: BTreeMap<String, u64>,
+}
+
+/// Read-only inspection and integrity verification of a single `.vlog` segment file.
+/// When `verify_aead` is `true`, also authenticates every encrypted frame using `crypto`.
+pub fn inspect_cold_segment(
+    path: &Path,
+    seg_id: u32,
+    crypto: Option<&EncryptionProvider>,
+    verify_aead: bool,
+) -> Result<ColdSegmentInspection> {
+    let mut raw = Vec::new();
+    {
+        let mut f = File::open(path)?;
+        f.read_to_end(&mut raw)?;
+    }
+    let mut report = ColdSegmentInspection {
+        seg_id,
+        size_bytes: raw.len() as u64,
+        ..ColdSegmentInspection::default()
+    };
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        if raw[pos..].iter().all(|&b| b == 0) {
+            break;
+        }
+        if pos + COLD_HEADER_LEN > raw.len() {
+            return Err(StorageError::Corruption {
+                offset: pos as u64,
+                reason: format!("truncated cold header in {}", path.display()),
+            });
+        }
+        let magic = [raw[pos], raw[pos + 1]];
+        if magic != COLD_MAGIC && magic != COLD_ENC_MAGIC {
+            return Err(StorageError::Corruption {
+                offset: pos as u64,
+                reason: format!("bad cold magic in {}", path.display()),
+            });
+        }
+        let len = u32::from_le_bytes([raw[pos + 2], raw[pos + 3], raw[pos + 4], raw[pos + 5]]);
+        let crc = u32::from_le_bytes([raw[pos + 6], raw[pos + 7], raw[pos + 8], raw[pos + 9]]);
+        let end = pos
+            .checked_add(COLD_HEADER_LEN)
+            .and_then(|v| v.checked_add(len as usize))
+            .ok_or_else(|| StorageError::Corruption {
+                offset: pos as u64,
+                reason: "cold frame length overflow".into(),
+            })?;
+        if end > raw.len() {
+            return Err(StorageError::Corruption {
+                offset: pos as u64,
+                reason: format!("truncated cold body in {}", path.display()),
+            });
+        }
+        let payload = &raw[pos + COLD_HEADER_LEN..end];
+        if compute_cold_crc_for_magic(magic, len, payload) != crc {
+            return Err(StorageError::Corruption {
+                offset: pos as u64,
+                reason: format!("CRC32C mismatch in {}", path.display()),
+            });
+        }
+        report.total_records += 1;
+        if magic == COLD_ENC_MAGIC {
+            report.encrypted_records += 1;
+            let kid = peek_envelope_key_id(payload)?.to_string();
+            *report.key_id_counts.entry(kid).or_insert(0) += 1;
+            if verify_aead {
+                validate_cold_frame_crypto(magic, seg_id, pos as u32, payload, crypto)?;
+            }
+        } else {
+            report.plaintext_records += 1;
+            if verify_aead {
+                validate_cold_frame_crypto(magic, seg_id, pos as u32, payload, crypto)?;
+            }
+        }
+        pos = end;
+    }
+    Ok(report)
+}
+
+/// Strictly read-only helper reading and CRC32C/AEAD-verifying a single ColdLog record from `path`
+/// without opening the segment for writing or mutating any file metadata.
+pub fn read_cold_record_readonly(
+    path: &Path,
+    ptr: ColdPtr,
+    crypto: Option<&EncryptionProvider>,
+) -> Result<Bytes> {
+    let f = File::open(path)?;
+    let frame_len = COLD_HEADER_LEN
+        .checked_add(ptr.len as usize)
+        .ok_or_else(|| StorageError::Corruption {
+            offset: ptr.offset as u64,
+            reason: "cold frame length overflow".into(),
+        })?;
+    let mut raw = vec![0u8; frame_len];
+    read_exact_at_compat(&f, &mut raw, ptr.offset as u64)?;
+    verify_and_extract_frame(&raw, ptr, crypto)
 }
 
 #[cfg(test)]
@@ -1665,5 +1955,108 @@ mod tests {
             200
         );
         assert_eq!(log.read(p3).expect("seg 3 alive").len(), 200);
+    }
+
+    #[test]
+    fn test_encrypted_cold_log_zero_plaintext_defrag_rotation_and_tamper_rejection() {
+        use crate::crypto::{EncryptionConfig, EncryptionKeySpec, EncryptionProvider};
+
+        let dir = tempdir().expect("tempdir");
+        let k1 = EncryptionKeySpec {
+            name: "cold-key-1".into(),
+            secret: [0x31u8; 32],
+        };
+        let k2 = EncryptionKeySpec {
+            name: "cold-key-2".into(),
+            secret: [0x42u8; 32],
+        };
+        let prov = EncryptionProvider::from_config(
+            &EncryptionConfig::from_aesgcm_keys(vec![k1.clone()], false).expect("cfg1"),
+        )
+        .expect("prov");
+
+        let secret_val = b"TOP_SECRET_COLD_VLOG_BLOB_ABCDEF0123456789";
+        let mut cfg = ColdLogConfig::new(dir.path(), SyncMode::Fsync);
+        cfg.segment_bytes = 512;
+        cfg.encryption = Some(Arc::clone(&prov));
+
+        let new_ptr;
+        {
+            let log = DiskColdLog::open(cfg.clone()).expect("open enc cold");
+            let p1 = log.append(secret_val).expect("append secret");
+            let p2 = log.append(&[b'Q'; 400]).expect("append pad");
+            log.sync().expect("sync");
+
+            // Scan ALL .vlog files -> 0 occurrences of plaintext secret!
+            for seg_id in list_cold_segment_ids(dir.path()).expect("list") {
+                let raw = fs::read(cold_seg_path(dir.path(), seg_id)).expect("read vlog");
+                assert!(
+                    !raw.windows(secret_val.len()).any(|w| w == secret_val),
+                    "plaintext secret MUST NOT appear on disk in encrypted .vlog!"
+                );
+            }
+
+            // Rotate key to [cold-key-2, cold-key-1], defragment live ptr `p1`, reclaim old segs!
+            prov.update_config(
+                &EncryptionConfig::from_aesgcm_keys(vec![k2.clone(), k1.clone()], false)
+                    .expect("cfg12"),
+            )
+            .expect("update");
+            let remap = log.defragment(&[p1]).expect("defrag under key-2");
+            let _ = p2;
+            new_ptr = remap[&p1];
+            assert_eq!(
+                log.read(new_ptr).expect("read remapped").as_ref(),
+                secret_val
+            );
+            log.sync().expect("sync post-defrag");
+        }
+
+        // 1. Opening WITHOUT encryption config MUST fail closed!
+        let plain_cfg = ColdLogConfig::new(dir.path(), SyncMode::Fsync);
+        assert!(matches!(
+            DiskColdLog::open(plain_cfg),
+            Err(StorageError::Encryption(_))
+        ));
+
+        // 2. Opening with ONLY key-2 (old key-1 deleted!) MUST recover 100%!
+        let mut k2_cfg = ColdLogConfig::new(dir.path(), SyncMode::Fsync);
+        k2_cfg.encryption = Some(
+            EncryptionProvider::from_config(
+                &EncryptionConfig::from_aesgcm_keys(vec![k2], false).expect("k2"),
+            )
+            .expect("prov k2"),
+        );
+        {
+            let log2 = DiskColdLog::open(k2_cfg.clone()).expect("reopen with k2 only");
+            assert_eq!(
+                log2.read(new_ptr).expect("read with k2 only").as_ref(),
+                secret_val
+            );
+        }
+
+        // 3. Flip 1 byte in ciphertext and recompute CRC -> AEAD MUST fail closed on open!
+        let seg_path = cold_seg_path(dir.path(), new_ptr.seg_id);
+        let mut raw = fs::read(&seg_path).expect("read seg");
+        let pos = new_ptr.offset as usize;
+        let len = u32::from_le_bytes([raw[pos + 2], raw[pos + 3], raw[pos + 4], raw[pos + 5]]);
+        raw[pos + COLD_HEADER_LEN + len as usize - 1] ^= 0x04;
+        let new_crc = compute_cold_crc_for_magic(
+            COLD_ENC_MAGIC,
+            len,
+            &raw[pos + COLD_HEADER_LEN..pos + COLD_HEADER_LEN + len as usize],
+        );
+        raw[pos + 6..pos + 10].copy_from_slice(&new_crc.to_le_bytes());
+        fs::write(&seg_path, &raw).expect("write tampered");
+
+        let mut refs = FxHashSet::default();
+        refs.insert(new_ptr.seg_id);
+        assert!(
+            matches!(
+                DiskColdLog::open_with_referenced_segs(k2_cfg, Some(&refs)),
+                Err(StorageError::Encryption(_))
+            ),
+            "1-byte ciphertext tamper with recomputed CRC MUST fail closed"
+        );
     }
 }

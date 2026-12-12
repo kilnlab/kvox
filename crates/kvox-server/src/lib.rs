@@ -2,11 +2,13 @@
 //! binary TCP peer transport, sharded Watch Hub, Lease tracker, Prometheus metrics,
 //! and isolated Raft/CURP runtime.
 
+pub mod audit;
 pub mod config;
 pub mod grpc;
 pub mod h2core;
 pub mod h2grpc;
 pub mod hpack;
+pub mod inspect;
 pub mod lease;
 pub mod metrics;
 pub mod migrate;
@@ -14,6 +16,7 @@ pub mod mirror;
 pub mod node;
 pub mod peer;
 pub mod proxy;
+mod proxy_watch;
 pub mod resource;
 pub mod snapshot_io;
 pub mod tls;
@@ -60,15 +63,45 @@ pub async fn run_server(
 
     let node = KvoxNode::start(cfg, raft_sd_rx.clone())?;
 
-    // Spawn background TLS hot-reload watcher (periodic mtime/SHA-256 check + Unix SIGHUP).
+    // Spawn background TLS + Encryption-at-Rest hot-reload watcher (periodic mtime/SHA-256 check + Unix SIGHUP).
     let node_for_reload = Arc::clone(&node);
-    tls::spawn_tls_hot_reloader(
+    let node_for_enc_reload = Arc::clone(&node);
+    let rt_handle_for_enc = tokio::runtime::Handle::current();
+    tls::spawn_security_hot_reloader(
         client_tls_acceptor.clone(),
         node.peer_tls_acceptor.clone(),
         node.peer_tls_connector.clone(),
+        None,
+        node.encryption.clone(),
         tls_reload_interval,
         Some(Arc::new(move || {
             node_for_reload.evict_all_peer_channels();
+        })),
+        None,
+        Some(Arc::new(move |old_kid, new_kid| {
+            if old_kid != new_kid {
+                let n = Arc::clone(&node_for_enc_reload);
+                n.audit_event(
+                    "encryption_key_rotated",
+                    "ok",
+                    "system",
+                    new_kid.clone(),
+                    Some(format!(
+                        "old_key_id={} new_key_id={}",
+                        old_kid.as_deref().unwrap_or("none"),
+                        new_kid.as_deref().unwrap_or("none")
+                    )),
+                );
+                rt_handle_for_enc.spawn(async move {
+                    if let Err(e) = n.rotate_encryption_storage().await {
+                        tracing::warn!(
+                            node_id = n.cfg.node_id,
+                            error = %e,
+                            "post-rotation WAL/snapshot rotation returned error"
+                        );
+                    }
+                });
+            }
         })),
         Some(Arc::clone(&node.metrics)),
         raft_sd_rx.clone(),

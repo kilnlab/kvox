@@ -94,6 +94,13 @@ spec:
             - --peer-client-cert-auth
             {{- end }}
             {{- end }}
+            {{- if .Values.encryption.enabled }}
+            - --encryption-config=/etc/kvox/encryption/{{ .Values.encryption.filename }}
+            {{- end }}
+            {{- if .Values.auditLog.enabled }}
+            - --audit-log-path={{ .Values.auditLog.path }}
+            - --audit-log-max-mb={{ .Values.auditLog.maxMb | default 100 | int64 }}
+            {{- end }}
             {{- range .Values.cluster.extraArgs }}
             - {{ . | quote }}
             {{- end }}
@@ -153,6 +160,15 @@ spec:
               mountPath: /etc/kvox/tls/peer
               readOnly: true
             {{- end }}
+            {{- if .Values.encryption.enabled }}
+            - name: encryption-config
+              mountPath: /etc/kvox/encryption
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.auditLog.enabled (not (hasPrefix "/var/lib/kvox/" .Values.auditLog.path)) }}
+            - name: audit-log
+              mountPath: {{ dir .Values.auditLog.path }}
+            {{- end }}
       volumes:
         {{- if not .Values.persistence.enabled }}
         - name: data
@@ -167,6 +183,15 @@ spec:
         - name: peer-tls
           secret:
             secretName: {{ include "kvox.peerTlsSecretName" . }}
+        {{- end }}
+        {{- if .Values.encryption.enabled }}
+        - name: encryption-config
+          secret:
+            secretName: {{ .Values.encryption.existingSecret | default (printf "%s-encryption" (include "kvox.fullname" .)) }}
+        {{- end }}
+        {{- if and .Values.auditLog.enabled (not (hasPrefix "/var/lib/kvox/" .Values.auditLog.path)) }}
+        - name: audit-log
+          emptyDir: {}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

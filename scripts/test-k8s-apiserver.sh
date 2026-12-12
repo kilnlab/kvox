@@ -9,7 +9,13 @@ ETCDCTL="$ROOT/.tools/etcd/etcdctl"
 KUBE_APISERVER="$ROOT/.tools/k8s/kube-apiserver"
 KUBECTL="$ROOT/.tools/k8s/kubectl"
 
-for bin in "$KVOX" "$KVOX_BENCH" "$ETCD" "$ETCDCTL" "$KUBE_APISERVER" "$KUBECTL"; do
+K8S_E2E_ONLY="${K8S_E2E_ONLY:-0}"
+
+REQ_BINS=("$KVOX" "$KVOX_BENCH" "$ETCDCTL" "$KUBE_APISERVER" "$KUBECTL")
+if [[ "$K8S_E2E_ONLY" != "1" ]]; then
+  REQ_BINS+=("$ETCD")
+fi
+for bin in "${REQ_BINS[@]}"; do
   if [[ ! -x "$bin" ]]; then
     echo "ERROR: required binary missing or not executable: $bin" >&2
     exit 1
@@ -649,7 +655,12 @@ func main() {
 GOEOF
 
 echo "=== Building K8s API Go test & benchmark harness ==="
-(cd "$TMPDIR" && go build -o "$TMPDIR/k8s_harness" k8s_harness.go)
+if [[ -n "${K8S_HARNESS_BIN:-}" && -x "$K8S_HARNESS_BIN" ]]; then
+  cp "$K8S_HARNESS_BIN" "$TMPDIR/k8s_harness"
+  chmod +x "$TMPDIR/k8s_harness"
+else
+  (cd "$TMPDIR" && go build -o "$TMPDIR/k8s_harness" k8s_harness.go)
+fi
 
 echo ""
 echo "======================================================================"
@@ -919,6 +930,14 @@ fi
 echo "  [OK] 3-node DNS SAN-only (DNS:localhost, zero IP SANs) full-link Peer + Client mTLS verified!"
 
 stop_all
+
+if [[ "$K8S_E2E_ONLY" == "1" ]]; then
+  echo ""
+  echo "======================================================================"
+  echo " ALL REAL kube-apiserver PART 1 E2E CHECKS PASSED 100%! (K8S_E2E_ONLY=1)"
+  echo "======================================================================"
+  exit 0
+fi
 
 echo ""
 echo "======================================================================"

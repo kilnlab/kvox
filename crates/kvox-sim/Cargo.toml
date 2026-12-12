@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
+crc32fast.workspace = true
 rand.workspace = true
 kvox-consensus = { path = "../kvox-consensus" }
 kvox-mvcc = { path = "../kvox-mvcc" }

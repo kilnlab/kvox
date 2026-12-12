@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["fuzz"]
 members = [
     "crates/kvox-proto",
     "crates/kvox-storage",
@@ -12,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -33,6 +34,7 @@ bytes = "1.9"
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.4"
 crossbeam-channel = "0.5"
+flate2 = "1.1"
 futures = "0.3"
 hdrhistogram = "=7.5.4"
 http = "1"

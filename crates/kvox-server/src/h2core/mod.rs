@@ -1911,6 +1911,8 @@ mod bridge;
 mod fast_kv;
 mod frames;
 
+pub use frames::fuzz_h2_frames;
+
 use bridge::*;
 use fast_kv::*;
 use frames::*;

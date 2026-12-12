@@ -20,9 +20,9 @@ use kvox_mvcc::{
     RangeOutput, StagedRestore, StateMachineCommand, StoredKv, TxnCmd, TxnOutput,
 };
 use kvox_storage::{
-    effective_memory_usage_bytes, ColdLogConfig, DiskColdLog, GroupCommitWal, IoPacer, Snapshot,
-    SnapshotKind, SnapshotStore, WalConfig, WalCurpSpec, WalEntry, WalEntryReader, WalHardState,
-    WalMetrics, WalRecord,
+    effective_memory_usage_bytes, ColdLogConfig, DiskColdLog, EncryptionProvider, GroupCommitWal,
+    IoPacer, Snapshot, SnapshotKind, SnapshotStore, WalConfig, WalCurpSpec, WalEntry,
+    WalEntryReader, WalHardState, WalMetrics, WalRecord,
 };
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -31,6 +31,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::transport::{Channel, Endpoint};
 
+use crate::audit::{format_audit_key, AuditLogger};
 use crate::config::{AutoCompactionRetention, PeerSpec, ServerConfig};
 use crate::lease::LeaseTracker;
 use crate::metrics::ServerMetrics;
@@ -72,13 +73,18 @@ pub struct KvoxNode {
     pub cluster_config: RwLock<ClusterConfig>,
     pub peer_tls_acceptor: Option<Arc<ReloadableTlsAcceptor>>,
     pub peer_tls_connector: Option<Arc<ReloadableTlsConnector>>,
+    /// Optional pure-Rust AES-256-GCM Encryption-at-Rest provider (`None` = zero-overhead plaintext).
+    pub encryption: Option<Arc<EncryptionProvider>>,
+    /// Optional structured JSONL security audit logger (`None` = zero overhead).
+    pub audit: Option<Arc<AuditLogger>>,
 
+    wal_ctrl: GroupCommitWal,
     proposal_tx: mpsc::Sender<ProposalReq>,
     forward_tx: mpsc::Sender<ForwardWriteReq>,
     pub read_hub: Arc<ReadIndexHub>,
     curp_tx: mpsc::Sender<CurpReq>,
     cluster_op_tx: mpsc::Sender<ClusterOpReq>,
-    defrag_snap_tx: mpsc::Sender<oneshot::Sender<NodeResult<()>>>,
+    defrag_snap_tx: mpsc::Sender<(bool, oneshot::Sender<NodeResult<()>>)>,
     applied_rx: watch::Receiver<LogIndex>,
     fatal_rx: watch::Receiver<Option<String>>,
     raft_done_rx: watch::Receiver<bool>,
@@ -111,19 +117,43 @@ impl KvoxNode {
 
         let disk_guard = Arc::new(DiskSpaceGuard::init(&cfg.data_dir, cfg.disk_min_free_bytes));
 
+        let encryption = match cfg.encryption_config.as_ref() {
+            Some(path) => {
+                let enc = EncryptionProvider::from_file(path)?;
+                metrics
+                    .encryption_enabled
+                    .store(u64::from(enc.is_encrypting()), Ordering::Relaxed);
+                Some(enc)
+            }
+            None => None,
+        };
+
+        let audit = match cfg.audit_log_path.as_ref() {
+            Some(path) => {
+                let max_bytes = cfg.audit_log_max_mb.max(1).saturating_mul(1024 * 1024);
+                Some(
+                    AuditLogger::open(cfg.node_id, path, max_bytes, Arc::clone(&metrics))
+                        .map_err(|e| NodeError::Storage(kvox_storage::StorageError::Io(e)))?,
+                )
+            }
+            None => None,
+        };
+
         let wal_dir = cfg.data_dir.join("wal");
         let snap_dir = cfg.data_dir.join("snap");
         let cold_dir = cfg.data_dir.join("cold");
 
         let mut wal_cfg = WalConfig::new(wal_dir, cfg.wal_sync_mode);
         wal_cfg.segment_size = cfg.wal_segment_size;
+        wal_cfg.encryption = encryption.clone();
         let pacer = Arc::clone(&wal_cfg.pacer);
 
         // Open SnapshotStore FIRST so we can scan the exact set of cold segments pinned by
         // the durable on-disk snapshot chain BEFORE opening DiskColdLog:
-        // - Segments referenced by durable snapshots undergo strict CRC32C bit-rot checks.
+        // - Segments referenced by durable snapshots undergo strict CRC32C + AEAD checks.
         // - Unreferenced newer cold segments tolerate power-loss tail truncation (WAL replays them).
-        let snap_store = SnapshotStore::open(snap_dir, cfg.wal_sync_mode)?;
+        let snap_store =
+            SnapshotStore::open_with_encryption(snap_dir, cfg.wal_sync_mode, encryption.clone())?;
         let snap_chain = snap_store.open_latest_chain_streaming()?;
 
         let mut referenced_cold_segs = FxHashSet::default();
@@ -156,6 +186,7 @@ impl KvoxNode {
         cold_cfg.segment_bytes = cfg.cold_segment_bytes;
         cold_cfg.cache_bytes = cfg.cold_cache_bytes;
         cold_cfg.pacer = Some(Arc::clone(&pacer));
+        cold_cfg.encryption = encryption.clone();
         let cold_log = Arc::new(DiskColdLog::open_with_referenced_segs(
             cold_cfg,
             Some(&referenced_cold_segs),
@@ -425,6 +456,9 @@ impl KvoxNode {
             cluster_config: RwLock::new(active_cluster_cfg),
             peer_tls_acceptor,
             peer_tls_connector,
+            encryption,
+            audit,
+            wal_ctrl: wal.clone(),
             proposal_tx,
             forward_tx,
             read_hub,
@@ -627,6 +661,7 @@ impl KvoxNode {
                 stream_restore_keepalive: None,
                 paused_apply_entries: Vec::new(),
                 pending_defrag_snaps: Vec::new(),
+                pending_defrag_sync_purge: false,
                 snap_done_tx,
                 stream_send_done_tx,
                 stream_recv_done_tx,
@@ -789,15 +824,67 @@ impl KvoxNode {
         Ok(self.mvcc.auth_verify_token(tok, Self::unix_now_secs())?)
     }
 
-    /// Resolves caller identity from explicit Bearer token OR verified mTLS client cert `CN`
-    /// (native etcd priority: explicit token always takes precedence over mTLS cert `CN`).
-    pub fn verify_auth(&self, creds: &AuthCreds) -> NodeResult<kvox_mvcc::AuthIdentity> {
+    /// Emits a structured security audit event when `--audit-log-path` is configured (zero overhead when off).
+    #[inline]
+    pub fn audit_event(
+        &self,
+        event: &'static str,
+        outcome: &'static str,
+        actor: impl Into<String>,
+        target: Option<String>,
+        detail: Option<String>,
+    ) {
+        if let Some(ref logger) = self.audit {
+            logger.record(event, outcome, actor, target, detail);
+        }
+    }
+
+    /// Resolves a redacted, safe actor label for audit logging without EVER exposing raw Bearer tokens.
+    pub fn audit_actor(&self, creds: &AuthCreds) -> String {
+        if self.is_auth_enabled() {
+            if let Ok(id) = self.verify_auth_raw(creds) {
+                return id.username;
+            }
+        }
+        match creds {
+            AuthCreds::CertCn(cn) => format!("cert:{cn}"),
+            AuthCreds::Token(_) => "token-caller".to_string(),
+            AuthCreds::None => "anonymous".to_string(),
+        }
+    }
+
+    fn verify_auth_raw(&self, creds: &AuthCreds) -> NodeResult<kvox_mvcc::AuthIdentity> {
         match creds {
             AuthCreds::Token(tok) => Ok(self.mvcc.auth_verify_token(tok, Self::unix_now_secs())?),
             AuthCreds::CertCn(cn) if self.cfg.client_tls.client_cert_auth => {
                 Ok(self.mvcc.auth_verify_cert_cn(cn)?)
             }
             _ => Err(NodeError::Mvcc(MvccError::InvalidAuthToken)),
+        }
+    }
+
+    /// Resolves caller identity from explicit Bearer token OR verified mTLS client cert `CN`
+    /// (native etcd priority: explicit token always takes precedence over mTLS cert `CN`).
+    pub fn verify_auth(&self, creds: &AuthCreds) -> NodeResult<kvox_mvcc::AuthIdentity> {
+        match self.verify_auth_raw(creds) {
+            Ok(id) => Ok(id),
+            Err(err) => {
+                if let Some(ref logger) = self.audit {
+                    let actor = match creds {
+                        AuthCreds::CertCn(cn) => format!("cert:{cn}"),
+                        AuthCreds::Token(_) => "invalid-token".to_string(),
+                        AuthCreds::None => "anonymous".to_string(),
+                    };
+                    logger.record(
+                        "rbac_denied",
+                        "denied",
+                        actor,
+                        None,
+                        Some("unauthenticated".into()),
+                    );
+                }
+                Err(err)
+            }
         }
     }
 
@@ -831,6 +918,13 @@ impl KvoxNode {
         }
         let id = self.verify_auth(creds)?;
         if !id.is_root {
+            self.audit_event(
+                "rbac_denied",
+                "denied",
+                id.username,
+                Some("root".into()),
+                Some("root permission required".into()),
+            );
             return Err(NodeError::Mvcc(MvccError::PermissionDenied));
         }
         Ok(())
@@ -854,6 +948,17 @@ impl KvoxNode {
         {
             Ok(())
         } else {
+            self.audit_event(
+                "rbac_denied",
+                "denied",
+                id.username,
+                Some(format_audit_key(key)),
+                Some(if need_write {
+                    "kv write denied".into()
+                } else {
+                    "kv read denied".into()
+                }),
+            );
             Err(NodeError::Mvcc(MvccError::PermissionDenied))
         }
     }
@@ -878,6 +983,13 @@ impl KvoxNode {
             .mvcc
             .auth_is_range_permitted(&id.username, key, &[], true)
         {
+            self.audit_event(
+                "rbac_denied",
+                "denied",
+                id.username,
+                Some(format_audit_key(key)),
+                Some("put write denied".into()),
+            );
             return Err(NodeError::Mvcc(MvccError::PermissionDenied));
         }
         if prev_kv
@@ -885,6 +997,13 @@ impl KvoxNode {
                 .mvcc
                 .auth_is_range_permitted(&id.username, key, &[], false)
         {
+            self.audit_event(
+                "rbac_denied",
+                "denied",
+                id.username,
+                Some(format_audit_key(key)),
+                Some("put prev_kv read denied".into()),
+            );
             return Err(NodeError::Mvcc(MvccError::PermissionDenied));
         }
         if lease != 0 {
@@ -894,6 +1013,13 @@ impl KvoxNode {
                         .mvcc
                         .auth_is_range_permitted(&id.username, lk, &[], true)
                     {
+                        self.audit_event(
+                            "rbac_denied",
+                            "denied",
+                            id.username,
+                            Some(format_audit_key(lk)),
+                            Some("put lease key write denied".into()),
+                        );
                         return Err(NodeError::Mvcc(MvccError::PermissionDenied));
                     }
                 }
@@ -922,6 +1048,13 @@ impl KvoxNode {
             .mvcc
             .auth_is_range_permitted(&id.username, key, range_end, true)
         {
+            self.audit_event(
+                "rbac_denied",
+                "denied",
+                id.username,
+                Some(format_audit_key(key)),
+                Some("delete write denied".into()),
+            );
             return Err(NodeError::Mvcc(MvccError::PermissionDenied));
         }
         if prev_kv
@@ -929,6 +1062,13 @@ impl KvoxNode {
                 .mvcc
                 .auth_is_range_permitted(&id.username, key, range_end, false)
         {
+            self.audit_event(
+                "rbac_denied",
+                "denied",
+                id.username,
+                Some(format_audit_key(key)),
+                Some("delete prev_kv read denied".into()),
+            );
             return Err(NodeError::Mvcc(MvccError::PermissionDenied));
         }
         Ok(())
@@ -951,6 +1091,13 @@ impl KvoxNode {
                     .mvcc
                     .auth_is_range_permitted(&id.username, lk, &[], true)
                 {
+                    self.audit_event(
+                        "rbac_denied",
+                        "denied",
+                        id.username,
+                        Some(format_audit_key(lk)),
+                        Some("lease write denied".into()),
+                    );
                     return Err(NodeError::Mvcc(MvccError::PermissionDenied));
                 }
             }
@@ -978,6 +1125,13 @@ impl KvoxNode {
                     .mvcc
                     .auth_is_range_permitted(&id.username, lk, &[], false)
                 {
+                    self.audit_event(
+                        "rbac_denied",
+                        "denied",
+                        id.username,
+                        Some(format_audit_key(lk)),
+                        Some("lease read denied".into()),
+                    );
                     return Err(NodeError::Mvcc(MvccError::PermissionDenied));
                 }
             }
@@ -1006,6 +1160,13 @@ impl KvoxNode {
                     .mvcc
                     .auth_is_range_permitted(&id.username, lk, &[], false)
                 {
+                    self.audit_event(
+                        "rbac_denied",
+                        "denied",
+                        id.username,
+                        Some(format_audit_key(lk)),
+                        Some("lease list read denied".into()),
+                    );
                     return Err(NodeError::Mvcc(MvccError::PermissionDenied));
                 }
             }
@@ -1073,7 +1234,16 @@ impl KvoxNode {
             }
             Ok(())
         }
-        check_txn_rec(&self.mvcc, &id.username, txn)?;
+        if let Err(err) = check_txn_rec(&self.mvcc, &id.username, txn) {
+            self.audit_event(
+                "rbac_denied",
+                "denied",
+                id.username,
+                None,
+                Some("txn permission denied".into()),
+            );
+            return Err(NodeError::Mvcc(err));
+        }
         Ok(())
     }
 
@@ -1706,12 +1876,44 @@ impl KvoxNode {
         }
     }
 
+    /// Rotates WAL segment, commits a fresh full snapshot encrypted under the currently active
+    /// encryption key (pruning stale-key snapshots), and synchronously purges old closed WAL segments.
+    /// Invoked automatically on `SIGHUP` / hot key rotation and during `defragment()`.
+    pub async fn rotate_encryption_storage(&self) -> NodeResult<()> {
+        let wal = self.wal_ctrl.clone();
+        tokio::task::spawn_blocking(move || wal.rotate_segment())
+            .await
+            .map_err(|_| NodeError::Canceled)??;
+
+        // Wait briefly for any already-committed entries sealed into the rotated WAL segment
+        // to apply so the new Full snapshot strictly covers them and purges the old WAL file.
+        let target_commit = self.commit_index();
+        if self.applied_index() < target_commit {
+            let mut rx = self.applied_rx.clone();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                rx.wait_for(|&idx| idx >= target_commit || self.is_poisoned()),
+            )
+            .await;
+        }
+
+        let (tx, rx) = oneshot::channel();
+        if self.defrag_snap_tx.send((true, tx)).await.is_ok() {
+            let _ = rx.await;
+        }
+        Ok(())
+    }
+
     /// Runs crash-atomic online backend defragmentation:
     /// 1. Releases emergency disk reserve ballast so full-disk self-healing never deadlocks.
-    /// 2. Rewrites live cold records into fresh synced segments (old segments kept intact).
-    /// 3. Atomically commits a fresh post-defrag local V3 full snapshot pointing ONLY to new segments.
-    /// 4. Immediately reclaims obsolete cold segments, trims caches, refreshes RSS & disk space.
-    /// 5. Auto-disarms `NOSPACE` when quota, disk watermark, AND memory redline all recover.
+    /// 2. Rewrites live cold records into fresh synced segments (under the active encryption key
+    ///    when Encryption-at-Rest is enabled; old segments kept intact until snapshot commits).
+    /// 3. If Encryption-at-Rest is enabled, rotates the active WAL segment so old-key WAL records
+    ///    are sealed before snapshot commit.
+    /// 4. Atomically commits a fresh post-defrag local full snapshot pointing ONLY to new segments
+    ///    (pruning stale-key snapshots and synchronously purging covered WAL segments).
+    /// 5. Immediately reclaims obsolete cold segments, trims caches, refreshes RSS & disk space.
+    /// 6. Auto-disarms `NOSPACE` when quota, disk watermark, AND memory redline all recover.
     pub async fn defragment(&self) -> NodeResult<i64> {
         self.disk_guard.release_reserve_for_defrag();
 
@@ -1724,9 +1926,24 @@ impl KvoxNode {
             return Err(NodeError::Mvcc(e));
         }
 
-        // Commit a fresh full local V3 snapshot atomically BEFORE old segments are deleted!
+        let has_encryption = self.encryption.is_some();
+        if has_encryption {
+            let wal = self.wal_ctrl.clone();
+            let _ = tokio::task::spawn_blocking(move || wal.rotate_segment()).await;
+            let target_commit = self.commit_index();
+            if self.applied_index() < target_commit {
+                let mut rx = self.applied_rx.clone();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    rx.wait_for(|&idx| idx >= target_commit || self.is_poisoned()),
+                )
+                .await;
+            }
+        }
+
+        // Commit a fresh full local snapshot atomically BEFORE old segments are deleted!
         let (tx, rx) = oneshot::channel();
-        if self.defrag_snap_tx.send(tx).await.is_ok() {
+        if self.defrag_snap_tx.send((has_encryption, tx)).await.is_ok() {
             let _ = rx.await;
         }
         // Ensure GC, aggressive memory relief, and OS allocator trimming run even if applied_index == 0.

@@ -574,6 +574,9 @@ pub struct EtcdYamlConfig {
     pub lease_read: Option<bool>,
     pub enable_curp: Option<bool>,
     pub strict_reconfig_check: Option<bool>,
+    pub encryption_config: Option<PathBuf>,
+    pub audit_log_path: Option<PathBuf>,
+    pub audit_log_max_mb: Option<u64>,
 }
 
 impl EtcdYamlConfig {
@@ -683,6 +686,15 @@ impl EtcdYamlConfig {
                 "strict-reconfig-check" => {
                     out.strict_reconfig_check = Some(yaml_bool(&key, v_val)?);
                 }
+                "encryption-config" => {
+                    out.encryption_config = non_empty_path(yaml_scalar_string(&key, v_val)?);
+                }
+                "audit-log-path" => {
+                    out.audit_log_path = non_empty_path(yaml_scalar_string(&key, v_val)?);
+                }
+                "audit-log-max-mb" => {
+                    out.audit_log_max_mb = Some(yaml_u64(&key, v_val)?);
+                }
                 // Top-level TLS aliases also supported by etcd configs
                 "cert-file" => {
                     out.client_tls.cert_file = non_empty_path(yaml_scalar_string(&key, v_val)?);
@@ -732,27 +744,21 @@ impl EtcdYamlConfig {
                         );
                     }
                 }
-                "force-new-cluster" => {
-                    if yaml_bool(&key, v_val)? {
-                        return Err(
-                            "unsupported recovery option 'force-new-cluster: true': use `kvoxutl snapshot restore` for safe disaster recovery".into(),
-                        );
-                    }
+                "force-new-cluster" if yaml_bool(&key, v_val)? => {
+                    return Err(
+                        "unsupported recovery option 'force-new-cluster: true': use `kvoxutl snapshot restore` for safe disaster recovery".into(),
+                    );
                 }
-                "enable-v2" => {
-                    if yaml_bool(&key, v_val)? {
-                        return Err(
-                            "unsupported option 'enable-v2: true': kvox supports etcd v3 API only"
-                                .into(),
-                        );
-                    }
+                "enable-v2" if yaml_bool(&key, v_val)? => {
+                    return Err(
+                        "unsupported option 'enable-v2: true': kvox supports etcd v3 API only"
+                            .into(),
+                    );
                 }
-                "auto-tls" | "peer-auto-tls" => {
-                    if yaml_bool(&key, v_val)? {
-                        return Err(format!(
-                            "unsupported security option '{key}: true': provide explicit PEM certificates via cert-file/key-file"
-                        ));
-                    }
+                "auto-tls" | "peer-auto-tls" if yaml_bool(&key, v_val)? => {
+                    return Err(format!(
+                        "unsupported security option '{key}: true': provide explicit PEM certificates via cert-file/key-file"
+                    ));
                 }
                 "tls-min-version"
                 | "tls-max-version"
@@ -801,12 +807,10 @@ fn apply_tls_yaml_section(
                 tls.trusted_ca_file = non_empty_path(yaml_scalar_string(&key, v_val)?);
             }
             "client-cert-auth" => tls.client_cert_auth = yaml_bool(&key, v_val)?,
-            "auto-tls" => {
-                if yaml_bool(&key, v_val)? {
-                    return Err(format!(
-                        "unsupported security option '{sec_name}.auto-tls: true'"
-                    ));
-                }
+            "auto-tls" if yaml_bool(&key, v_val)? => {
+                return Err(format!(
+                    "unsupported security option '{sec_name}.auto-tls: true'"
+                ));
             }
             "crl-file" | "allowed-cn" | "allowed-hostname" => {
                 let s = yaml_scalar_string(&key, v_val)?;
@@ -988,6 +992,13 @@ pub struct ServerConfig {
     pub tls_reload_interval_secs: u64,
     /// Timeout (ms) to wait for automatic `MoveLeader` leadership handoff on `SIGTERM`.
     pub graceful_transfer_timeout_ms: u64,
+    /// Optional path to a YAML `EncryptionConfiguration` file enabling pure-Rust AES-256-GCM
+    /// Encryption-at-Rest for WAL, ColdLog, local snapshots, and offline `KSDB` backups.
+    pub encryption_config: Option<PathBuf>,
+    /// Optional path to structured JSONL security audit log (default: `None`, zero overhead).
+    pub audit_log_path: Option<PathBuf>,
+    /// Max size in MiB before rotating the audit log file (default: 100 MiB).
+    pub audit_log_max_mb: u64,
 }
 
 impl Default for ServerConfig {
@@ -1043,6 +1054,9 @@ impl Default for ServerConfig {
             peer_tls: TlsConfig::default(),
             tls_reload_interval_secs: DEFAULT_TLS_RELOAD_INTERVAL_SECS,
             graceful_transfer_timeout_ms: DEFAULT_GRACEFUL_TRANSFER_TIMEOUT_MS,
+            encryption_config: None,
+            audit_log_path: None,
+            audit_log_max_mb: 100,
         }
     }
 }

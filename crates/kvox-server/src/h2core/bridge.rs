@@ -246,6 +246,7 @@ pub(super) fn spawn_native_watch(
     node: Arc<KvoxNode>,
     token: AuthCreds,
     require_leader: bool,
+    req_gzip: bool,
     deadline: Option<tokio::time::Instant>,
     mut in_rx: mpsc::Receiver<Bytes>,
     bridge_out_tx: mpsc::Sender<BridgeOutMsg>,
@@ -479,23 +480,34 @@ pub(super) fn spawn_native_watch(
                 maybe_chunk = in_rx.recv() => {
                     let Some(chunk) = maybe_chunk else { break 'watch_loop; };
                     frame_buf.extend_from_slice(&chunk);
+                    let max_watch_req_bytes = node.cfg.max_request_bytes.max(64 * 1024);
                     while frame_buf.len() >= 5 {
                         let comp = frame_buf[0];
                         let msg_len = u32::from_be_bytes([
                             frame_buf[1], frame_buf[2], frame_buf[3], frame_buf[4],
                         ]) as usize;
-                        if comp != 0 {
-                            terminal_status = Some(Status::unimplemented("compressed watch frame"));
+                        if msg_len > max_watch_req_bytes {
+                            terminal_status = Some(Status::resource_exhausted(
+                                "etcdserver: request is too large",
+                            ));
                             break 'watch_loop;
                         }
-                        if frame_buf.len() < 5 + msg_len {
+                        if frame_buf.len() < 5usize.saturating_add(msg_len) {
                             break;
                         }
                         frame_buf.advance(5);
                         let payload = frame_buf.split_to(msg_len);
-                        let Ok(req) = etcdserverpb::WatchRequest::decode(payload) else {
-                            terminal_status = Some(Status::invalid_argument("invalid WatchRequest"));
-                            break 'watch_loop;
+                        let req = match decode_watch_request_frame(
+                            comp,
+                            payload.freeze(),
+                            req_gzip,
+                            max_watch_req_bytes,
+                        ) {
+                            Ok(r) => r,
+                            Err(st) => {
+                                terminal_status = Some(*st);
+                                break 'watch_loop;
+                            }
                         };
                         match req.request_union {
                             Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(create)) => {
@@ -861,4 +873,89 @@ pub(super) fn spawn_native_watch(
                 .await;
         }
     });
+}
+
+/// Decodes a single gRPC-framed `WatchRequest` payload, supporting both uncompressed (`comp == 0`)
+/// and gzip-compressed (`comp == 1` with `grpc-encoding: gzip`) frames with strict bounded
+/// decompression (`max_req_bytes`) to prevent gzip-bomb OOM attacks.
+fn decode_watch_request_frame(
+    comp: u8,
+    payload: Bytes,
+    req_gzip: bool,
+    max_req_bytes: usize,
+) -> Result<etcdserverpb::WatchRequest, Box<Status>> {
+    match comp {
+        0 => etcdserverpb::WatchRequest::decode(payload)
+            .map_err(|_| Box::new(Status::invalid_argument("invalid WatchRequest"))),
+        1 => {
+            if !req_gzip {
+                return Err(Box::new(Status::internal(
+                    "compressed watch frame received without grpc-encoding: gzip",
+                )));
+            }
+            use std::io::Read;
+            let limit = (max_req_bytes as u64).saturating_add(1);
+            let mut dec = flate2::read::GzDecoder::new(payload.as_ref()).take(limit);
+            let mut out = Vec::with_capacity(payload.len().saturating_mul(2).min(max_req_bytes));
+            dec.read_to_end(&mut out).map_err(|_| {
+                Box::new(Status::invalid_argument("invalid gzip WatchRequest frame"))
+            })?;
+            if out.len() > max_req_bytes {
+                return Err(Box::new(Status::resource_exhausted(
+                    "etcdserver: request is too large",
+                )));
+            }
+            etcdserverpb::WatchRequest::decode(out.as_slice())
+                .map_err(|_| Box::new(Status::invalid_argument("invalid WatchRequest")))
+        }
+        _ => Err(Box::new(Status::invalid_argument(
+            "invalid gRPC compression flag",
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn test_decode_gzip_watch_request_and_zip_bomb_limit() {
+        let req = etcdserverpb::WatchRequest {
+            request_union: Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                etcdserverpb::WatchCreateRequest {
+                    key: Bytes::from_static(b"/app/watch-key"),
+                    range_end: Bytes::from_static(b"/app/watch-kez"),
+                    start_revision: 42,
+                    ..Default::default()
+                },
+            )),
+        };
+        let raw = req.encode_to_vec();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw).expect("gz write");
+        let compressed = Bytes::from(gz.finish().expect("gz finish"));
+
+        // 1. Valid gzip WatchRequest decodes cleanly when grpc-encoding: gzip is negotiated.
+        let decoded = decode_watch_request_frame(1, compressed.clone(), true, 64 * 1024)
+            .expect("valid gzip WatchRequest must decode");
+        assert_eq!(decoded, req);
+
+        // 2. Compressed flag without grpc-encoding: gzip is rejected cleanly.
+        let err = decode_watch_request_frame(1, compressed.clone(), false, 64 * 1024)
+            .expect_err("must reject compressed flag without gzip encoding");
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // 3. Zip-bomb protection: highly compressible payload exceeding max_req_bytes fails with RESOURCE_EXHAUSTED.
+        let huge = vec![b'A'; 16 * 1024];
+        let mut gz_big = GzEncoder::new(Vec::new(), Compression::best());
+        gz_big.write_all(&huge).expect("gz big");
+        let bomb = Bytes::from(gz_big.finish().expect("gz big finish"));
+        assert!(bomb.len() < 512, "compressed bomb must be tiny");
+        let bomb_err = decode_watch_request_frame(1, bomb, true, 4096)
+            .expect_err("must reject gzip payload exceeding max_req_bytes");
+        assert_eq!(bomb_err.code(), tonic::Code::ResourceExhausted);
+    }
 }

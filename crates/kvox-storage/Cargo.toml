@@ -23,7 +23,9 @@ crossbeam-channel.workspace = true
 libc.workspace = true
 mimalloc = { workspace = true, optional = true }
 parking_lot.workspace = true
+ring.workspace = true
 rustc-hash.workspace = true
+serde_norway.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

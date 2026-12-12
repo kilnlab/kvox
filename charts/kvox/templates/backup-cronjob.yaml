@@ -1,0 +1,106 @@
+{{- if .Values.backupCronJob.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "kvox.fullname" . }}-backup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kvox.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.backupCronJob.schedule | quote }}
+  concurrencyPolicy: {{ .Values.backupCronJob.concurrencyPolicy | default "Forbid" }}
+  successfulJobsHistoryLimit: {{ .Values.backupCronJob.successfulJobsHistoryLimit | default 3 }}
+  failedJobsHistoryLimit: {{ .Values.backupCronJob.failedJobsHistoryLimit | default 3 }}
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            {{- include "kvox.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: OnFailure
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: kvox-backup
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              {{- $scheme := ternary "https" "http" .Values.tls.client.enabled }}
+              {{- $defaultEp := printf "%s://%s.%s.svc.cluster.local:%d" $scheme (include "kvox.fullname" .) .Release.Namespace (int .Values.service.clientPort) }}
+              {{- $endpoint := .Values.backupCronJob.endpoint | default $defaultEp }}
+              command:
+                - /bin/sh
+                - -ec
+              args:
+                - |
+                  TS="$(date -u +%Y%m%dT%H%M%SZ)"
+                  OUT="{{ .Values.backupCronJob.mountPath }}/kvox-backup-${TS}.ksdb"
+                  ARGS="--from-endpoints {{ $endpoint }} --out ${OUT}"
+                  {{- if .Values.tls.client.enabled }}
+                  ARGS="${ARGS} --cacert /etc/kvox/tls/client/{{ .Values.tls.client.caFilename }} --cert /etc/kvox/tls/client/{{ .Values.tls.client.certFilename }} --key /etc/kvox/tls/client/{{ .Values.tls.client.keyFilename }}"
+                  {{- end }}
+                  {{- if .Values.encryption.enabled }}
+                  ARGS="${ARGS} --encryption-config /etc/kvox/encryption/{{ .Values.encryption.filename }}"
+                  {{- end }}
+                  {{- if .Values.backupCronJob.authSecretName }}
+                  ARGS="${ARGS} --user $(cat /etc/kvox/backup-auth/user) --password-file /etc/kvox/backup-auth/password"
+                  {{- end }}
+                  /usr/local/bin/kvoxutl migrate ${ARGS}
+                  {{- if .Values.encryption.enabled }}
+                  /usr/local/bin/kvoxutl snapshot status "${OUT}" --encryption-config /etc/kvox/encryption/{{ .Values.encryption.filename }}
+                  {{- else }}
+                  /usr/local/bin/kvoxutl snapshot status "${OUT}"
+                  {{- end }}
+                  KEEP="{{ .Values.backupCronJob.retentionCount | default 12 }}"
+                  ls -1t "{{ .Values.backupCronJob.mountPath }}"/kvox-backup-*.ksdb 2>/dev/null | tail -n +"$((KEEP + 1))" | xargs -r rm -f
+              resources:
+                {{- toYaml .Values.backupCronJob.resources | nindent 16 }}
+              volumeMounts:
+                - name: backups
+                  mountPath: {{ .Values.backupCronJob.mountPath }}
+                {{- if .Values.tls.client.enabled }}
+                - name: client-tls
+                  mountPath: /etc/kvox/tls/client
+                  readOnly: true
+                {{- end }}
+                {{- if .Values.encryption.enabled }}
+                - name: encryption-config
+                  mountPath: /etc/kvox/encryption
+                  readOnly: true
+                {{- end }}
+                {{- if .Values.backupCronJob.authSecretName }}
+                - name: backup-auth
+                  mountPath: /etc/kvox/backup-auth
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: backups
+              {{- if .Values.backupCronJob.existingClaim }}
+              persistentVolumeClaim:
+                claimName: {{ .Values.backupCronJob.existingClaim }}
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
+            {{- if .Values.tls.client.enabled }}
+            - name: client-tls
+              secret:
+                secretName: {{ include "kvox.clientTlsSecretName" . }}
+            {{- end }}
+            {{- if .Values.encryption.enabled }}
+            - name: encryption-config
+              secret:
+                secretName: {{ .Values.encryption.existingSecret | default (printf "%s-encryption" (include "kvox.fullname" .)) }}
+            {{- end }}
+            {{- if .Values.backupCronJob.authSecretName }}
+            - name: backup-auth
+              secret:
+                secretName: {{ .Values.backupCronJob.authSecretName }}
+            {{- end }}
+{{- end }}

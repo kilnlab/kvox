@@ -230,12 +230,10 @@ pub(super) fn handle_settings_frame(st: &mut H2ConnState, sid: u32, flags: u8, p
                 }
                 st.peer_header_table_size = val;
             }
-            0x02 => {
-                // SETTINGS_ENABLE_PUSH
-                if val > 1 {
-                    st.fail_connection(ERR_PROTOCOL_ERROR);
-                    return;
-                }
+            // SETTINGS_ENABLE_PUSH
+            0x02 if val > 1 => {
+                st.fail_connection(ERR_PROTOCOL_ERROR);
+                return;
             }
             0x03 => {
                 // SETTINGS_MAX_CONCURRENT_STREAMS
@@ -686,7 +684,9 @@ pub(super) fn finish_header_block(
         return;
     }
     let timeout_dur = st.decoded.timeout;
-    let deadline = timeout_dur.map(|d| tokio::time::Instant::now() + d);
+    let deadline = timeout_dur.and_then(|d| {
+        tokio::time::Instant::now().checked_add(d.min(Duration::from_secs(86400 * 365)))
+    });
 
     st.metrics_batch.grpc_started += 1;
 
@@ -711,8 +711,10 @@ pub(super) fn finish_header_block(
         }
     }
 
-    // 6. Native zero-BoxBody Watch bidirectional stream (uncompressed).
-    if st.decoded.is_watch && !st.decoded.non_identity_encoding {
+    // 6. Native zero-BoxBody Watch bidirectional stream (uncompressed or gzip-compressed).
+    let watch_req_gzip =
+        st.decoded.non_identity_encoding && st.decoded.grpc_encoding.eq_ignore_ascii_case(b"gzip");
+    if st.decoded.is_watch && (!st.decoded.non_identity_encoding || watch_req_gzip) {
         let credit = StreamSendCredit::new();
         let (in_tx, in_rx) = mpsc::channel::<Bytes>(64);
         let auth_creds = extract_stream_creds(node, st.decoded.auth_token.as_deref(), peer_cn);
@@ -750,6 +752,7 @@ pub(super) fn finish_header_block(
             Arc::clone(node),
             auth_creds,
             has_leader,
+            watch_req_gzip,
             deadline,
             in_rx,
             bridge_out_tx.clone(),
@@ -1081,7 +1084,7 @@ pub(super) fn handle_data_frame(
             expected_total,
             ..
         } => {
-            if s.body_bytes as usize > max_req_bytes {
+            if s.body_bytes > max_req_bytes as u64 {
                 permits.clear();
                 reject_status = Some(Status::resource_exhausted(
                     "etcdserver: request is too large",
@@ -1184,7 +1187,7 @@ pub(super) fn handle_data_frame(
             acquired_bytes,
             ..
         } => {
-            if !*is_client_stream && s.body_bytes as usize > max_req_bytes {
+            if !*is_client_stream && s.body_bytes > max_req_bytes as u64 {
                 permits.clear();
                 reject_status = Some(Status::resource_exhausted(
                     "etcdserver: request is too large",
@@ -1333,7 +1336,7 @@ pub(super) fn complete_stream_end_stream(
                 st.metrics_batch.grpc_err += 1;
                 return;
             }
-            if raw.len() < 5 + msg_len {
+            if raw.len() < 5usize.saturating_add(msg_len) {
                 st.send_grpc_status(sid, &Status::internal("incomplete gRPC frame payload"));
                 st.metrics_batch.grpc_err += 1;
                 return;
@@ -1461,4 +1464,576 @@ pub(super) fn extract_stream_creds(
         }
     }
     AuthCreds::None
+}
+
+/// Pure synchronous HTTP/2 frame decoder & RFC 7540/7541 state-machine harness for
+/// fuzzing (`cargo +nightly fuzz` and deterministic `cargo test` regression).
+///
+/// Exercises the exact connection state (`H2ConnState`), initial `SETTINGS` ordering,
+/// `MAX_FRAME_SIZE`, padding/priority validation, `CONTINUATION` assembly and flood limits,
+/// `HpackDecoder::decode_block` + Huffman decoding, `grpc-timeout` / `content-length`
+/// validation, flow-control windows, rapid-reset accounting, `RST_STREAM`, `PING`, `GOAWAY`,
+/// `WINDOW_UPDATE`, HTTP/2 probe responses, and 5-byte gRPC payload + `parse_simple_range_payload`
+/// parsing without touching sockets, threads, or a Tokio runtime.
+pub fn fuzz_h2_frames(input: &[u8]) {
+    let mut st = H2ConnState::new();
+    let max_req_bytes: usize = 64 * 1024;
+    let probe: HttpProbeFn = Arc::new(|_path| {
+        (
+            http::StatusCode::OK,
+            "application/json",
+            r#"{"health":"true"}"#.to_string(),
+        )
+    });
+
+    // Accept inputs both with and without the 24-byte HTTP/2 client preface.
+    let buf = input.strip_prefix(H2_CLIENT_PREFACE).unwrap_or(input);
+    let mut pos = 0usize;
+    let batch_t0 = Instant::now();
+
+    while pos + 9 <= buf.len() {
+        if st.fatal_goaway.is_some() {
+            break;
+        }
+        // Prevent unbounded write_buf growth on adversarial PING/probe floods in fuzz harness.
+        if st.write_buf.len() > 256 * 1024 {
+            st.write_buf.clear();
+        }
+        let frame_len =
+            ((buf[pos] as usize) << 16) | ((buf[pos + 1] as usize) << 8) | (buf[pos + 2] as usize);
+        let ftype = buf[pos + 3];
+        let flags = buf[pos + 4];
+        let sid = u32::from_be_bytes([
+            buf[pos + 5] & 0x7f,
+            buf[pos + 6],
+            buf[pos + 7],
+            buf[pos + 8],
+        ]);
+        if frame_len > st.active_max_recv_frame_size {
+            st.fail_connection(ERR_FRAME_SIZE_ERROR);
+            break;
+        }
+        let total = 9 + frame_len;
+        if pos + total > buf.len() {
+            break;
+        }
+        let payload = &buf[pos + 9..pos + total];
+        pos += total;
+
+        if st.expect_initial_settings {
+            if ftype != FRAME_SETTINGS || sid != 0 || (flags & FLAG_ACK) != 0 {
+                st.fail_connection(ERR_PROTOCOL_ERROR);
+                break;
+            }
+            st.expect_initial_settings = false;
+        }
+
+        if st.continuation.is_some() {
+            if ftype != FRAME_CONTINUATION {
+                st.fail_connection(ERR_PROTOCOL_ERROR);
+                break;
+            }
+            fuzz_handle_continuation(&mut st, sid, flags, payload, &probe, batch_t0);
+            continue;
+        }
+
+        match ftype {
+            FRAME_DATA => {
+                fuzz_handle_data(&mut st, sid, flags, payload, &probe, max_req_bytes);
+            }
+            FRAME_HEADERS => {
+                fuzz_handle_headers(&mut st, sid, flags, payload, &probe, batch_t0);
+            }
+            FRAME_PRIORITY => {
+                if sid == 0 {
+                    st.fail_connection(ERR_PROTOCOL_ERROR);
+                    break;
+                }
+                if payload.len() != 5 {
+                    st.fail_connection(ERR_FRAME_SIZE_ERROR);
+                    break;
+                }
+                let dep =
+                    u32::from_be_bytes([payload[0] & 0x7f, payload[1], payload[2], payload[3]]);
+                if dep == sid {
+                    st.send_rst_and_close(sid, ERR_PROTOCOL_ERROR);
+                }
+            }
+            FRAME_RST_STREAM => handle_rst_stream_frame(&mut st, sid, payload),
+            FRAME_SETTINGS => handle_settings_frame(&mut st, sid, flags, payload),
+            FRAME_PUSH_PROMISE => {
+                st.fail_connection(ERR_PROTOCOL_ERROR);
+                break;
+            }
+            FRAME_PING => {
+                if sid != 0 {
+                    st.fail_connection(ERR_PROTOCOL_ERROR);
+                    break;
+                }
+                if payload.len() != 8 {
+                    st.fail_connection(ERR_FRAME_SIZE_ERROR);
+                    break;
+                }
+                let mut opaque = [0u8; 8];
+                opaque.copy_from_slice(payload);
+                if (flags & FLAG_ACK) == 0 {
+                    write_ping(&mut st.write_buf, true, opaque);
+                } else {
+                    if opaque == DRAIN_PING_OPAQUE {
+                        st.drain_pong_received = true;
+                    }
+                    st.pong_received = true;
+                }
+            }
+            FRAME_GOAWAY => {
+                if sid != 0 {
+                    st.fail_connection(ERR_PROTOCOL_ERROR);
+                    break;
+                }
+                if payload.len() < 8 {
+                    st.fail_connection(ERR_FRAME_SIZE_ERROR);
+                    break;
+                }
+            }
+            FRAME_WINDOW_UPDATE => handle_window_update_frame(&mut st, sid, payload),
+            FRAME_CONTINUATION => {
+                st.fail_connection(ERR_PROTOCOL_ERROR);
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fuzz_handle_headers(
+    st: &mut H2ConnState,
+    sid: u32,
+    flags: u8,
+    mut payload: &[u8],
+    http_probe: &HttpProbeFn,
+    batch_t0: Instant,
+) {
+    if sid == 0 || (sid & 1) == 0 {
+        st.fail_connection(ERR_PROTOCOL_ERROR);
+        return;
+    }
+    if (flags & FLAG_PADDED) != 0 {
+        if payload.is_empty() {
+            st.fail_connection(ERR_PROTOCOL_ERROR);
+            return;
+        }
+        let pad_len = payload[0] as usize;
+        payload = &payload[1..];
+        if pad_len > payload.len() {
+            st.fail_connection(ERR_PROTOCOL_ERROR);
+            return;
+        }
+        payload = &payload[..payload.len() - pad_len];
+    }
+    if (flags & FLAG_PRIORITY) != 0 {
+        if payload.len() < 5 {
+            st.fail_connection(ERR_FRAME_SIZE_ERROR);
+            return;
+        }
+        let dep = u32::from_be_bytes([payload[0] & 0x7f, payload[1], payload[2], payload[3]]);
+        if dep == sid {
+            st.fail_connection(ERR_PROTOCOL_ERROR);
+            return;
+        }
+        payload = &payload[5..];
+    }
+    let end_stream = (flags & FLAG_END_STREAM) != 0;
+    let end_headers = (flags & FLAG_END_HEADERS) != 0;
+    if st.inline_hdr.as_ref().is_some_and(|ih| ih.sid == sid) {
+        st.promote_inline_hdr();
+    }
+    let is_trailer = if let Some(existing) = st.streams.get(&sid) {
+        match existing.recv_state {
+            RecvState::Open => {
+                if !end_stream {
+                    st.fail_connection(ERR_PROTOCOL_ERROR);
+                    return;
+                }
+                true
+            }
+            RecvState::HalfClosedRemote => {
+                st.fail_connection(ERR_STREAM_CLOSED);
+                return;
+            }
+        }
+    } else if sid <= st.last_client_stream_id {
+        if st.closed_ring.contains(sid) {
+            st.fail_connection(ERR_STREAM_CLOSED);
+        } else {
+            st.fail_connection(ERR_PROTOCOL_ERROR);
+        }
+        return;
+    } else {
+        if st.inline_hdr.is_some() {
+            st.promote_inline_hdr();
+        }
+        false
+    };
+    if !end_headers {
+        let mut cbuf = BytesMut::with_capacity(payload.len().max(256));
+        cbuf.extend_from_slice(payload);
+        st.continuation = Some(ContinuationState {
+            sid,
+            end_stream,
+            is_trailer,
+            buf: cbuf,
+            frames: 1,
+        });
+        return;
+    }
+    fuzz_finish_header_block(
+        st, sid, end_stream, is_trailer, payload, http_probe, batch_t0,
+    );
+}
+
+fn fuzz_handle_continuation(
+    st: &mut H2ConnState,
+    sid: u32,
+    flags: u8,
+    payload: &[u8],
+    http_probe: &HttpProbeFn,
+    batch_t0: Instant,
+) {
+    let Some(ref mut cont) = st.continuation else {
+        st.fail_connection(ERR_PROTOCOL_ERROR);
+        return;
+    };
+    if sid == 0 || sid != cont.sid {
+        st.fail_connection(ERR_PROTOCOL_ERROR);
+        return;
+    }
+    cont.frames = cont.frames.saturating_add(1);
+    if cont.frames > MAX_CONTINUATION_FRAMES
+        || cont.buf.len().saturating_add(payload.len()) > (MAX_HEADER_LIST_SIZE as usize) * 2
+    {
+        st.continuation = None;
+        st.fail_connection(ERR_ENHANCE_YOUR_CALM);
+        return;
+    }
+    cont.buf.extend_from_slice(payload);
+    if (flags & FLAG_END_HEADERS) != 0 {
+        let Some(finished) = st.continuation.take() else {
+            return;
+        };
+        fuzz_finish_header_block(
+            st,
+            finished.sid,
+            finished.end_stream,
+            finished.is_trailer,
+            &finished.buf,
+            http_probe,
+            batch_t0,
+        );
+    }
+}
+
+fn fuzz_finish_header_block(
+    st: &mut H2ConnState,
+    sid: u32,
+    end_stream: bool,
+    is_trailer: bool,
+    block: &[u8],
+    http_probe: &HttpProbeFn,
+    batch_t0: Instant,
+) {
+    if let Err(err) = st.hpack.decode_block(
+        block,
+        is_trailer,
+        MAX_HEADER_LIST_SIZE as usize,
+        &mut st.decoded,
+    ) {
+        match err {
+            HpackError::Compression(_) => st.fail_connection(ERR_COMPRESSION_ERROR),
+            HpackError::Protocol(_) => {
+                if !is_trailer && sid > st.last_client_stream_id {
+                    st.last_client_stream_id = sid;
+                }
+                st.send_rst_and_close(sid, ERR_PROTOCOL_ERROR);
+            }
+            HpackError::HeaderListTooLarge => {
+                if !is_trailer && sid > st.last_client_stream_id {
+                    st.last_client_stream_id = sid;
+                }
+                st.send_rst_and_close(sid, ERR_ENHANCE_YOUR_CALM);
+            }
+        }
+        return;
+    }
+
+    if is_trailer {
+        if let Some(s) = st.streams.get_mut(&sid) {
+            s.recv_state = RecvState::HalfClosedRemote;
+            if let Some(cl) = s.content_length {
+                if s.body_bytes != cl {
+                    st.send_rst_and_close(sid, ERR_PROTOCOL_ERROR);
+                    return;
+                }
+            }
+        }
+        st.close_stream_state(sid);
+        return;
+    }
+
+    st.last_client_stream_id = sid;
+    if st.open_stream_count() >= MAX_CONCURRENT_STREAMS_PER_CONN as usize {
+        st.send_rst_and_close(sid, ERR_REFUSED_STREAM);
+        return;
+    }
+    if end_stream {
+        if let Some(cl) = st.decoded.content_length {
+            if cl != 0 {
+                st.send_rst_and_close(sid, ERR_PROTOCOL_ERROR);
+                return;
+            }
+        }
+    }
+
+    let is_http_probe = matches!(st.decoded.method, MethodKind::Get | MethodKind::Head)
+        || (!st.decoded.is_grpc_content_type
+            && st.decoded.fast_kv.is_none()
+            && !st.decoded.is_watch
+            && !is_grpc_service_path(&st.decoded.path));
+    if is_http_probe {
+        let path_str = String::from_utf8_lossy(&st.decoded.path).into_owned();
+        if end_stream {
+            emit_http_probe_response(st, sid, st.decoded.method, &path_str, http_probe);
+            return;
+        }
+        st.streams.insert(
+            sid,
+            H2Stream {
+                recv_state: RecvState::Open,
+                send_window: st.peer_initial_window_size,
+                recv_window: INITIAL_STREAM_WINDOW_SIZE as i64,
+                recv_unacked: 0,
+                content_length: st.decoded.content_length,
+                body_bytes: 0,
+                rpc_t0: batch_t0,
+                deadline: None,
+                mode: StreamMode::HttpProbe {
+                    method: st.decoded.method,
+                    path: path_str,
+                },
+            },
+        );
+        return;
+    }
+
+    if st.decoded.timeout_present && st.decoded.timeout.is_none() {
+        let status = Status::invalid_argument("invalid grpc-timeout header");
+        if end_stream {
+            st.send_grpc_status(sid, &status);
+        } else {
+            st.send_grpc_status_abort_open(sid, &status);
+        }
+        return;
+    }
+
+    if let Some(method) = st.decoded.fast_kv {
+        if !st.decoded.non_identity_encoding {
+            if end_stream {
+                st.send_grpc_status(sid, &Status::internal("truncated gRPC frame"));
+                return;
+            }
+            st.inline_hdr = Some(InlinePendingStream {
+                sid,
+                method,
+                auth_token: st.decoded.auth_token.take(),
+                content_length: st.decoded.content_length,
+                rpc_t0: batch_t0,
+                deadline: None,
+            });
+            return;
+        }
+    }
+
+    let _ = build_tonic_http_request_parts(&st.decoded, None);
+    if end_stream {
+        st.send_grpc_status(sid, &Status::ok(""));
+    } else {
+        st.streams.insert(
+            sid,
+            H2Stream {
+                recv_state: RecvState::Open,
+                send_window: st.peer_initial_window_size,
+                recv_window: INITIAL_STREAM_WINDOW_SIZE as i64,
+                recv_unacked: 0,
+                content_length: st.decoded.content_length,
+                body_bytes: 0,
+                rpc_t0: batch_t0,
+                deadline: None,
+                mode: StreamMode::FastKv {
+                    method: st.decoded.fast_kv.unwrap_or(FastKvMethod::Range),
+                    auth_token: st.decoded.auth_token.take(),
+                    buf: BytesMut::new(),
+                    permits: SmallVec::new(),
+                    acquired_bytes: 0,
+                    expected_total: None,
+                },
+            },
+        );
+    }
+}
+
+fn fuzz_handle_data(
+    st: &mut H2ConnState,
+    sid: u32,
+    flags: u8,
+    payload: &[u8],
+    http_probe: &HttpProbeFn,
+    max_req_bytes: usize,
+) {
+    if sid == 0 || (sid & 1) == 0 {
+        st.fail_connection(ERR_PROTOCOL_ERROR);
+        return;
+    }
+    let wire_len = payload.len();
+    st.conn_recv_window -= wire_len as i64;
+    if st.conn_recv_window < 0 {
+        st.fail_connection(ERR_FLOW_CONTROL_ERROR);
+        return;
+    }
+    let data = if (flags & FLAG_PADDED) != 0 {
+        if payload.is_empty() {
+            st.fail_connection(ERR_PROTOCOL_ERROR);
+            return;
+        }
+        let pad_len = payload[0] as usize;
+        let rem = &payload[1..];
+        if pad_len > rem.len() {
+            st.fail_connection(ERR_PROTOCOL_ERROR);
+            return;
+        }
+        &rem[..rem.len() - pad_len]
+    } else {
+        payload
+    };
+    let end_stream = (flags & FLAG_END_STREAM) != 0;
+
+    if end_stream && st.inline_hdr.as_ref().is_some_and(|ih| ih.sid == sid) {
+        let Some(ih) = st.inline_hdr.take() else {
+            return;
+        };
+        if let Some(cl) = ih.content_length {
+            if data.len() as u64 != cl {
+                st.ack_conn_recv(wire_len as u32);
+                st.send_rst_and_close(sid, ERR_PROTOCOL_ERROR);
+                return;
+            }
+        }
+        if wire_len as i64 > INITIAL_STREAM_WINDOW_SIZE as i64 {
+            st.ack_conn_recv(wire_len as u32);
+            st.send_rst_and_close(sid, ERR_FLOW_CONTROL_ERROR);
+            return;
+        }
+        st.ack_conn_recv(wire_len as u32);
+        if data.len() >= 5 {
+            let msg_len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
+            if msg_len <= max_req_bytes && data.len() >= 5usize.saturating_add(msg_len) {
+                let _ = crate::h2grpc::parse_simple_range_payload(&data[5..5 + msg_len]);
+            }
+        }
+        st.send_grpc_status(sid, &Status::ok(""));
+        return;
+    }
+
+    if st.inline_hdr.is_some() {
+        st.promote_inline_hdr();
+    }
+    let Some(s) = st.streams.get_mut(&sid) else {
+        st.ack_conn_recv(wire_len as u32);
+        if st.server_reset_ring.contains(sid) {
+            return;
+        }
+        if sid > st.last_client_stream_id {
+            st.fail_connection(ERR_PROTOCOL_ERROR);
+        } else {
+            st.fail_connection(ERR_STREAM_CLOSED);
+        }
+        return;
+    };
+    if s.recv_state == RecvState::HalfClosedRemote {
+        st.ack_conn_recv(wire_len as u32);
+        st.send_rst_and_close(sid, ERR_STREAM_CLOSED);
+        return;
+    }
+    s.recv_window -= wire_len as i64;
+    if s.recv_window < 0 {
+        st.ack_conn_recv(wire_len as u32);
+        st.send_rst_and_close(sid, ERR_FLOW_CONTROL_ERROR);
+        return;
+    }
+    s.body_bytes = s.body_bytes.saturating_add(data.len() as u64);
+    if let Some(cl) = s.content_length {
+        if s.body_bytes > cl || (end_stream && s.body_bytes != cl) {
+            st.ack_conn_recv(wire_len as u32);
+            st.send_rst_and_close(sid, ERR_PROTOCOL_ERROR);
+            return;
+        }
+    }
+    let mut reject = false;
+    let mut release_stream_win = 0u32;
+    let mut probe_reply: Option<(MethodKind, String)> = None;
+    match &mut s.mode {
+        StreamMode::FastKv { buf, .. } => {
+            if s.body_bytes > max_req_bytes as u64 {
+                reject = true;
+            } else {
+                buf.extend_from_slice(data);
+                if !end_stream {
+                    s.recv_unacked = s.recv_unacked.saturating_add(wire_len as u32);
+                    if s.recv_unacked >= INITIAL_STREAM_WINDOW_SIZE / 2 {
+                        release_stream_win = s.recv_unacked;
+                        s.recv_unacked = 0;
+                        s.recv_window += release_stream_win as i64;
+                    }
+                } else if buf.len() >= 5 {
+                    let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                    if msg_len <= max_req_bytes && buf.len() >= 5usize.saturating_add(msg_len) {
+                        let _ = crate::h2grpc::parse_simple_range_payload(&buf[5..5 + msg_len]);
+                    }
+                }
+            }
+        }
+        StreamMode::HttpProbe { method, path } => {
+            if end_stream {
+                probe_reply = Some((*method, std::mem::take(path)));
+            } else {
+                s.recv_unacked = s.recv_unacked.saturating_add(wire_len as u32);
+                if s.recv_unacked >= INITIAL_STREAM_WINDOW_SIZE / 2 {
+                    release_stream_win = s.recv_unacked;
+                    s.recv_unacked = 0;
+                    s.recv_window += release_stream_win as i64;
+                }
+            }
+        }
+        _ => {
+            st.ack_conn_recv(wire_len as u32);
+            st.send_rst_and_close(sid, ERR_STREAM_CLOSED);
+            return;
+        }
+    }
+    st.ack_conn_recv(wire_len as u32);
+    if reject {
+        let status = Status::resource_exhausted("etcdserver: request is too large");
+        if end_stream {
+            st.send_grpc_status(sid, &status);
+        } else {
+            st.send_grpc_status_abort_open(sid, &status);
+        }
+        return;
+    }
+    if release_stream_win > 0 {
+        write_window_update(&mut st.write_buf, sid, release_stream_win);
+    }
+    if let Some((m, p)) = probe_reply {
+        emit_http_probe_response(st, sid, m, &p, http_probe);
+    } else if end_stream {
+        st.close_stream_state(sid);
+    }
 }

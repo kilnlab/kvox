@@ -13,7 +13,7 @@ env:
 
 jobs:
   check-and-sim:
-    name: Check, Test & 1,820-Seed DST (ubuntu-latest)
+    name: Check, Test & 1,920-Seed DST (ubuntu-latest)
     runs-on: ubuntu-latest
 
     steps:
@@ -45,11 +45,11 @@ jobs:
       - name: Workspace unit & property tests
         run: cargo test --workspace
 
-      - name: 1,820-seed deterministic chaos simulation (release)
+      - name: 1,920-seed deterministic chaos simulation (release)
         run: make sim
 
   compat-and-chaos:
-    name: h2spec (146/146), Compat (26-Section) & Live Chaos + Rolling Upgrade (ubuntu-latest)
+    name: h2spec (147/147), Compat (28-Section) & Live Chaos + Rolling Upgrade (ubuntu-latest)
     runs-on: ubuntu-latest
 
     steps:
@@ -84,6 +84,48 @@ jobs:
 
       - name: Run live multi-process chaos lifecycle & linearizability suite
         run: make chaos
+
+  k8s-e2e:
+    name: Real kube-apiserver v1.37.0 E2E (ubuntu-latest)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          if ! command -v protoc >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources || true
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler openssl curl python3
+          fi
+          protoc --version
+          go version
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache kube-apiserver v1.37.0, kubectl & etcdctl
+        uses: actions/cache@v4
+        with:
+          path: |
+            .tools/k8s
+            .tools/etcd
+          key: k8s-e2e-tools-${{ runner.os }}-${{ runner.arch }}-k8s-v1.37.0-etcd-v3.7.4
+
+      - name: Bootstrap kube-apiserver v1.37.0, kubectl & etcdctl
+        run: bash scripts/bootstrap-tools.sh --all
+
+      - name: Build release kvox & kvox-bench
+        run: cargo build --release --bin kvox --bin kvox-bench
+
+      - name: Run real kube-apiserver v1.37.0 Part 1 E2E suite
+        env:
+          K8S_E2E_ONLY: "1"
+        run: bash scripts/test-k8s-apiserver.sh
 
   docker-build:
     name: Multi-Stage Docker Build (runtime & distroless)
@@ -145,6 +187,12 @@ jobs:
             --set tls.peer.enabled=true \
             --set tls.peer.clientCertAuth=true \
             --set tls.certManager.enabled=true \
+            --set encryption.enabled=true \
+            --set encryption.existingSecret=kvox-enc-secret \
+            --set auditLog.enabled=true \
+            --set backupCronJob.enabled=true \
+            --set backupCronJob.existingClaim=kvox-backups \
+            --set backupCronJob.authSecretName=kvox-backup-auth \
             --set metrics.serviceMonitor.enabled=true \
             --set podDisruptionBudget.enabled=true >/dev/null
 

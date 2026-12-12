@@ -146,4 +146,73 @@ for i in $(seq 1 10); do
   [[ "$GOT" == "v${i}" ]] || { echo "FAIL: key wan/1rtt/k${i} expected v${i}, got $GOT" >&2; exit 1; }
 done
 echo "    Read-your-writes verified 100% across all 10 CURP 1-RTT keys!"
+
+echo ""
+echo "--- [D] Watch Coalescing Fan-Out Compression Test (1,000 Downstream Watchers -> Backend <= 5) ---"
+KVOX_BENCH="$ROOT/target/release/kvox-bench"
+if [[ ! -x "$KVOX_BENCH" ]]; then
+  cargo build --release --bin kvox-bench
+fi
+# Start a low-latency local proxy against the 3-node cluster so 1,000 watchers register rapidly.
+PROXY_WC="127.0.0.1:27403"
+"$KVOX" proxy \
+  --listen-addr "$PROXY_WC" \
+  --endpoints "$CLUSTER_EPS" \
+  --metrics-addr "127.0.0.1:27413" \
+  --disable-curp \
+  >"$TMPDIR/proxy-wc.log" 2>&1 &
+PIDS[12]=$!
+for _ in $(seq 1 40); do
+  if "$ETCDCTL" --endpoints="$PROXY_WC" endpoint health >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
+
+# Run 1,000 downstream Watchers through kvox proxy while sampling backend & proxy active watcher gauges!
+MAX_DOWNSTREAM_FILE="$TMPDIR/wc_max_down"
+MAX_UPSTREAM_FILE="$TMPDIR/wc_max_up"
+MAX_BACKEND_FILE="$TMPDIR/wc_max_backend"
+echo 0 > "$MAX_DOWNSTREAM_FILE"
+echo 0 > "$MAX_UPSTREAM_FILE"
+echo 0 > "$MAX_BACKEND_FILE"
+
+(
+  while true; do
+    pmetrics="$(curl -sf http://127.0.0.1:27413/metrics 2>/dev/null || true)"
+    d_cur="$(printf '%s\n' "$pmetrics" | awk '/^kvox_proxy_watch_downstream_active / {print int($2)}')"
+    u_cur="$(printf '%s\n' "$pmetrics" | awk '/^kvox_proxy_watch_upstream_active / {print int($2)}')"
+    b_sum=0
+    for mp in 27301 27302 27303; do
+      bc="$(curl -sf "http://127.0.0.1:${mp}/metrics" 2>/dev/null | awk '/^kvox_watch_active_watchers / {print int($2)}' || echo 0)"
+      b_sum=$((b_sum + ${bc:-0}))
+    done
+    d_prev="$(cat "$MAX_DOWNSTREAM_FILE")"
+    u_prev="$(cat "$MAX_UPSTREAM_FILE")"
+    b_prev="$(cat "$MAX_BACKEND_FILE")"
+    [[ "${d_cur:-0}" -gt "${d_prev:-0}" ]] && echo "$d_cur" > "$MAX_DOWNSTREAM_FILE"
+    [[ "${u_cur:-0}" -gt "${u_prev:-0}" ]] && echo "$u_cur" > "$MAX_UPSTREAM_FILE"
+    [[ "$b_sum" -gt "${b_prev:-0}" ]] && echo "$b_sum" > "$MAX_BACKEND_FILE"
+    sleep 0.05
+  done
+) &
+SAMPLE_PID=$!
+PIDS[13]=$SAMPLE_PID
+
+"$KVOX_BENCH" --endpoints "$PROXY_WC" --conns 20 watch-fanout --watchers 1000 --puts 25
+kill "$SAMPLE_PID" 2>/dev/null || true
+wait "$SAMPLE_PID" 2>/dev/null || true
+
+PEAK_DOWN="$(cat "$MAX_DOWNSTREAM_FILE")"
+PEAK_UP="$(cat "$MAX_UPSTREAM_FILE")"
+PEAK_BACKEND="$(cat "$MAX_BACKEND_FILE")"
+COALESCED_EVS="$(curl -sf http://127.0.0.1:27413/metrics | awk '/^kvox_proxy_watch_coalesced_events_total / {print int($2)}')"
+echo "    [Watch Coalescing] peak_downstream=${PEAK_DOWN}, peak_proxy_upstream=${PEAK_UP}, peak_backend_watchers=${PEAK_BACKEND}, coalesced_events=${COALESCED_EVS:-0}"
+if [[ "${PEAK_BACKEND:-999}" -gt 5 || "${PEAK_UP:-999}" -gt 5 ]]; then
+  echo "FAIL: Watch Coalescing did not compress 1,000 watchers to <= 5 backend watchers (backend=${PEAK_BACKEND}, upstream=${PEAK_UP})!" >&2
+  exit 1
+fi
+if [[ "${PEAK_DOWN:-0}" -lt 500 || "${COALESCED_EVS:-0}" -lt 25 ]]; then
+  echo "FAIL: Watch Coalescing metrics too low (peak_downstream=${PEAK_DOWN}, coalesced_events=${COALESCED_EVS:-0})!" >&2
+  exit 1
+fi
+echo "    Watch Coalescing 1,000-watcher fan-out compression (>=200x) verified 100%!"
 echo "======================================================================"

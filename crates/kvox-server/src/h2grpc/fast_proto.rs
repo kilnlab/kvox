@@ -77,7 +77,7 @@ pub(super) fn decode_varint_slice(buf: &[u8], pos: &mut usize) -> Option<u64> {
 /// and optional `keys_only` (tag 8). Returns `None` for any complex query, empty key, negative
 /// limit, or malformed wire encoding so the caller falls back to canonical `prost::Message::decode`.
 #[inline]
-pub(crate) fn parse_simple_range_payload(payload: &[u8]) -> Option<(&[u8], bool, bool)> {
+pub fn parse_simple_range_payload(payload: &[u8]) -> Option<(&[u8], bool, bool)> {
     let mut pos = 0usize;
     let mut key: &[u8] = &[];
     let mut serializable = false;
@@ -87,7 +87,7 @@ pub(crate) fn parse_simple_range_payload(payload: &[u8]) -> Option<(&[u8], bool,
         match tag {
             0x0a => {
                 // field 1 (key), LengthDelimited
-                let len = decode_varint_slice(payload, &mut pos)? as usize;
+                let len = usize::try_from(decode_varint_slice(payload, &mut pos)?).ok()?;
                 let end = pos.checked_add(len)?;
                 if end > payload.len() {
                     return None;

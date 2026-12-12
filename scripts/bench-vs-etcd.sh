@@ -447,6 +447,72 @@ echo "--- [kvox mTLS] 5. Unified kvox-bench: Mixed 80% Linearizable Range / 20% 
 "$KVOX_BENCH" "${TLS_FLAGS[@]}" --endpoints="$KVOX_TLS_LEADER" --conns=16 --clients=128 --warmup-secs="$WARMUP" --duration-secs="$DURATION" mixed --key-space=1000 --val-size=64 --write-pct=20
 
 stop_cluster
+
+echo ""
+echo ">>> [F] Pure-Rust AES-256-GCM Encryption-at-Rest Overhead (3-Node kvox, --wal-sync-mode=${SYNC_MODE})..."
+ENC_CFG="$TMPDIR/bench-enc.yaml"
+cat >"$ENC_CFG" <<'EOF'
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - providers:
+      - aesgcm:
+          keys:
+            - name: bench-key-v1
+              secret: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+EOF
+
+start_kvox_enc_cluster() {
+  local tag="$1"
+  local use_enc="$2"
+  local peers="1=127.0.0.1:26101|127.0.0.1:26201,2=127.0.0.1:26102|127.0.0.1:26202,3=127.0.0.1:26103|127.0.0.1:26203"
+  for id in 1 2 3; do
+    local pport=$((26100 + id))
+    local cport=$((26200 + id))
+    local mport=$((26300 + id))
+    local enc_flag=()
+    if [[ "$use_enc" == "1" ]]; then
+      enc_flag+=(--encryption-config "$ENC_CFG")
+    fi
+    "$KVOX" \
+      --id "$id" \
+      --listen-peer-addr "127.0.0.1:${pport}" \
+      --listen-client-addr "127.0.0.1:${cport}" \
+      --metrics-addr "127.0.0.1:${mport}" \
+      --data-dir "$TMPDIR/kvox-enc-${tag}-n${id}" \
+      --peers "$peers" \
+      --wal-sync-mode "$SYNC_MODE" \
+      --lease-read="$LEASE_READ" \
+      ${enc_flag[@]+"${enc_flag[@]}"} \
+      >"$TMPDIR/kvox-enc-${tag}-n${id}.log" 2>&1 &
+    PIDS+=($!)
+  done
+  for _ in $(seq 1 60); do
+    if "$ETCDCTL" --endpoints=127.0.0.1:26201,127.0.0.1:26202,127.0.0.1:26203 endpoint health >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  echo "ERROR: kvox encryption bench cluster (${tag}) failed to become healthy" >&2
+  exit 1
+}
+
+echo "--- [kvox Enc=OFF] Baseline 3-Node Range (c=128) & Put (c=256) ---"
+start_kvox_enc_cluster "off" 0
+ENC_LEADER="$(find_leader_ep "127.0.0.1:26201,127.0.0.1:26202,127.0.0.1:26203")"
+"$KVOX_BENCH" --endpoints="$ENC_LEADER" --conns=16 --clients=128 --warmup-secs="$WARMUP" --duration-secs="$DURATION" range --key-space=1000 --val-size=64
+"$KVOX_BENCH" --endpoints="$ENC_LEADER" --conns=16 --clients=256 --warmup-secs="$WARMUP" --duration-secs="$DURATION" put --key-space=1000 --val-size=64
+stop_cluster
+rm -rf "$TMPDIR"/kvox-enc-off-n*
+
+echo "--- [kvox Enc=ON (AES-256-GCM)] 3-Node Range (c=128) & Put (c=256) ---"
+start_kvox_enc_cluster "on" 1
+ENC_LEADER="$(find_leader_ep "127.0.0.1:26201,127.0.0.1:26202,127.0.0.1:26203")"
+"$KVOX_BENCH" --endpoints="$ENC_LEADER" --conns=16 --clients=128 --warmup-secs="$WARMUP" --duration-secs="$DURATION" range --key-space=1000 --val-size=64
+"$KVOX_BENCH" --endpoints="$ENC_LEADER" --conns=16 --clients=256 --warmup-secs="$WARMUP" --duration-secs="$DURATION" put --key-space=1000 --val-size=64
+stop_cluster
+rm -rf "$TMPDIR"/kvox-enc-on-n*
+
 echo "======================================================================"
 echo " Benchmark Complete!"
 echo "======================================================================"

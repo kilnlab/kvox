@@ -341,6 +341,19 @@ struct ServerArgs {
     #[arg(long)]
     graceful_transfer_timeout_ms: Option<u64>,
 
+    /// Path to YAML `EncryptionConfiguration` enabling pure-Rust AES-256-GCM Encryption-at-Rest
+    /// across WAL, ColdLog, snapshots, and offline `KSDB` backups (hot-reloadable via SIGHUP).
+    #[arg(long)]
+    encryption_config: Option<PathBuf>,
+
+    /// Path to structured JSONL security audit log (disabled by default; zero overhead when unset).
+    #[arg(long)]
+    audit_log_path: Option<PathBuf>,
+
+    /// Maximum size in MiB of the security audit log before size-based rotation (default: 100 MiB).
+    #[arg(long)]
+    audit_log_max_mb: Option<u64>,
+
     /// Log level (`error`, `warn`, `info`, `debug`, `trace`; overridden by `RUST_LOG`).
     #[arg(long)]
     log_level: Option<String>,
@@ -823,6 +836,19 @@ fn resolve_server_config(args: ServerArgs) -> anyhow::Result<(ServerConfig, Stri
         graceful_transfer_timeout_ms: args
             .graceful_transfer_timeout_ms
             .unwrap_or(DEFAULT_GRACEFUL_TRANSFER_TIMEOUT_MS),
+        encryption_config: args
+            .encryption_config
+            .or_else(|| env_str("KVOX_ENCRYPTION_CONFIG").map(PathBuf::from))
+            .or(yaml.encryption_config),
+        audit_log_path: args
+            .audit_log_path
+            .or_else(|| env_str("KVOX_AUDIT_LOG_PATH").map(PathBuf::from))
+            .or(yaml.audit_log_path),
+        audit_log_max_mb: args
+            .audit_log_max_mb
+            .or(env_parse::<u64>("KVOX_AUDIT_LOG_MAX_MB")?)
+            .or(yaml.audit_log_max_mb)
+            .unwrap_or(100),
     };
 
     Ok((cfg, log_level))

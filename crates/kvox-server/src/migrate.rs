@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -38,8 +39,13 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 
 use crate::config::TlsConfig;
-use crate::snapshot_io::{finalize_ksdb_file, OfflineSnapshotInfo, OFFLINE_SNAP_HEADER_LEN};
+use crate::snapshot_io::{
+    finalize_ksdb_file, finalize_ksdb_file_with_version, inspect_offline_snapshot_with_encryption,
+    ksdb_aad_ctx, KsdbEncryptWriter, OfflineSnapshotInfo, KSDB_AAD_DOMAIN, OFFLINE_SNAP_HEADER_LEN,
+    OFFLINE_SNAP_VERSION_V2,
+};
 use crate::tls::{build_tonic_client_tls, install_crypto_provider};
+use kvox_storage::EncryptionProvider;
 
 pub(crate) const MAX_MIGRATE_MSG_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_PAGE_SIZE: i64 = 1000;
@@ -61,6 +67,8 @@ pub struct MigrateOptions {
     /// Explicitly export & migrate Users, Roles, and RBAC Permissions (also auto-enabled
     /// whenever the source cluster reports `AuthStatus.enabled == true`).
     pub include_auth: bool,
+    /// Optional AES-256-GCM encryption provider for writing encrypted `KSDB` v2 backups (`--out`).
+    pub encryption: Option<Arc<EncryptionProvider>>,
 }
 
 /// Summary report returned upon successful migration.
@@ -106,6 +114,7 @@ pub fn parse_endpoints(raw: &str, default_tls: bool) -> Result<Vec<String>, Stri
 
 enum StreamTarget {
     File(BufWriter<File>),
+    EncryptedFile(KsdbEncryptWriter<BufWriter<File>>),
     Sink(io::Sink),
 }
 
@@ -113,6 +122,7 @@ impl Write for StreamTarget {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::File(w) => w.write(buf),
+            Self::EncryptedFile(w) => w.write(buf),
             Self::Sink(s) => s.write(buf),
         }
     }
@@ -120,6 +130,7 @@ impl Write for StreamTarget {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::File(w) => w.flush(),
+            Self::EncryptedFile(w) => w.flush(),
             Self::Sink(s) => s.flush(),
         }
     }
@@ -290,7 +301,19 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
         tmp_guard.0 = Some(tmp_path);
         f.write_all(&[0u8; OFFLINE_SNAP_HEADER_LEN])
             .map_err(|e| format!("failed to reserve KSDB header: {e}"))?;
-        StreamTarget::File(BufWriter::with_capacity(64 * 1024, f))
+        let bw = BufWriter::with_capacity(64 * 1024, f);
+        let aad_ctx = ksdb_aad_ctx(raft_index, raft_term);
+        if let Some(enc) = opts
+            .encryption
+            .as_deref()
+            .and_then(|p| p.new_chunk_encryptor(KSDB_AAD_DOMAIN, &aad_ctx))
+        {
+            let ew = KsdbEncryptWriter::new(bw, enc)
+                .map_err(|e| format!("failed to write encrypted KSDB v2 header: {e}"))?;
+            StreamTarget::EncryptedFile(ew)
+        } else {
+            StreamTarget::File(bw)
+        }
     } else {
         StreamTarget::Sink(io::sink())
     };
@@ -438,7 +461,37 @@ pub async fn run_migrate(opts: MigrateOptions) -> Result<MigrateSummary, String>
                 })?;
                 tmp_guard.disarm();
             }
-            let info = crate::snapshot_io::inspect_offline_snapshot(out_path)?;
+            let info =
+                inspect_offline_snapshot_with_encryption(out_path, opts.encryption.as_deref())?;
+            Some(info)
+        }
+        (Some(out_path), StreamTarget::EncryptedFile(ew)) => {
+            let bw = ew
+                .finish()
+                .map_err(|e| format!("encrypted KSDB v2 finish failed: {e}"))?;
+            let mut file = bw
+                .into_inner()
+                .map_err(|e| format!("snapshot buffer flush failed: {e}"))?;
+            finalize_ksdb_file_with_version(
+                &mut file,
+                OFFLINE_SNAP_VERSION_V2,
+                snap_meta,
+                raft_index,
+                raft_term,
+            )?;
+            drop(file);
+            if let Some(ref tmp_path) = tmp_guard.0 {
+                fs::rename(tmp_path, out_path).map_err(|e| {
+                    format!(
+                        "failed to rename '{}' -> '{}': {e}",
+                        tmp_path.display(),
+                        out_path.display()
+                    )
+                })?;
+                tmp_guard.disarm();
+            }
+            let info =
+                inspect_offline_snapshot_with_encryption(out_path, opts.encryption.as_deref())?;
             Some(info)
         }
         _ => None,
@@ -1090,6 +1143,7 @@ mod tests {
             to_tls: TlsConfig::default(),
             to_user: None,
             include_auth: false,
+            encryption: None,
         })
         .await
         .expect("migrate");
@@ -1313,6 +1367,7 @@ mod tests {
             to_tls: TlsConfig::default(),
             to_user: None,
             include_auth: true,
+            encryption: None,
         })
         .await
         .expect("migrate with auth");
@@ -1480,6 +1535,7 @@ mod tests {
             to_tls: TlsConfig::default(),
             to_user: None,
             include_auth: false,
+            encryption: None,
         })
         .await
         .expect("migrate");

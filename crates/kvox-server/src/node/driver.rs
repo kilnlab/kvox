@@ -8,6 +8,7 @@ pub(super) struct SnapDoneMsg {
     pub(super) succeeded: bool,
     pub(super) error_msg: Option<String>,
     pub(super) referenced_segs: FxHashSet<u32>,
+    pub(super) sync_purge_wal: bool,
     pub(super) notifies: Vec<oneshot::Sender<NodeResult<()>>>,
 }
 
@@ -103,6 +104,7 @@ pub(super) struct RaftDriver {
     pub(super) stream_restore_keepalive: Option<(NodeId, u64, u64, u64)>,
     pub(super) paused_apply_entries: Vec<LogEntry>,
     pub(super) pending_defrag_snaps: Vec<oneshot::Sender<NodeResult<()>>>,
+    pub(super) pending_defrag_sync_purge: bool,
     pub(super) snap_done_tx: mpsc::Sender<SnapDoneMsg>,
     pub(super) stream_send_done_tx: mpsc::Sender<StreamSendDone>,
     pub(super) stream_recv_done_tx: mpsc::Sender<StreamRecvDone>,
@@ -180,7 +182,7 @@ impl RaftDriver {
         mut inbound_rx: mpsc::Receiver<RaftMessage>,
         mut persist_done_rx: mpsc::Receiver<Result<u64, String>>,
         mut snap_done_rx: mpsc::Receiver<SnapDoneMsg>,
-        mut defrag_snap_rx: mpsc::Receiver<oneshot::Sender<NodeResult<()>>>,
+        mut defrag_snap_rx: mpsc::Receiver<(bool, oneshot::Sender<NodeResult<()>>)>,
         mut stream_send_done_rx: mpsc::Receiver<StreamSendDone>,
         mut stream_recv_done_rx: mpsc::Receiver<StreamRecvDone>,
         mut stream_chunk_written_rx: mpsc::Receiver<StreamChunkWritten>,
@@ -526,13 +528,26 @@ impl RaftDriver {
                         self.node.mvcc.set_pinned_snapshot_segs(done.referenced_segs);
                         // Strict ordering invariant: compact in-memory RaftLog FIRST so no
                         // `WalEntryReader` pread can target purged WAL segments, THEN purge WAL
-                        // asynchronously OFF the `kvox-raft` thread!
+                        // OFF the `kvox-raft` thread!
                         self.core.compact_log_only(done.snap_idx);
                         let wal_purge = self.wal.clone();
                         let purge_idx = done.snap_idx;
-                        tokio::task::spawn_blocking(move || {
-                            let _ = wal_purge.purge_before(purge_idx);
-                        });
+                        let notifies = done.notifies;
+                        if done.sync_purge_wal {
+                            tokio::task::spawn_blocking(move || {
+                                let _ = wal_purge.purge_before_sync(purge_idx);
+                                for tx in notifies {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            });
+                        } else {
+                            tokio::task::spawn_blocking(move || {
+                                let _ = wal_purge.purge_before(purge_idx);
+                            });
+                            for tx in notifies {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
                         if self.node.mvcc.is_soft_memory_pressure() {
                             kvox_storage::trim_process_allocator();
                         }
@@ -557,9 +572,6 @@ impl RaftDriver {
                                     self.next_snapshot_at.saturating_add(self.node.cfg.snapshot_entries);
                             }
                         }
-                        for tx in done.notifies {
-                            let _ = tx.send(Ok(()));
-                        }
                     } else {
                         let reason = done
                             .error_msg
@@ -574,11 +586,12 @@ impl RaftDriver {
                     self.maybe_trigger_local_snapshot();
                 }
 
-                Some(notify_tx) = defrag_snap_rx.recv() => {
+                Some((sync_purge, notify_tx)) = defrag_snap_rx.recv() => {
                     if self.snapshot_in_progress || self.stream_restore_in_progress {
                         self.pending_defrag_snaps.push(notify_tx);
+                        self.pending_defrag_sync_purge |= sync_purge;
                     } else {
-                        self.take_local_snapshot(true, vec![notify_tx]);
+                        self.take_local_snapshot(true, vec![notify_tx], sync_purge);
                     }
                 }
 
@@ -2591,7 +2604,7 @@ impl RaftDriver {
             && self.applied_index > self.last_snapshot_index
             && (hit_entry_thresh || hit_byte_thresh)
         {
-            self.take_local_snapshot(false, Vec::new());
+            self.take_local_snapshot(false, Vec::new(), false);
         }
     }
 
@@ -2819,7 +2832,8 @@ impl RaftDriver {
             && !self.stream_restore_in_progress
         {
             let waiters = std::mem::take(&mut self.pending_defrag_snaps);
-            self.take_local_snapshot(true, waiters);
+            let sync_purge = std::mem::take(&mut self.pending_defrag_sync_purge);
+            self.take_local_snapshot(true, waiters, sync_purge);
         }
     }
 
@@ -3437,6 +3451,7 @@ impl RaftDriver {
         &mut self,
         force_full: bool,
         notifies: Vec<oneshot::Sender<NodeResult<()>>>,
+        sync_purge_wal: bool,
     ) {
         self.snapshot_in_progress = true;
         let snap_idx = self.applied_index;
@@ -3510,6 +3525,7 @@ impl RaftDriver {
                             succeeded: false,
                             error_msg: Some(e.to_string()),
                             referenced_segs: FxHashSet::default(),
+                            sync_purge_wal,
                             notifies,
                         });
                         return;
@@ -3523,6 +3539,7 @@ impl RaftDriver {
                     succeeded: true,
                     error_msg: None,
                     referenced_segs,
+                    sync_purge_wal,
                     notifies,
                 });
                 return;
@@ -3538,6 +3555,7 @@ impl RaftDriver {
                         succeeded: false,
                         error_msg: Some(e.to_string()),
                         referenced_segs: FxHashSet::default(),
+                        sync_purge_wal,
                         notifies,
                     });
                     return;
@@ -3553,6 +3571,7 @@ impl RaftDriver {
                     succeeded: false,
                     error_msg: Some(e.to_string()),
                     referenced_segs: FxHashSet::default(),
+                    sync_purge_wal,
                     notifies,
                 });
                 return;
@@ -3563,6 +3582,7 @@ impl RaftDriver {
                 succeeded: true,
                 error_msg: None,
                 referenced_segs: captured.referenced_cold_segs,
+                sync_purge_wal,
                 notifies,
             });
         });

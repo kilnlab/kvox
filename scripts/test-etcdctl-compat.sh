@@ -1595,4 +1595,411 @@ PY
 [[ "$("$ETCDCTL" --endpoints="$MIR_KVOX_EPS" --user=root:rootpw get adv/after-txn --print-value-only)" == "ok" ]]
 echo "    [HTTP/2 + flow-control] server 100% healthy after adversarial barrage & 1.5 MiB multi-window flow-control roundtrip verified!"
 
+echo "=== 27. Encryption-at-Rest (AES-256-GCM), Zero-Plaintext Scan, SIGHUP Key Rotation & Tamper Fail-Closed ==="
+ENC_PEERS="1=127.0.0.1:26101|127.0.0.1:26201,2=127.0.0.1:26102|127.0.0.1:26202,3=127.0.0.1:26103|127.0.0.1:26203"
+ENC_EPS="127.0.0.1:26201,127.0.0.1:26202,127.0.0.1:26203"
+ENC_CFG="$TMPDIR/enc-config.yaml"
+ENC_KEY1_B64="$(python3 -c 'import base64; print(base64.b64encode(b"\x11"*32).decode())')"
+ENC_KEY2_B64="$(python3 -c 'import base64; print(base64.b64encode(b"\x22"*32).decode())')"
+SECRET_MARKER="KVOX_SECRET_AT_REST_ZERO_PLAINTEXT_SENTINEL_2026"
+
+write_enc_yaml() {
+  local mode="$1"
+  local dst="$2"
+  local tmp="${dst}.tmp"
+  if [[ "$mode" == "k1" ]]; then
+    cat >"$tmp" <<EOF
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources: ["*"]
+    providers:
+      - aesgcm:
+          keys:
+            - name: key-2026-01
+              secret: ${ENC_KEY1_B64}
+EOF
+  elif [[ "$mode" == "k2_k1" ]]; then
+    cat >"$tmp" <<EOF
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources: ["*"]
+    providers:
+      - aesgcm:
+          keys:
+            - name: key-2026-02
+              secret: ${ENC_KEY2_B64}
+            - name: key-2026-01
+              secret: ${ENC_KEY1_B64}
+EOF
+  elif [[ "$mode" == "k2" ]]; then
+    cat >"$tmp" <<EOF
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources: ["*"]
+    providers:
+      - aesgcm:
+          keys:
+            - name: key-2026-02
+              secret: ${ENC_KEY2_B64}
+EOF
+  fi
+  mv "$tmp" "$dst"
+}
+
+ENC_PIDS=()
+start_enc_node() {
+  local id="$1"
+  local cfg_path="$2"
+  local pport=$((26100 + id))
+  local cport=$((26200 + id))
+  local mport=$((26300 + id))
+  local extra_args=()
+  if [[ -n "$cfg_path" ]]; then
+    extra_args+=(--encryption-config "$cfg_path")
+  fi
+  "$KVOX" \
+    --id "$id" \
+    --listen-peer-addr "127.0.0.1:${pport}" \
+    --listen-client-addr "127.0.0.1:${cport}" \
+    --metrics-addr "127.0.0.1:${mport}" \
+    --data-dir "$TMPDIR/enc-node${id}" \
+    --peers "$ENC_PEERS" \
+    --wal-sync-mode full \
+    --tls-reload-interval-secs 1 \
+    "${extra_args[@]}" \
+    >"$TMPDIR/enc-node${id}.log" 2>&1 &
+  local pid=$!
+  ENC_PIDS[$id]=$pid
+  PIDS+=("$pid")
+}
+
+stop_enc_cluster() {
+  for id in 1 2 3; do
+    if [[ -n "${ENC_PIDS[$id]:-}" ]]; then
+      kill "${ENC_PIDS[$id]}" 2>/dev/null || true
+      wait "${ENC_PIDS[$id]}" 2>/dev/null || true
+      ENC_PIDS[$id]=""
+    fi
+  done
+}
+
+write_enc_yaml "k1" "$ENC_CFG"
+for id in 1 2 3; do start_enc_node "$id" "$ENC_CFG"; done
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" --endpoints="$ENC_EPS" endpoint health >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
+
+# 27a. Write small + 8 KiB large sensitive keys (populating BOTH WAL and ColdLog .vlog!)
+BIG_SECRET_VAL="$(python3 -c "print('${SECRET_MARKER}-' + 'S'*8192)")"
+for i in $(seq 1 10); do
+  "$ETCDCTL" --endpoints="$ENC_EPS" put "sec/small/${i}" "${SECRET_MARKER}-small-${i}" >/dev/null
+done
+for i in $(seq 1 5); do
+  "$ETCDCTL" --endpoints="$ENC_EPS" put "sec/large/${i}" "${BIG_SECRET_VAL}-${i}" >/dev/null
+done
+# Trigger defrag so .snap V4 + .vlog + .wal all exist on disk, and export encrypted KSDB v2 backup!
+"$ETCDCTL" --endpoints="$ENC_EPS" defrag --cluster >/dev/null
+"$ETCDCTL" --endpoints="127.0.0.1:26201" snapshot save "$TMPDIR/enc-v1.ksdb" >/dev/null
+SNAP_STATUS_V1="$("$KVOXUTL" snapshot status "$TMPDIR/enc-v1.ksdb" --encryption-config "$ENC_CFG")"
+echo "    [KSDB v2 v1-key] $SNAP_STATUS_V1"
+[[ "$SNAP_STATUS_V1" == *"encrypted=true"* && "$SNAP_STATUS_V1" == *"key_id=key-2026-01"* ]]
+
+# 27b. Binary scan ALL .wal, .vlog, .bin (snap), and .ksdb files -> MUST have 0 plaintext secret occurrences!
+python3 - "$TMPDIR" "$SECRET_MARKER" <<'PY'
+import os, sys
+root, marker = sys.argv[1], sys.argv[2].encode()
+scanned = 0
+for sub in ("enc-node1", "enc-node2", "enc-node3"):
+    base = os.path.join(root, sub)
+    for dirpath, _, files in os.walk(base):
+        for fn in files:
+            if fn.endswith((".wal", ".vlog", ".bin")):
+                p = os.path.join(dirpath, fn)
+                raw = open(p, "rb").read()
+                scanned += 1
+                assert marker not in raw, f"FAIL: plaintext secret marker leaked into {p}!"
+ksdb = os.path.join(root, "enc-v1.ksdb")
+assert marker not in open(ksdb, "rb").read(), f"FAIL: plaintext secret marker leaked into {ksdb}!"
+scanned += 1
+assert scanned >= 7, f"expected >=7 storage files scanned across 3 nodes + ksdb, got {scanned}"
+print(f"    [zero-plaintext scan] verified 0 occurrences of secret marker across {scanned} encrypted disk files (.wal/.vlog/.snap/.ksdb)!")
+PY
+
+# 27c. Zero-downtime hot key rotation: [key-2026-02, key-2026-01] + SIGHUP
+write_enc_yaml "k2_k1" "$ENC_CFG"
+for id in 1 2 3; do
+  kill -HUP "${ENC_PIDS[$id]}"
+done
+sleep 1.2
+"$ETCDCTL" --endpoints="$ENC_EPS" put "sec/post-rot/1" "${SECRET_MARKER}-post-rot-1" >/dev/null
+"$ETCDCTL" --endpoints="$ENC_EPS" put "sec/post-rot/large" "${BIG_SECRET_VAL}-post-rot" >/dev/null
+CUR_ENC_REV="$("$ETCDCTL" --endpoints="127.0.0.1:26201" get "sec/post-rot/large" -w json | python3 -c 'import json,sys; print(json.load(sys.stdin)["header"]["revision"])')"
+"$ETCDCTL" --endpoints="$ENC_EPS" compact "$CUR_ENC_REV" >/dev/null
+"$ETCDCTL" --endpoints="$ENC_EPS" defrag --cluster >/dev/null
+"$ETCDCTL" --endpoints="127.0.0.1:26201" snapshot save "$TMPDIR/enc-v2.ksdb" >/dev/null
+SNAP_STATUS_V2="$("$KVOXUTL" snapshot status "$TMPDIR/enc-v2.ksdb" --encryption-config "$ENC_CFG")"
+echo "    [KSDB v2 v2-key] $SNAP_STATUS_V2"
+[[ "$SNAP_STATUS_V2" == *"encrypted=true"* && "$SNAP_STATUS_V2" == *"key_id=key-2026-02"* ]]
+
+# 27d. Remove old key-2026-01 completely, restart all 3 nodes with ONLY key-2026-02 -> 100% recovery!
+stop_enc_cluster
+write_enc_yaml "k2" "$ENC_CFG"
+for id in 1 2 3; do start_enc_node "$id" "$ENC_CFG"; done
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" --endpoints="$ENC_EPS" endpoint health >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
+[[ "$("$ETCDCTL" --endpoints="$ENC_EPS" get sec/small/1 --print-value-only)" == "${SECRET_MARKER}-small-1" ]]
+[[ "$("$ETCDCTL" --endpoints="$ENC_EPS" get sec/large/5 --print-value-only)" == "${BIG_SECRET_VAL}-5" ]]
+[[ "$("$ETCDCTL" --endpoints="$ENC_EPS" get sec/post-rot/1 --print-value-only)" == "${SECRET_MARKER}-post-rot-1" ]]
+[[ "$("$ETCDCTL" --endpoints="$ENC_EPS" get sec/post-rot/large --print-value-only)" == "${BIG_SECRET_VAL}-post-rot" ]]
+echo "    [key rotation] 3-node cluster restarted with ONLY key-2026-02 (old key deleted); 100% pre- and post-rotation keys verified!"
+
+# 27e. Verify encrypted KSDB v2 restore fails closed without key and succeeds with key-2026-02!
+if "$KVOXUTL" snapshot restore "$TMPDIR/enc-v2.ksdb" --id 1 --data-dir "$TMPDIR/enc-restore-nokey" --peers "$ENC_PEERS" >/dev/null 2>&1; then
+  echo "FAIL: kvoxutl snapshot restore succeeded on encrypted KSDB v2 without --encryption-config!" >&2
+  exit 1
+fi
+"$KVOXUTL" snapshot restore "$TMPDIR/enc-v2.ksdb" --id 1 --data-dir "$TMPDIR/enc-restore-ok" --peers "$ENC_PEERS" --encryption-config "$ENC_CFG" >/dev/null
+
+# 27f. Adversarial fail-closed startup checks on node 3:
+#      (i) missing --encryption-config, (ii) wrong key (key-2026-01 only), (iii) 1-byte ciphertext tamper!
+stop_enc_cluster
+if "$KVOX" --id 3 --listen-peer-addr 127.0.0.1:26103 --listen-client-addr 127.0.0.1:26203 \
+    --data-dir "$TMPDIR/enc-node3" --peers "$ENC_PEERS" --wal-sync-mode full >/dev/null 2>&1; then
+  echo "FAIL: node 3 started without --encryption-config on encrypted data dir!" >&2
+  exit 1
+fi
+write_enc_yaml "k1" "$TMPDIR/enc-wrong.yaml"
+if "$KVOX" --id 3 --listen-peer-addr 127.0.0.1:26103 --listen-client-addr 127.0.0.1:26203 \
+    --data-dir "$TMPDIR/enc-node3" --peers "$ENC_PEERS" --wal-sync-mode full \
+    --encryption-config "$TMPDIR/enc-wrong.yaml" >/dev/null 2>&1; then
+  echo "FAIL: node 3 started with wrong key (key-2026-01) on key-2026-02 data dir!" >&2
+  exit 1
+fi
+python3 - "$TMPDIR/enc-node3/snap" <<'PY'
+import glob, os, sys
+snaps = sorted(glob.glob(os.path.join(sys.argv[1], "snap-*.bin")))
+assert snaps, "expected encrypted snapshot file in enc-node3/snap"
+p = snaps[-1]
+raw = bytearray(open(p, "rb").read())
+raw[len(raw) - 25] ^= 0x01
+open(p, "wb").write(raw)
+PY
+if "$KVOX" --id 3 --listen-peer-addr 127.0.0.1:26103 --listen-client-addr 127.0.0.1:26203 \
+    --data-dir "$TMPDIR/enc-node3" --peers "$ENC_PEERS" --wal-sync-mode full \
+    --encryption-config "$ENC_CFG" >/dev/null 2>&1; then
+  echo "FAIL: node 3 started after 1-byte ciphertext tamper in snapshot!" >&2
+  exit 1
+fi
+echo "    [fail-closed] missing config, wrong KeyID, and 1-byte ciphertext tamper all rejected startup fail-closed!"
+
+echo "28. SRE kvoxutl inspect/verify/defrag --cluster & JSONL security audit log rotation/redaction"
+# 28a. Offline kvoxutl inspect & verify on healthy encrypted node1 vs tampered node3 from §27
+INSPECT_JSON="$("$KVOXUTL" inspect --data-dir "$TMPDIR/enc-node1" --encryption-config "$ENC_CFG" --top 5 --prefix-depth 2 --json)"
+python3 - "$INSPECT_JSON" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])
+assert r["wal_crc_errors"] == 0, r
+assert r["cold_errors"] == 0, r
+assert "key-2026-02" in r["key_id_distribution"], r["key_id_distribution"]
+assert r["live_key_count"] is not None and r["live_key_count"] > 0, r
+assert len(r["top_prefixes"]) > 0, r
+print(f"    [kvoxutl inspect] rev={r['revision_min_compacted']}..={r['revision_current']} keys={r['live_key_count']} top_prefix={r['top_prefixes'][0]['prefix']} ({r['top_prefixes'][0]['total_bytes']}B)")
+PY
+
+"$KVOXUTL" verify --data-dir "$TMPDIR/enc-node1" --encryption-config "$ENC_CFG" >/dev/null
+if "$KVOXUTL" verify --data-dir "$TMPDIR/enc-node1" >/dev/null 2>&1; then
+  echo "FAIL: kvoxutl verify succeeded on encrypted data-dir without --encryption-config!" >&2
+  exit 1
+fi
+if "$KVOXUTL" verify --data-dir "$TMPDIR/enc-node3" --encryption-config "$ENC_CFG" >/dev/null 2>&1; then
+  echo "FAIL: kvoxutl verify succeeded on 1-byte tampered snapshot!" >&2
+  exit 1
+fi
+echo "    [kvoxutl verify] healthy encrypted node1 passed (exit 0); missing-key & tampered node3 rejected (non-zero)!"
+
+# 28b. 3-node cluster with --audit-log-path & --audit-log-max-mb 1 + Auth/RBAC + kvoxutl defrag --cluster
+AUD_PEERS="1=127.0.0.1:26301|127.0.0.1:26401,2=127.0.0.1:26302|127.0.0.1:26402,3=127.0.0.1:26303|127.0.0.1:26403"
+AUD_EPS="127.0.0.1:26401,127.0.0.1:26402,127.0.0.1:26403"
+AUD_PIDS=()
+ROOT_PW="SuperSecretRootPass!99"
+ALICE_PW="AliceSecretPass!88"
+
+start_aud_node() {
+  local id="$1"
+  local pport=$((26300 + id))
+  local cport=$((26400 + id))
+  "$KVOX" \
+    --id "$id" \
+    --listen-peer-addr "127.0.0.1:${pport}" \
+    --listen-client-addr "127.0.0.1:${cport}" \
+    --data-dir "$TMPDIR/aud-node${id}" \
+    --peers "$AUD_PEERS" \
+    --wal-sync-mode full \
+    --audit-log-path "$TMPDIR/audit-node${id}.jsonl" \
+    --audit-log-max-mb 1 \
+    >"$TMPDIR/aud-node${id}.log" 2>&1 &
+  AUD_PIDS[$id]=$!
+  PIDS+=("${AUD_PIDS[$id]}")
+}
+
+for id in 1 2 3; do start_aud_node "$id"; done
+for _ in $(seq 1 60); do
+  if "$ETCDCTL" --endpoints="$AUD_EPS" endpoint health >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
+
+# Populate multi-prefix keys + enable Auth/RBAC
+"$ETCDCTL" --endpoints="$AUD_EPS" put /registry/pods/default/p1 "pod-data-1" >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" put /registry/secrets/sys/s1 "secret-data-1" >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" user add root --new-user-password="$ROOT_PW" >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" role add root >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" user grant-role root root >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" user add alice --new-user-password="$ALICE_PW" >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" role add reader >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" role grant-permission reader read /registry/pods/ --prefix >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" user grant-role alice reader >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" auth enable >/dev/null
+
+# Trigger auth_login ok, auth_login denied, and rbac_denied
+"$ETCDCTL" --endpoints="$AUD_EPS" --user "root:$ROOT_PW" get /registry/pods/default/p1 >/dev/null
+"$ETCDCTL" --endpoints="$AUD_EPS" --user "root:WrongPassword123" get /registry/pods/default/p1 >/dev/null 2>&1 || true
+"$ETCDCTL" --endpoints="$AUD_EPS" --user "alice:$ALICE_PW" put /registry/secrets/sys/forbidden "nope" >/dev/null 2>&1 || true
+
+# Test kvoxutl defrag --cluster: strictly Followers first, Leader last!
+printf '%s\n' "$ROOT_PW" > "$TMPDIR/aud-root.pw"
+DEFRAG_JSON="$("$KVOXUTL" defrag --endpoints "$AUD_EPS" --cluster --user root --password-file "$TMPDIR/aud-root.pw" --json)"
+python3 - "$DEFRAG_JSON" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])
+res = r["results"]
+assert len(res) == 3, f"expected 3 defragmented members, got {res}"
+roles = [x["role"] for x in res]
+assert roles == ["follower", "follower", "leader"], f"expected Followers first, Leader last, got {roles}"
+print(f"    [kvoxutl defrag --cluster] verified safe ordering: {roles}")
+PY
+
+# Trigger MoveLeader + Snapshot audit events
+CUR_LEADER_EP="$("$ETCDCTL" --endpoints="$AUD_EPS" --user "root:$ROOT_PW" endpoint status -w json | python3 -c 'import json,sys; arr=json.load(sys.stdin); print([x["Endpoint"] for x in arr if x["Status"]["leader"]==x["Status"]["header"]["member_id"]][0])')"
+TARGET_FOLLOWER_HEX="$("$ETCDCTL" --endpoints="$AUD_EPS" --user "root:$ROOT_PW" endpoint status -w json | python3 -c 'import json,sys; arr=json.load(sys.stdin); print(format([x["Status"]["header"]["member_id"] for x in arr if x["Status"]["leader"]!=x["Status"]["header"]["member_id"]][0], "x"))')"
+"$ETCDCTL" --endpoints="$CUR_LEADER_EP" --user "root:$ROOT_PW" move-leader "$TARGET_FOLLOWER_HEX" >/dev/null
+"$ETCDCTL" --endpoints="127.0.0.1:26401" --user "root:$ROOT_PW" snapshot save "$TMPDIR/aud-snap.ksdb" >/dev/null
+
+# Verify fail-fast quorum protection: stop one follower and confirm kvoxutl defrag --cluster aborts immediately
+STOP_ID="$("$ETCDCTL" --endpoints="$AUD_EPS" --user "root:$ROOT_PW" endpoint status -w json | python3 -c 'import json,sys; arr=json.load(sys.stdin); ep=[x["Endpoint"] for x in arr if x["Status"]["leader"]!=x["Status"]["header"]["member_id"]][0]; print(int(ep.split(":")[-1]) - 26400)')"
+kill "${AUD_PIDS[$STOP_ID]}" 2>/dev/null || true
+wait "${AUD_PIDS[$STOP_ID]}" 2>/dev/null || true
+if "$KVOXUTL" defrag --endpoints "$AUD_EPS" --cluster --user root --password-file "$TMPDIR/aud-root.pw" >/dev/null 2>&1; then
+  echo "FAIL: kvoxutl defrag --cluster succeeded while a follower was down!" >&2
+  exit 1
+fi
+echo "    [kvoxutl defrag --cluster] fail-fast quorum guard aborted cleanly when follower was down!"
+
+# Verify real 1 MiB audit log size rotation by driving genuine unauthenticated HTTP/2 gRPC Range RPCs
+# against the live node (>1.2 MiB of real rbac_denied JSONL events -> rotates audit-node<id>.jsonl.1).
+LIVE_ID=$((STOP_ID == 1 ? 2 : 1))
+LIVE_PORT=$((26400 + LIVE_ID))
+python3 - "$LIVE_PORT" <<'PY'
+import socket, struct, sys
+
+port = int(sys.argv[1])
+def frame(ftype, flags, sid, payload):
+    n = len(payload)
+    return bytes([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff, ftype, flags]) + struct.pack(">I", sid & 0x7fffffff) + payload
+
+def enc_hdr(k, v):
+    kb, vb = k.encode(), v.encode()
+    return bytes([0x00, len(kb)]) + kb + bytes([len(vb)]) + vb
+
+hdrs = (
+    bytes([0x83, 0x86])
+    + enc_hdr(":path", "/etcdserverpb.KV/Range")
+    + enc_hdr(":authority", f"127.0.0.1:{port}")
+    + enc_hdr("content-type", "application/grpc")
+    + enc_hdr("te", "trailers")
+)
+# RangeRequest { key: "/registry/pods/default/p1" }
+key_b = b"/registry/pods/default/p1"
+msg = bytes([0x0a, len(key_b)]) + key_b
+grpc_body = struct.pack(">BI", 0, len(msg)) + msg
+
+# Send 10,000 genuine unauthenticated Range RPCs in small batches across 10 connections (1,000 RPCs/conn)
+# so audit writer flushes smoothly without overflowing the 4096-entry bounded channel.
+for _conn in range(10):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.settimeout(2.0)
+    s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(0x4, 0x0, 0, b"") + frame(0x4, 0x1, 0, b""))
+    for batch in range(10):
+        buf = bytearray()
+        for j in range(100):
+            sid = (batch * 100 + j) * 2 + 1
+            buf += frame(0x1, 0x4, sid, hdrs)
+            buf += frame(0x0, 0x1, sid, grpc_body)
+        s.sendall(buf)
+        # Drain server responses so flow control & audit writer pace naturally.
+        try:
+            s.recv(65536)
+        except socket.timeout:
+            pass
+    s.close()
+PY
+sleep 0.5
+
+# Shut down remaining audit nodes cleanly to flush all audit logs
+for id in 1 2 3; do
+  kill "${AUD_PIDS[$id]}" 2>/dev/null || true
+  wait "${AUD_PIDS[$id]}" 2>/dev/null || true
+done
+
+python3 - "$TMPDIR" "$LIVE_ID" "$ROOT_PW" "$ALICE_PW" <<'PY'
+import glob, json, os, sys
+tmpdir, live_id, root_pw, alice_pw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+files = sorted(glob.glob(os.path.join(tmpdir, "audit-node*.jsonl*")))
+assert files, "expected audit JSONL files"
+
+# Verify 1 MiB size rotation occurred on the hammered live node
+rot1 = os.path.join(tmpdir, f"audit-node{live_id}.jsonl.1")
+assert os.path.exists(rot1), f"expected rotated audit file {rot1}; files={files}"
+
+seen_events = set()
+seen_login_outcomes = set()
+total_lines = 0
+for p in files:
+    raw = open(p, "r", encoding="utf-8").read()
+    assert root_pw not in raw, f"SECRET LEAK: root password found in {p}"
+    assert alice_pw not in raw, f"SECRET LEAK: alice password found in {p}"
+    assert "WrongPassword123" not in raw, f"SECRET LEAK: attempted password found in {p}"
+    assert "kvox1:" not in raw, f"SECRET LEAK: bearer token found in {p}"
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        total_lines += 1
+        seen_events.add(obj["event"])
+        if obj["event"] == "auth_login":
+            seen_login_outcomes.add(obj["outcome"])
+
+required = {
+    "auth_login",
+    "rbac_denied",
+    "user_add",
+    "role_add",
+    "role_grant_permission",
+    "user_grant_role",
+    "auth_enable",
+    "defragment",
+    "move_leader",
+    "snapshot",
+}
+missing = required - seen_events
+assert not missing, f"missing expected audit events: {missing} (seen={seen_events})"
+assert {"ok", "denied"}.issubset(seen_login_outcomes), f"expected ok & denied logins, got {seen_login_outcomes}"
+print(f"    [audit log] {total_lines} valid JSONL events across {len(files)} files (rotated {os.path.basename(rot1)} OK), 0 secret/token leaks!")
+PY
+
 echo "=== ALL REAL etcdctl COMPATIBILITY TESTS PASSED 100%! ==="

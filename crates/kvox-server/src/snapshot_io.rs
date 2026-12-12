@@ -14,8 +14,9 @@ use kvox_consensus::{write_snapshot_envelope_v2_header, ClusterConfig, MemberInf
 use kvox_mvcc::{MvccConfig, MvccStore, RangeCmd};
 use kvox_proto::etcdserverpb;
 use kvox_storage::{
-    ColdBackend, ColdLogConfig, DiskColdLog, SnapshotKind, SnapshotStore, SyncMode, Wal, WalConfig,
-    WalHardState, WalRecord,
+    ChunkDecryptor, ChunkEncryptor, ColdBackend, ColdLogConfig, DiskColdLog, EncryptionProvider,
+    SnapshotKind, SnapshotStore, SyncMode, Wal, WalConfig, WalHardState, WalRecord, AEAD_NONCE_LEN,
+    AEAD_TAG_LEN, STREAM_CHUNK_MAX_PLAIN,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -37,11 +38,135 @@ impl Drop for TempFileCleanup {
 /// Offline snapshot container magic (`KSDB` = kvox snapshot database).
 pub const OFFLINE_SNAP_MAGIC: [u8; 4] = *b"KSDB";
 pub const OFFLINE_SNAP_VERSION: u32 = 1;
+pub const OFFLINE_SNAP_VERSION_V2: u32 = 2;
 pub const OFFLINE_SNAP_HEADER_LEN: usize = 64;
 /// `etcdctl snapshot save` verifies `hasChecksum(size) := (size % 512) == sha256.Size (32)`.
 pub const OFFLINE_SNAP_ALIGN: usize = 512;
 /// Streaming chunk size matching stock etcd's `snapshotSendBufferSize` (32 KiB).
 pub const OFFLINE_SNAP_STREAM_CHUNK: usize = 32 * 1024;
+pub(crate) const KSDB_AAD_DOMAIN: &[u8] = b"kvox-ksdb-v2";
+
+#[inline]
+pub(crate) fn ksdb_aad_ctx(raft_index: u64, raft_term: u64) -> [u8; 16] {
+    let mut ctx = [0u8; 16];
+    ctx[0..8].copy_from_slice(&raft_index.to_le_bytes());
+    ctx[8..16].copy_from_slice(&raft_term.to_le_bytes());
+    ctx
+}
+
+/// Streaming O(64 KiB) AES-256-GCM writer for `KSDB` v2 offline backups.
+pub struct KsdbEncryptWriter<W: Write> {
+    inner: W,
+    encryptor: ChunkEncryptor,
+    buf: Vec<u8>,
+    ct_buf: Vec<u8>,
+}
+
+impl<W: Write> KsdbEncryptWriter<W> {
+    pub fn new(mut inner: W, encryptor: ChunkEncryptor) -> std::io::Result<Self> {
+        let kid = encryptor.key_id().as_bytes();
+        inner.write_all(&[kid.len() as u8])?;
+        inner.write_all(kid)?;
+        inner.write_all(&encryptor.base_nonce())?;
+        Ok(Self {
+            inner,
+            encryptor,
+            buf: Vec::with_capacity(STREAM_CHUNK_MAX_PLAIN),
+            ct_buf: Vec::with_capacity(4 + STREAM_CHUNK_MAX_PLAIN + AEAD_TAG_LEN),
+        })
+    }
+
+    fn flush_chunk(&mut self, is_final: bool) -> std::io::Result<()> {
+        if !is_final && self.buf.is_empty() {
+            return Ok(());
+        }
+        self.ct_buf.clear();
+        self.ct_buf.extend_from_slice(&[0u8; 4]);
+        let ct_len = self
+            .encryptor
+            .encrypt_chunk(&self.buf, is_final, &mut self.ct_buf)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.ct_buf[0..4].copy_from_slice(&(ct_len as u32).to_le_bytes());
+        self.buf.clear();
+        self.inner.write_all(&self.ct_buf)
+    }
+
+    pub fn finish(mut self) -> std::io::Result<W> {
+        self.flush_chunk(true)?;
+        let count = self.encryptor.chunk_count();
+        self.inner.write_all(&count.to_le_bytes())?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for KsdbEncryptWriter<W> {
+    fn write(&mut self, mut src: &[u8]) -> std::io::Result<usize> {
+        let total = src.len();
+        while !src.is_empty() {
+            let space = STREAM_CHUNK_MAX_PLAIN.saturating_sub(self.buf.len());
+            if space == 0 {
+                self.flush_chunk(false)?;
+                continue;
+            }
+            let take = space.min(src.len());
+            self.buf.extend_from_slice(&src[..take]);
+            src = &src[take..];
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streaming O(64 KiB) AES-256-GCM reader for `KSDB` v2 offline backups.
+struct KsdbDecryptReader<R: Read> {
+    inner: R,
+    decryptor: ChunkDecryptor,
+    total_chunks: u64,
+    chunks_read: u64,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<R: Read> Read for KsdbDecryptReader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.buf.len() {
+                let avail = self.buf.len() - self.pos;
+                let n = avail.min(dst.len());
+                dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if self.chunks_read >= self.total_chunks {
+                return Ok(0);
+            }
+            let mut len_b = [0u8; 4];
+            self.inner.read_exact(&mut len_b)?;
+            let ct_len = u32::from_le_bytes(len_b) as usize;
+            if !(AEAD_TAG_LEN..=STREAM_CHUNK_MAX_PLAIN + AEAD_TAG_LEN).contains(&ct_len) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid KSDB v2 encrypted chunk length {ct_len}"),
+                ));
+            }
+            self.buf.resize(ct_len, 0);
+            self.inner.read_exact(&mut self.buf)?;
+            self.chunks_read += 1;
+            let is_final = self.chunks_read == self.total_chunks;
+            self.decryptor
+                .decrypt_chunk_in_place(&mut self.buf, is_final)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+            self.pos = 0;
+        }
+    }
+}
 
 /// Built in-memory offline snapshot ready to stream over `Maintenance.Snapshot`.
 #[derive(Debug, Clone)]
@@ -66,6 +191,8 @@ pub struct OfflineSnapshotInfo {
     pub payload_len: u64,
     pub total_size: u64,
     pub sha256_hex: String,
+    pub encrypted: bool,
+    pub key_id: Option<String>,
 }
 
 /// True end-to-end O(64 KiB) streaming offline snapshot exporter for `Maintenance.Snapshot`.
@@ -103,7 +230,18 @@ pub fn stream_offline_snapshot(
     let raft_index = node.applied_index();
     let raft_term = node.current_term();
 
-    // 1. Reserve 64-byte KSDB header and stream portable MVCS payload with 64 KiB buffer.
+    // 1. Reserve 64-byte KSDB header and stream portable MVCS payload (plaintext v1 or encrypted v2)
+    //    with a bounded 64 KiB buffer.
+    let aad_ctx = ksdb_aad_ctx(raft_index, raft_term);
+    let chunk_enc = node
+        .encryption
+        .as_deref()
+        .and_then(|enc| enc.new_chunk_encryptor(KSDB_AAD_DOMAIN, &aad_ctx));
+    let ksdb_version = if chunk_enc.is_some() {
+        OFFLINE_SNAP_VERSION_V2
+    } else {
+        OFFLINE_SNAP_VERSION
+    };
     let meta = {
         let mut bw = BufWriter::with_capacity(64 * 1024, &mut file);
         if let Err(e) = bw.write_all(&[0u8; OFFLINE_SNAP_HEADER_LEN]) {
@@ -112,13 +250,41 @@ pub fn stream_offline_snapshot(
             ))));
             return;
         }
-        let m = match node.mvcc.stream_portable_snapshot(&mut bw) {
-            Ok(m) => m,
-            Err(e) => {
+        let m = if let Some(enc) = chunk_enc {
+            let mut ew = match KsdbEncryptWriter::new(&mut bw, enc) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(Status::internal(format!(
+                        "encrypted snapshot header write failed: {e}"
+                    ))));
+                    return;
+                }
+            };
+            let m = match node.mvcc.stream_portable_snapshot(&mut ew) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(Status::internal(format!(
+                        "streaming encrypted snapshot capture failed: {e}"
+                    ))));
+                    return;
+                }
+            };
+            if let Err(e) = ew.finish() {
                 let _ = tx.blocking_send(Err(Status::internal(format!(
-                    "streaming snapshot capture failed: {e}"
+                    "encrypted snapshot finish failed: {e}"
                 ))));
                 return;
+            }
+            m
+        } else {
+            match node.mvcc.stream_portable_snapshot(&mut bw) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(Status::internal(format!(
+                        "streaming snapshot capture failed: {e}"
+                    ))));
+                    return;
+                }
             }
         };
         if let Err(e) = bw.flush() {
@@ -151,10 +317,10 @@ pub fn stream_offline_snapshot(
         }
     }
 
-    // 2. Patch the real 64-byte KSDB v1 header at offset 0.
+    // 2. Patch the real 64-byte KSDB header at offset 0.
     let mut hdr = BytesMut::with_capacity(OFFLINE_SNAP_HEADER_LEN);
     hdr.put_slice(&OFFLINE_SNAP_MAGIC);
-    hdr.put_u32_le(OFFLINE_SNAP_VERSION);
+    hdr.put_u32_le(ksdb_version);
     hdr.put_i64_le(meta.revision);
     hdr.put_i64_le(meta.compact_revision);
     hdr.put_u64_le(raft_index);
@@ -307,14 +473,21 @@ pub fn build_offline_snapshot_from_parts(
     }
 }
 
-/// Finalizes a streamed `KSDB` v1 snapshot file whose first [`OFFLINE_SNAP_HEADER_LEN`] bytes
-/// were reserved as zero placeholder and whose `MVCS` payload was streamed immediately after.
-///
-/// Appends 512-byte alignment padding, patches the real 64-byte `KSDB` v1 header at offset 0,
-/// computes the trailing 32-byte SHA-256 checksum in O(64 KiB) RAM, writes the trailer, and
-/// calls `sync_all()`.
+/// Finalizes a streamed `KSDB` v1 (or v2 encrypted) snapshot file whose first
+/// [`OFFLINE_SNAP_HEADER_LEN`] bytes were reserved as zero placeholder.
 pub fn finalize_ksdb_file(
     file: &mut File,
+    meta: kvox_mvcc::PortableSnapMeta,
+    raft_index: u64,
+    raft_term: u64,
+) -> Result<(), String> {
+    finalize_ksdb_file_with_version(file, OFFLINE_SNAP_VERSION, meta, raft_index, raft_term)
+}
+
+/// Finalizes a streamed `KSDB` snapshot file with explicit container version (`1` or `2`).
+pub fn finalize_ksdb_file_with_version(
+    file: &mut File,
+    version: u32,
     meta: kvox_mvcc::PortableSnapMeta,
     raft_index: u64,
     raft_term: u64,
@@ -334,7 +507,7 @@ pub fn finalize_ksdb_file(
 
     let mut hdr = BytesMut::with_capacity(OFFLINE_SNAP_HEADER_LEN);
     hdr.put_slice(&OFFLINE_SNAP_MAGIC);
-    hdr.put_u32_le(OFFLINE_SNAP_VERSION);
+    hdr.put_u32_le(version);
     hdr.put_i64_le(meta.revision);
     hdr.put_i64_le(meta.compact_revision);
     hdr.put_u64_le(raft_index);
@@ -469,13 +642,24 @@ pub fn parse_and_verify_offline_snapshot(
         payload_len,
         total_size: raw.len() as u64,
         sha256_hex: hex_encode(actual_sha.as_slice()),
+        encrypted: false,
+        key_id: None,
     };
     Ok((info, &body[OFFLINE_SNAP_HEADER_LEN..payload_end]))
 }
 
-/// Reads and verifies an offline snapshot file on disk in O(64 KiB) RAM
-/// (used by `kvoxutl snapshot status` and `restore_offline_snapshot`).
+/// Reads and verifies an offline snapshot file (`KSDB` v1 or v2) on disk in O(64 KiB) RAM.
+/// For `KSDB` v2 without `encryption`, verifies 512-byte alignment, SHA-256, and framing metadata.
 pub fn inspect_offline_snapshot(path: &Path) -> Result<OfflineSnapshotInfo, String> {
+    inspect_offline_snapshot_with_encryption(path, None)
+}
+
+/// Reads and verifies an offline snapshot file (`KSDB` v1 or v2) on disk in O(64 KiB) RAM.
+/// When `encryption` is provided for a `KSDB` v2 file, ALSO verifies every chunk's AES-256-GCM tag!
+pub fn inspect_offline_snapshot_with_encryption(
+    path: &Path,
+    encryption: Option<&EncryptionProvider>,
+) -> Result<OfflineSnapshotInfo, String> {
     let mut f = File::open(path)
         .map_err(|e| format!("failed to open snapshot '{}': {e}", path.display()))?;
     let total_size = f
@@ -507,9 +691,9 @@ pub fn inspect_offline_snapshot(path: &Path) -> Result<OfflineSnapshotInfo, Stri
         ));
     }
     let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-    if version != OFFLINE_SNAP_VERSION {
+    if version != OFFLINE_SNAP_VERSION && version != OFFLINE_SNAP_VERSION_V2 {
         return Err(format!(
-            "unsupported snapshot container version {version} (expected {OFFLINE_SNAP_VERSION})"
+            "unsupported snapshot container version {version} (expected {OFFLINE_SNAP_VERSION} or {OFFLINE_SNAP_VERSION_V2})"
         ));
     }
     let revision = i64::from_le_bytes(hdr[8..16].try_into().unwrap_or([0; 8]));
@@ -563,6 +747,40 @@ pub fn inspect_offline_snapshot(path: &Path) -> Result<OfflineSnapshotInfo, Stri
         ));
     }
 
+    let encrypted = version == OFFLINE_SNAP_VERSION_V2;
+    let mut key_id: Option<String> = None;
+    if encrypted {
+        let (kid, base_nonce, data_offset, total_chunks) =
+            parse_ksdb_v2_envelope_header(&mut f, payload_len)?;
+        if let Some(enc) = encryption {
+            // Stream-verify every single encrypted chunk's AEAD tag!
+            f.seek(SeekFrom::Start(data_offset))
+                .map_err(|e| format!("failed to seek KSDB v2 chunks: {e}"))?;
+            let aad_ctx = ksdb_aad_ctx(raft_index, raft_term);
+            let dec = enc
+                .new_chunk_decryptor(KSDB_AAD_DOMAIN, &aad_ctx, &kid, base_nonce)
+                .map_err(|e| format!("KSDB v2 decryption key error: {e}"))?;
+            let mut reader = KsdbDecryptReader {
+                inner: BufReader::with_capacity(64 * 1024, &mut f),
+                decryptor: dec,
+                total_chunks,
+                chunks_read: 0,
+                buf: Vec::with_capacity(STREAM_CHUNK_MAX_PLAIN + AEAD_TAG_LEN),
+                pos: 0,
+            };
+            let mut drain = [0u8; 64 * 1024];
+            loop {
+                let n = reader
+                    .read(&mut drain)
+                    .map_err(|e| format!("KSDB v2 AEAD verification failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        key_id = Some(kid);
+    }
+
     Ok(OfflineSnapshotInfo {
         version,
         revision,
@@ -574,13 +792,55 @@ pub fn inspect_offline_snapshot(path: &Path) -> Result<OfflineSnapshotInfo, Stri
         payload_len,
         total_size,
         sha256_hex: hex_encode(actual_sha.as_slice()),
+        encrypted,
+        key_id,
     })
 }
 
+fn parse_ksdb_v2_envelope_header(
+    f: &mut File,
+    payload_len: u64,
+) -> Result<(String, [u8; AEAD_NONCE_LEN], u64, u64), String> {
+    if payload_len < (1 + 1 + AEAD_NONCE_LEN + 8) as u64 {
+        return Err("KSDB v2 payload too short for encryption header".into());
+    }
+    f.seek(SeekFrom::Start(OFFLINE_SNAP_HEADER_LEN as u64))
+        .map_err(|e| format!("failed to seek KSDB v2 header: {e}"))?;
+    let mut klen_b = [0u8; 1];
+    f.read_exact(&mut klen_b)
+        .map_err(|e| format!("failed to read KSDB v2 key_id_len: {e}"))?;
+    let klen = klen_b[0] as usize;
+    if klen == 0 || klen > 64 {
+        return Err(format!("invalid KSDB v2 key_id length {klen}"));
+    }
+    let min_payload = (1 + klen + AEAD_NONCE_LEN + 8) as u64;
+    if payload_len < min_payload {
+        return Err("KSDB v2 payload truncated inside encryption header".into());
+    }
+    let mut kid_bytes = vec![0u8; klen];
+    f.read_exact(&mut kid_bytes)
+        .map_err(|e| format!("failed to read KSDB v2 key_id: {e}"))?;
+    let key_id = String::from_utf8(kid_bytes)
+        .map_err(|_| "non-UTF-8 key_id in KSDB v2 header".to_string())?;
+    let mut base_nonce = [0u8; AEAD_NONCE_LEN];
+    f.read_exact(&mut base_nonce)
+        .map_err(|e| format!("failed to read KSDB v2 base_nonce: {e}"))?;
+    let data_offset = OFFLINE_SNAP_HEADER_LEN as u64 + 1 + klen as u64 + AEAD_NONCE_LEN as u64;
+    let count_offset = OFFLINE_SNAP_HEADER_LEN as u64 + payload_len - 8;
+    f.seek(SeekFrom::Start(count_offset))
+        .map_err(|e| format!("failed to seek KSDB v2 chunk_count: {e}"))?;
+    let mut count_b = [0u8; 8];
+    f.read_exact(&mut count_b)
+        .map_err(|e| format!("failed to read KSDB v2 chunk_count: {e}"))?;
+    let total_chunks = u64::from_le_bytes(count_b);
+    if total_chunks == 0 {
+        return Err("KSDB v2 chunk_count cannot be 0".into());
+    }
+    Ok((key_id, base_nonce, data_offset, total_chunks))
+}
+
 /// Restores a verified offline snapshot into a fresh node `data_dir` initialized for a
-/// brand-new Raft cluster topology (`wal/`, `snap/`, `cold/`) in O(64 KiB) streaming RAM,
-/// preserving all KV entries, uncompacted history, leases, alarms, Auth/RBAC, and exact
-/// `revision` / `compact_revision`.
+/// brand-new Raft cluster topology (`wal/`, `snap/`, `cold/`) in O(64 KiB) streaming RAM.
 #[allow(clippy::too_many_arguments)]
 pub fn restore_offline_snapshot(
     snap_path: &Path,
@@ -591,6 +851,26 @@ pub fn restore_offline_snapshot(
     peer_tls: bool,
     client_tls: bool,
     sync_mode: SyncMode,
+) -> Result<OfflineSnapshotInfo, String> {
+    restore_offline_snapshot_with_encryption(
+        snap_path, data_dir, node_id, name, peers, peer_tls, client_tls, sync_mode, None,
+    )
+}
+
+/// Restores a verified offline snapshot (`KSDB` v1 or encrypted `KSDB` v2) into a fresh
+/// `data_dir` in O(64 KiB) streaming RAM, encrypting the restored `wal/`, `cold/`, and `snap/`
+/// under `encryption`'s active key when configured.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_offline_snapshot_with_encryption(
+    snap_path: &Path,
+    data_dir: &Path,
+    node_id: u64,
+    name: String,
+    peers: &[PeerSpec],
+    peer_tls: bool,
+    client_tls: bool,
+    sync_mode: SyncMode,
+    encryption: Option<Arc<EncryptionProvider>>,
 ) -> Result<OfflineSnapshotInfo, String> {
     if peers.is_empty() {
         return Err("at least one peer must be specified in --peers".to_string());
@@ -614,7 +894,22 @@ pub fn restore_offline_snapshot(
     }
 
     // 0. Stream-verify integrity & extract metadata in O(64 KiB) RAM.
-    let info = inspect_offline_snapshot(snap_path)?;
+    let info = inspect_offline_snapshot_with_encryption(snap_path, encryption.as_deref())?;
+    if info.encrypted && encryption.is_none() {
+        return Err(format!(
+            "encrypted KSDB v2 snapshot (key_id={:?}) requires --encryption-config to restore",
+            info.key_id
+        ));
+    }
+    if !info.encrypted {
+        if let Some(ref enc) = encryption {
+            if !enc.allows_plaintext() {
+                return Err(
+                    "unencrypted KSDB v1 snapshot rejected because encryption config has no 'identity' provider".into(),
+                );
+            }
+        }
+    }
 
     let p_scheme = if peer_tls { "https" } else { "http" };
     let c_scheme = if client_tls { "https" } else { "http" };
@@ -643,25 +938,51 @@ pub fn restore_offline_snapshot(
     let cold_dir = data_dir.join("cold");
 
     // 1. Stream-restore portable MVCC payload directly from file into fresh DiskColdLog + MvccStore.
-    let cold_cfg = ColdLogConfig::new(cold_dir, sync_mode);
+    let mut cold_cfg = ColdLogConfig::new(cold_dir, sync_mode);
+    cold_cfg.encryption = encryption.clone();
     let cold_log = Arc::new(
         DiskColdLog::open(cold_cfg).map_err(|e| format!("failed to initialize cold log: {e}"))?,
     );
     let mvcc = MvccStore::with_cold_backend(cold_log.clone(), MvccConfig::default());
     let mut snap_file = File::open(snap_path)
         .map_err(|e| format!("failed to reopen snapshot '{}': {e}", snap_path.display()))?;
-    snap_file
-        .seek(SeekFrom::Start(OFFLINE_SNAP_HEADER_LEN as u64))
-        .map_err(|e| format!("failed to seek snapshot payload: {e}"))?;
-    let mut reader = BufReader::with_capacity(64 * 1024, snap_file.take(info.payload_len));
-    mvcc.restore_snapshot_reader(&mut reader)
-        .map_err(|e| format!("failed to restore MVCC state from snapshot: {e}"))?;
+    if info.encrypted {
+        let Some(ref enc) = encryption else {
+            return Err("encryption provider missing for KSDB v2 restore".into());
+        };
+        let (kid, base_nonce, data_offset, total_chunks) =
+            parse_ksdb_v2_envelope_header(&mut snap_file, info.payload_len)?;
+        snap_file
+            .seek(SeekFrom::Start(data_offset))
+            .map_err(|e| format!("failed to seek KSDB v2 chunks: {e}"))?;
+        let aad_ctx = ksdb_aad_ctx(info.raft_index, info.raft_term);
+        let dec = enc
+            .new_chunk_decryptor(KSDB_AAD_DOMAIN, &aad_ctx, &kid, base_nonce)
+            .map_err(|e| format!("KSDB v2 decryption error: {e}"))?;
+        let mut reader = KsdbDecryptReader {
+            inner: BufReader::with_capacity(64 * 1024, snap_file),
+            decryptor: dec,
+            total_chunks,
+            chunks_read: 0,
+            buf: Vec::with_capacity(STREAM_CHUNK_MAX_PLAIN + AEAD_TAG_LEN),
+            pos: 0,
+        };
+        mvcc.restore_snapshot_reader(&mut reader)
+            .map_err(|e| format!("failed to restore MVCC state from encrypted snapshot: {e}"))?;
+    } else {
+        snap_file
+            .seek(SeekFrom::Start(OFFLINE_SNAP_HEADER_LEN as u64))
+            .map_err(|e| format!("failed to seek snapshot payload: {e}"))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, snap_file.take(info.payload_len));
+        mvcc.restore_snapshot_reader(&mut reader)
+            .map_err(|e| format!("failed to restore MVCC state from snapshot: {e}"))?;
+    }
     cold_log
         .sync()
         .map_err(|e| format!("failed to sync restored cold log: {e}"))?;
 
-    // 2. Stream-persist local V3 full snapshot (`MVC3`) at (last_index = 1, last_term = 1).
-    let snap_store = SnapshotStore::open(snap_dir, sync_mode)
+    // 2. Stream-persist local full snapshot (`MVC3`, V3 plaintext or V4 encrypted) at (1, 1).
+    let snap_store = SnapshotStore::open_with_encryption(snap_dir, sync_mode, encryption.clone())
         .map_err(|e| format!("failed to open snapshot store: {e}"))?;
     snap_store
         .save_streaming_paced(SnapshotKind::Full, 0, 1, 1, 0, None, |w| {
@@ -675,7 +996,8 @@ pub fn restore_offline_snapshot(
         .map_err(|e| format!("failed to persist restored local snapshot: {e}"))?;
 
     // 3. Initialize WAL with HardState(term=1) and committed ClusterConfig at index 1.
-    let wal_cfg = WalConfig::new(wal_dir, sync_mode);
+    let mut wal_cfg = WalConfig::new(wal_dir, sync_mode);
+    wal_cfg.encryption = encryption;
     let (mut wal, _rec) =
         Wal::open(wal_cfg).map_err(|e| format!("failed to open restored WAL: {e}"))?;
     wal.append_batch(&[
@@ -691,6 +1013,64 @@ pub fn restore_offline_snapshot(
     .map_err(|e| format!("failed to persist restored WAL metadata: {e}"))?;
 
     Ok(info)
+}
+
+/// Streams an `MvccStore` into a `KSDB` v1 (plaintext) or `KSDB` v2 (AES-256-GCM encrypted)
+/// offline backup file in O(64 KiB) RAM.
+pub fn export_mvcc_to_ksdb_file(
+    mvcc: &MvccStore,
+    out_path: &Path,
+    raft_index: u64,
+    raft_term: u64,
+    encryption: Option<&EncryptionProvider>,
+) -> Result<OfflineSnapshotInfo, String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create snapshot dir '{}': {e}", parent.display())
+            })?;
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(out_path)
+        .map_err(|e| format!("failed to create snapshot '{}': {e}", out_path.display()))?;
+
+    let aad_ctx = ksdb_aad_ctx(raft_index, raft_term);
+    let chunk_enc = encryption.and_then(|enc| enc.new_chunk_encryptor(KSDB_AAD_DOMAIN, &aad_ctx));
+    let version = if chunk_enc.is_some() {
+        OFFLINE_SNAP_VERSION_V2
+    } else {
+        OFFLINE_SNAP_VERSION
+    };
+
+    let meta = {
+        let mut bw = BufWriter::with_capacity(64 * 1024, &mut file);
+        bw.write_all(&[0u8; OFFLINE_SNAP_HEADER_LEN])
+            .map_err(|e| format!("snapshot header reserve failed: {e}"))?;
+        let m = if let Some(enc) = chunk_enc {
+            let mut ew = KsdbEncryptWriter::new(&mut bw, enc)
+                .map_err(|e| format!("KSDB v2 header write failed: {e}"))?;
+            let m = mvcc
+                .stream_portable_snapshot(&mut ew)
+                .map_err(|e| format!("streaming encrypted snapshot failed: {e}"))?;
+            ew.finish()
+                .map_err(|e| format!("KSDB v2 finish failed: {e}"))?;
+            m
+        } else {
+            mvcc.stream_portable_snapshot(&mut bw)
+                .map_err(|e| format!("streaming snapshot failed: {e}"))?
+        };
+        bw.flush()
+            .map_err(|e| format!("snapshot flush failed: {e}"))?;
+        m
+    };
+
+    finalize_ksdb_file_with_version(&mut file, version, meta, raft_index, raft_term)?;
+    inspect_offline_snapshot_with_encryption(out_path, encryption)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -853,5 +1233,112 @@ mod tests {
             .range(&mk_range(b"k/00", 2))
             .expect("range hist");
         assert_eq!(hist.kvs[0].value.as_ref(), b"val-00");
+    }
+
+    #[test]
+    fn test_encrypted_ksdb_v2_zero_plaintext_restore_and_tamper_rejection() {
+        use kvox_storage::{EncryptionConfig, EncryptionKeySpec, EncryptionProvider};
+
+        let store = MvccStore::new();
+        let secret = b"TOP_SECRET_KSDB_V2_BACKUP_TOKEN_999888";
+        store
+            .apply(&StateMachineCommand::Put(PutCmd {
+                key: Bytes::from_static(b"secrets/prod/db-pass"),
+                value: Bytes::from_static(secret),
+                lease: 0,
+                prev_kv: false,
+                ignore_value: false,
+                ignore_lease: false,
+            }))
+            .expect("apply secret");
+
+        let k1 = EncryptionKeySpec {
+            name: "backup-k1".into(),
+            secret: [0x77u8; 32],
+        };
+        let prov = EncryptionProvider::from_config(
+            &EncryptionConfig::from_aesgcm_keys(vec![k1], false).expect("cfg"),
+        )
+        .expect("prov");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ksdb_path = tmp.path().join("encrypted.ksdb");
+        let info = export_mvcc_to_ksdb_file(&store, &ksdb_path, 7, 2, Some(&prov)).expect("export");
+        assert_eq!(info.version, OFFLINE_SNAP_VERSION_V2);
+        assert!(info.encrypted);
+        assert_eq!(info.key_id.as_deref(), Some("backup-k1"));
+        assert_eq!(info.total_size % 512, 32);
+
+        // Zero plaintext secret bytes in `.ksdb`!
+        let raw = fs::read(&ksdb_path).expect("read ksdb");
+        assert!(
+            !raw.windows(secret.len()).any(|w| w == secret),
+            "plaintext secret MUST NOT appear in encrypted .ksdb backup!"
+        );
+
+        let peers = vec![PeerSpec {
+            id: 1,
+            name: "n1".into(),
+            peer_addr: "127.0.0.1:2480".parse::<SocketAddr>().expect("addr").into(),
+            client_addr: "127.0.0.1:2479".parse::<SocketAddr>().expect("addr").into(),
+        }];
+
+        // Restoring WITHOUT encryption config MUST fail closed!
+        let bad_dir = tmp.path().join("restore-no-key");
+        assert!(restore_offline_snapshot_with_encryption(
+            &ksdb_path,
+            &bad_dir,
+            1,
+            "n1".into(),
+            &peers,
+            false,
+            false,
+            SyncMode::None,
+            None,
+        )
+        .is_err());
+
+        // Restoring WITH matching encryption config succeeds and writes encrypted wal/cold/snap!
+        let ok_dir = tmp.path().join("restore-ok");
+        restore_offline_snapshot_with_encryption(
+            &ksdb_path,
+            &ok_dir,
+            1,
+            "n1".into(),
+            &peers,
+            false,
+            false,
+            SyncMode::None,
+            Some(Arc::clone(&prov)),
+        )
+        .expect("restore encrypted ksdb");
+
+        // Verify restored cold/snap/wal files contain ZERO plaintext secret bytes!
+        for sub in ["wal", "cold", "snap"] {
+            for entry in fs::read_dir(ok_dir.join(sub)).expect("readdir") {
+                let p = entry.expect("entry").path();
+                if p.is_file() {
+                    let b = fs::read(&p).expect("read");
+                    assert!(
+                        !b.windows(secret.len()).any(|w| w == secret),
+                        "plaintext secret leaked into restored {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+
+        // Tamper 1 byte in KSDB v2 ciphertext AND recompute trailing SHA-256 -> AEAD MUST fail!
+        let mut tampered = raw;
+        tampered[120] ^= 0x01;
+        let body_len = tampered.len() - 32;
+        let new_sha = Sha256::digest(&tampered[..body_len]);
+        tampered[body_len..].copy_from_slice(new_sha.as_slice());
+        let tampered_path = tmp.path().join("tampered.ksdb");
+        fs::write(&tampered_path, &tampered).expect("write tampered");
+        assert!(
+            inspect_offline_snapshot_with_encryption(&tampered_path, Some(&prov)).is_err(),
+            "1-byte ciphertext tamper in KSDB v2 with recomputed SHA-256 MUST fail AEAD"
+        );
     }
 }

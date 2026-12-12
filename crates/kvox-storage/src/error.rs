@@ -11,6 +11,9 @@ pub enum StorageError {
     #[error("invalid snapshot format: {0}")]
     InvalidSnapshot(String),
 
+    #[error("encryption-at-rest error: {0}")]
+    Encryption(String),
+
     #[error("wal writer thread shut down")]
     Closed,
 }

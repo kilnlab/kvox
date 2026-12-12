@@ -90,8 +90,16 @@ async fn test_p0_wal_persist_failure_poisons_node_fail_closed() {
     }
     assert!(node.is_leader());
 
-    // Make WAL directory read-only so WAL rotation fails with real EACCES!
+    // Block WAL rotation even when tests run as root (CAP_DAC_OVERRIDE ignores chmod 0555):
+    // placing directories at upcoming segment paths forces EISDIR on both rename() and open(),
+    // paired with chmod 0555 for non-root EACCES coverage.
     let wal_dir = dir.path().join("wal");
+    for seg_id in 2..=6u64 {
+        let blocker = wal_dir.join(format!("{seg_id:020}.wal"));
+        if !blocker.exists() {
+            fs::create_dir(&blocker).expect("create WAL blocker dir");
+        }
+    }
     fs::set_permissions(&wal_dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
 
     let mut saw_err = false;

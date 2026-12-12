@@ -8,9 +8,9 @@
 
 <br />
 
-**A high-performance, OOM-proof distributed MVCC key-value store in Rust — wire- and config-compatible with etcd v3.**
+**A high-performance, OOM-proof, encryption-at-rest distributed MVCC key-value store in Rust — wire- and config-compatible with etcd v3.**
 
-Engineered for Kubernetes control planes and critical coordination under strict non-volatile WAL durability, verified against `h2spec --strict` (**146/146**), `etcdctl v3.7.4`, `kube-apiserver v1.37.0`, and **1,820 deterministic chaos seeds**.
+Engineered for Linux & Kubernetes production control planes under strict non-volatile WAL durability, verified against `h2spec --strict` (**147/147** Linux), `etcdctl v3.7.4` (28-section suite), `kube-apiserver v1.37.0` (in CI & real Linux), **6,000,000 parser fuzz inputs**, real Linux cgroup v2 `MemoryMax=256M` (`oom_kill=0`), and **1,920 deterministic chaos seeds**.
 
 <p>
   <a href="https://github.com/kilnlab/kvox/actions/workflows/ci.yml"><img src="https://github.com/kilnlab/kvox/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -35,20 +35,21 @@ Engineered for Kubernetes control planes and critical coordination under strict 
 
 ---
 
-| **498k – 1.57M QPS** | **15.4× – 39.7×** | **3.81× – 4.23×** | **2.28×** | **1,820 Seeds** |
+| **1.17M – 1.57M QPS** | **17.6× – 44.4×** | **4.49× – 5.02×** | **≤ 0.63%** | **1,920 Seeds · 6M Fuzz** |
 | :---: | :---: | :---: | :---: | :---: |
-| Linearizable `Range`<br>*(Safe `ReadIndex` Leader / 3-Node)* | Full mTLS `Range`<br>*(`ReadIndex` / Opt-in `LeaseRead` vs. `etcd`)* | Durable `Put c=512`<br>*(49.5k–54.9k QPS, p99 19.8 ms)* | Real `kube-apiserver`<br>*`CREATE` QPS (2.6× lower p99)* | Chaos DST Verified<br>*(0 violations, `h2spec` 146/146)* |
+| 3-Node Follower `ReadIndex`<br>*(Linux 4C / macOS 8C, Safe Raft §6.4)* | Linux Full mTLS `Range`<br>*(`ReadIndex` / Opt-in `LeaseRead` vs. `etcd`)* | Linux Durable `Put`<br>*(91.1k c=256 / 115.2k c=512, `fdatasync`)* | AES-256-GCM at Rest<br>*(0% `Range` loss · 0 plaintext on disk)* | Chaos DST & 6-Parser Fuzz<br>*(0 violations · `h2spec` 147/147)* |
 
 ---
 
 ## Highlights
 
-- **Zero-mutex `h2spec 146/146` HTTP/2 engine with strict durability & horizontal Raft §6.4 reads** — Powered by an `h2spec --strict` **146/146**-certified zero-mutex HTTP/2 + RFC 7541 dynamic HPACK engine (`h2core/` + `hpack.rs`, enforced in CI via `make h2spec`) with strict Raft §6.4 Batched `ReadIndex` enabled by default (`--lease-read=false`): delivers **8.80×–15.4×** faster single-leader linearizable `Range` (**498.3k–676.3k** plain / **418.3k–446.0k** Full-mTLS; **1.55M–1.57M QPS** horizontally scaled across all 3 nodes via local Follower `ReadIndex`, including Auth/RBAC-enabled clusters; **1.27M** plain / **1.08M** Full-mTLS with opt-in `--lease-read=true`), **3.70×–4.23×** faster durable `Put` (**27.2k** `c=256` / **49.5k–54.9k** `c=512`; **171.2k / 177.3k** pure CPU ceiling on `--wal-sync-mode=fsync`), **12.7×–14.0×** faster Mixed 80R/20W, **4.27×** faster Watch fan-out, and **3.07×** lower idle RSS than stock Go `etcd v3.7.4` under identical `F_FULLFSYNC` + CRC32C WAL guarantees.
-- **Zero-config OOM and disk-full immunity** — Auto-detects Linux cgroup v2/v1 or host RAM (62% safe budget), enforces streaming per-frame `InFlightByteLimiter` (`ByteLimitedIncomingBody`), spills values and cold 16 KiB `PagedIndex` SST blocks to disk, monitors `statvfs` free space with an incompressible emergency defrag reserve, and fails closed with self-healing `NOSPACE` instead of crashing via the OOM Killer.
-- **Zero-drop Watch fan-out & Kubernetes control-plane parity** — `PrefixRadixTrie` + AVL `IntervalTree` (`O(|k| + log W + M)`) with etcd-aligned `synced`/`unsynced` lossless replay, `WithRequireLeader` (`hasleader: true`) partition cancellation, `grpc.health.v1.Health`, `v3lockpb.Lock`, `v3electionpb.Election`, `LeaseCheckpoint`, `--strict-reconfig-check`, and standard `etcd_*` / `grpc_server_*` Prometheus metrics.
-- **Zero-error rolling hot upgrades and 1:1 `etcd` drop-in** — Automatic `SIGTERM` `MoveLeader` handoff, HTTP/2 `GOAWAY` draining, Peer Wire v2 (`KVPX`) capability handshake, leader-driven auto-compaction, DNS-preserving Peer/Client discovery with dynamic Pod IP re-resolution, fail-closed standard YAML (`serde_norway`), `ETCD_*` env vars, multi-URL `--listen-*-urls`, and distroless-compatible Helm Chart.
-- **Opt-in WAN acceleration (`--enable-curp` & `kvox proxy`)** — Explicit opt-in self-healing concurrent CURP 1-RTT fast path with strict superquorum recovery (`>= floor(f/2) + 1`) and `WaitSynced` fallback (**2.04×–2.17× QPS**, **99.75%–100%** fast-path hit rate, **-51% to -54% avg latency** at 40 ms WAN RTT).
-- **Pure-Rust mTLS, DNS SAN verification, hot cert reload, and full RBAC** — Built on `rustls` + `ring` (zero OpenSSL) with separate Client/Peer CAs, DNS SAN (`ServerName::DnsName`) verification, non-blocking zero-TOCTOU `SIGHUP`/SHA-256 hot rotation, constant-time `spawn_blocking` PBKDF2 authentication, X.509 `CommonName` RBAC, and fail-closed RBAC coverage across KV/Watch/Lease/Maintenance/CURP.
+- **Zero-mutex `h2spec 147/147` HTTP/2 engine with strict durability & horizontal Raft §6.4 reads** — Powered by an `h2spec --strict`-certified (**147/147** Linux / **146/146** macOS) zero-mutex HTTP/2 + RFC 7541 dynamic HPACK engine (`h2core/` + `hpack.rs`, enforced in CI via `make h2spec`) with strict Raft §6.4 Batched `ReadIndex` enabled by default (`--lease-read=false`): on real Linux 6.6 XFS (4C AMD EPYC, true `fdatasync`), delivers **8.30×** faster single-leader linearizable `Range` (**314.8k** plain / **274.8k** Full-mTLS [**17.58×**]; **1.17M QPS** horizontally scaled across all 3 nodes via local Follower `ReadIndex` [**23.5×** `etcd`], and **809.6k / 694.3k QPS** with opt-in `--lease-read=true`), **4.49×–5.02×** faster durable `Put` (**91.1k** `c=256` / **115.2k** `c=512`), **4.63×–8.03×** faster Mixed 80R/20W, and **-53.4% lower** post-load 3-node RSS (`138.4` vs `297.1 MB`) than stock Go `etcd v3.7.4`.
+- **Pure-Rust AES-256-GCM Encryption-at-Rest & online key rotation (`--encryption-config`)** — Optional Kubernetes `EncryptionConfiguration`-compatible envelope encryption (`ring::aead::AES_256_GCM`, zero `unsafe`, zero OpenSSL) covering WAL (`.wal`), ColdLog (`.vlog`), Snapshots (`MVC4`/`MVD2`), and `KSDB` v2 offline backups with `SIGHUP` hot key rotation, fail-closed tamper/wrong-key startup refusal, **0 plaintext occurrences** on disk, **`≤ 0.63%`** durable `Put c=256` overhead on Linux (`95.0k` vs `95.4k` QPS), and **0% `Range` read degradation**.
+- **SRE offline diagnostics, quorum-safe cluster defrag & JSONL security audit logging** — Ships `kvoxutl inspect` (offline read-only revision/CRC/KeyID/Top-N prefix analyzer), `kvoxutl verify` (full-disk CRC32C/AEAD/snapshot-chain verifier), `kvoxutl defrag --cluster` (Followers first, Leader last, fail-fast quorum guard), and optional non-blocking size-rotated JSONL security audit logs (`--audit-log-path`, `--audit-log-max-mb`) with strict zero-secret/zero-token redaction.
+- **Zero-config OOM immunity verified under real Linux cgroup v2 (`MemoryMax=256M` & `96M`)** — Auto-detects Linux cgroup v2/v1 or host RAM (62% safe budget), enforces streaming per-frame `InFlightByteLimiter`, spills cold values and 16 KiB `PagedIndex` SST blocks to disk, monitors `statvfs` free space with an incompressible emergency defrag reserve, and survives hard no-swap Linux cgroup ceilings with **`oom_kill == 0`** and 100% self-healing recovery.
+- **Zero-drop Watch fan-out, `kvox proxy` Watch Coalescing & Kubernetes control-plane parity** — `PrefixRadixTrie` + AVL `IntervalTree` (`O(|k| + log W + M)`) with lossless `synced`/`unsynced` replay, plus RBAC-isolated **`kvox proxy` Watch Coalescing** compressing **1,000 downstream watchers → `1` backend watcher** (**1,000×** fan-out reduction with `last_rev + 1` failover resume), `WithRequireLeader`, `grpc.health.v1.Health`, `v3lockpb.Lock`, `v3electionpb.Election`, and `etcd_*`/`grpc_server_*` Prometheus metrics — verified continuously against real `kube-apiserver v1.37.0` in GitHub Actions CI.
+- **Zero-error rolling hot upgrades, 1:1 `etcd` drop-in & opt-in WAN CURP 1-RTT** — Automatic `SIGTERM` `MoveLeader` + gRFC A9 2-phase `GOAWAY` draining, Peer Wire v2 (`KVPX`), leader-driven auto-compaction, `ETCD_*` env / `--config-file` YAML drop-in, Helm Chart `0.7.0` (mTLS, encryption, audit log, `backupCronJob`), and opt-in `kvox proxy` CURP 1-RTT (**2.36×–2.40× QPS**, **100%** fast path, **-58% latency** at 40 ms WAN RTT).
+- **Pure-Rust mTLS, DNS SAN verification, hot cert reload, full RBAC & 6M-input parser fuzzing** — Built on `rustls` + `ring` (zero OpenSSL) with separate Client/Peer CAs, DNS SAN verification, `SIGHUP`/SHA-256 hot rotation, constant-time PBKDF2 + X.509 `CommonName` RBAC, and all 6 untrusted-input parsers verified across **6,000,000** fuzz inputs (`0` panics/OOM/overflows).
 
 ---
 
@@ -66,29 +67,25 @@ Engineered for Kubernetes control planes and critical coordination under strict 
   </picture>
 </p>
 
-### Unified Cross-Scenario Summary (Production-Hardened Defaults)
+### Unified Cross-Scenario Summary (v0.7.0 Real Linux 6.6 XFS & macOS M1)
 
 > [!NOTE]
-> **Safe Defaults First**: All default headline rows below use **`h2spec --strict` 146/146**-certified `h2core` + `hyper`/`tonic`, `--wal-sync-mode=full` (`F_FULLFSYNC`), and safe-default `--lease-read=false` (strict Raft §6.4 Batched `ReadIndex` with zero clock assumptions). Opt-in `--lease-read=true` (requires bounded NTP/chrony drift `< 5%` and no unbounded VM pauses) and opt-in `--enable-curp` are clearly labeled.
+> **Safe Defaults First**: All default headline rows below use **`h2spec --strict` 147/147** (Linux) / **146/146** (macOS)-certified `h2core`, `--wal-sync-mode=full` (true Linux `fdatasync` / Darwin `F_FULLFSYNC`), and safe-default `--lease-read=false` (strict Raft §6.4 Batched `ReadIndex` with zero clock assumptions). Opt-in `--lease-read=true` and `--enable-curp` are clearly labeled.
 
-| Workload | Environment & Durability | Baseline (`etcd v3.7.4`) | **`kvox` (Hardened R16)** | Improvement |
+| Workload | Environment & Durability | Baseline (`etcd v3.7.4`) | **`kvox` v0.7.0** | Improvement |
 |---|---|---:|---:|---:|
-| **Linearizable `Range`** (`kvox-bench`, Leader, c=128) | 3-Node macOS · `F_FULLFSYNC` · Safe `ReadIndex` (Plain / **mTLS**) | 56,630 / 27,174 QPS<br>*(p99 7.08 / 12.2 ms)* | **498,331 / 418,285 QPS**<br>*(p99 0.51 / 0.67 ms · conns=4: 676.3k)* | **8.80× / 15.39× QPS**<br>*(13.9×–18.3× lower p99)* |
-| **3-Node Follower `ReadIndex`** (`kvox-bench`, LB `n1..n3`) | 3-Node macOS · `F_FULLFSYNC` · Safe `ReadIndex` (c=768, conns=12) | — *(single-leader bound)* | **1,550,825–1,573,833 QPS**<br>*(avg 0.49 ms · 0 cross-node payload)* | **2.57×–3.16× horizontal**<br>*vs. single-leader `ReadIndex`* |
-| **Linearizable `Range`** (`kvox-bench`, Leader, c=128) | 3-Node macOS · `F_FULLFSYNC` · Opt-in `--lease-read=true` (Plain / **mTLS**) | 56,630 / 27,174 QPS<br>*(p99 7.08 / 12.2 ms)* | **1,272,142 / 1,079,011 QPS**<br>*(conns=8 · p99 0.24 / 0.29 ms)* | **22.46× / 39.71× QPS**<br>*(29×–41× lower p99)* |
-| **Official Go `benchmark` `Range`** (c=128) | 3-Node macOS · `F_FULLFSYNC` · Safe `ReadIndex` (Plain / **mTLS**) | 36,560 / 16,753 QPS<br>*(p99 20.6 / 33.7 ms)* | **101,722 / 86,988 QPS**<br>*(opt-in Lease: 131.9k–147.0k / 116.8k)* | **2.78× / 5.19× QPS**<br>*(3.4×–4.8× lower p99)* |
-| **High-Concurrency `Put`** (`kvox-bench`, c=256 / c=512) | 3-Node macOS · `F_FULLFSYNC` · Plaintext | 7,169 / 12,985 QPS<br>*(p99 67.5 / 86.1 ms)* | **27,167 / 49,493–54,921 QPS**<br>*(avg 9.36–9.50 ms · p99 19.8–23.8 ms)* | **3.79× / 3.81×–4.23× QPS**<br>*(3.0×–4.3× lower p99)* |
-| **High-Concurrency `Put`** (`kvox-bench`, c=256) | 3-Node macOS · `F_FULLFSYNC` · Full **mTLS** | 7,241 QPS *(p99 71.6 ms)* | **26,771–27,455 QPS** *(p99 20.0 ms)* | **3.70×–3.89× QPS** *(3.6× lower p99)* |
-| **Official Go `benchmark` `Put`** (c=256) | 3-Node macOS · `F_FULLFSYNC` · Plaintext / **mTLS** | 7,411 / 6,665 QPS<br>*(p99 60.6 / 75.1 ms)* | **22,218 / 22,178 QPS**<br>*(peaks 24.9k / 23.4k · p99 23.4 / 27.0 ms)* | **3.00× / 3.33× QPS**<br>*(2.6×–2.8× lower p99)* |
-| **Mixed 80% `Range` / 20% `Put`** (c=128) | 3-Node macOS · `F_FULLFSYNC` · Plaintext / **mTLS** | 4,073 / 4,476 QPS<br>*(p99 67.4 / 59.6 ms)* | **57,086 / 56,921 QPS**<br>*(p50 0.26 / 0.28 ms · p99 17.9 / 17.7 ms)* | **14.02× / 12.72× QPS**<br>*(3.4×–3.8× lower p99)* |
-| **`Txn` CAS** (c=128) | 3-Node macOS · `F_FULLFSYNC` | 3,743 QPS *(p99 68.3 ms)* | **13,559–14,089 QPS** *(avg 9.47 ms)* | **3.62×–3.76× QPS** *(2.3× lower p99)* |
-| **Compact + Watch Fan-Out** (200×150) | 3-Node macOS · `F_FULLFSYNC` | 7,150 ev/s *(p999 69.6 ms)* | **30,536 ev/s** *(p99 12.6 ms · p999 19.6 ms)* | **4.27× throughput** *(5.0× lower p99)* |
-| **Real `kube-apiserver v1.37.0`** | 3-Node macOS · `F_FULLFSYNC` · `GET` / `CREATE` / `LIST` | 4,662 / 748 / 2,465 QPS<br>*(RSS 115 → 199 MB)* | **7,556 / 1,709 / 3,178 QPS**<br>*(GET p99 10.8 ms · RSS 75 → 160 MB)* | **1.62× / 2.28× / 1.29× QPS**<br>*(2.4×–2.6× lower p99, -20% RSS)* |
-| **40 ms WAN RTT `Put`** (Native / Unmodified Go `proxy`) | 3-Node macOS · `F_FULLFSYNC` · Opt-in `--enable-curp` | 2-RTT Raft: 72.8 QPS *(109 ms)* | **CURP 1-RTT: 157.9 / 148.4–151.9 QPS**<br>*(50.5 / 52.2–53.5 ms · 100% / 99.75% fast)* | **2.17× / 2.04×–2.09× QPS**<br>*(**-51% to -54% avg latency**)* |
-| **Fast-Disk CPU Write Ceiling** (`--wal-sync-mode=fsync`) | 3-Node macOS · `Put` c=256 / c=512 | — | **171,222 / 177,313 QPS**<br>*(avg 1.49 / 2.89 ms · p99 3.78 / 8.25 ms)* | **4.32× CPU write dispatch** *vs. R15* |
-| **3-Node Idle RSS** (Plaintext / Full mTLS) | 3-Node macOS | 90.4 / 97.5 MB | **29.4 / 33.5 MB** | **3.07× / 2.91× lower RAM** |
+| **Linearizable `Range`** (`kvox-bench`, Leader, c=128) | 3-Node **Linux 6.6 XFS** (4C EPYC) · `fdatasync` · Safe `ReadIndex` (Plain / **mTLS**) | 37,904 / 15,631 QPS<br>*(p99 8.02 / 18.7 ms)* | **314,754 / 274,776 QPS**<br>*(p99 0.71 / 0.79 ms)* | **8.30× / 17.58× QPS**<br>*(11.2×–23.8× lower p99)* |
+| **3-Node Follower `ReadIndex`** (`kvox-bench`, all 3 eps) | 3-Node **Linux 6.6 XFS** · `fdatasync` · Safe `ReadIndex` (c=384 / **c=768**) | 49,975 QPS *(c=384)* | **702,181 / 1,172,619 QPS**<br>*(p99 1.35 / 1.50 ms · macOS: **1.57M**)* | **14.05×–23.46×** vs. `etcd`<br>*(3.39× horizontal scaling)* |
+| **Opt-in `--lease-read=true` `Range`** (Leader, c=128) | 3-Node **Linux 6.6 XFS** · `fdatasync` · Plain / **Full mTLS** (conns=8) | 37,904 / 15,631 QPS | **809,564 / 694,283 QPS**<br>*(p99 0.33 / 0.37 ms · macOS: 1.27M / 1.08M)* | **21.36× / 44.42× QPS**<br>*(24×–51× lower p99)* |
+| **High-Concurrency `Put`** (`kvox-bench`, c=256 / c=512) | 3-Node **Linux 6.6 XFS** · True `fdatasync` · Plaintext | 20,285 / 22,958 QPS<br>*(p99 23.9 / 42.4 ms)* | **91,114 / 115,235 QPS**<br>*(p99 6.27 / 9.85 ms)* | **4.49× / 5.02× QPS**<br>*(3.8×–4.3× lower p99)* |
+| **Full-mTLS `Put` (c=256) & Mixed 80R/20W (c=128)** | 3-Node **Linux 6.6 XFS** · True `fdatasync` · Full **mTLS** | 11,398 / 12,187 QPS<br>*(p99 41.2 / 20.4 ms)* | **86,348 / 97,837 QPS**<br>*(p99 6.23 / 6.10 ms)* | **7.58× / 8.03× QPS**<br>*(3.3×–6.6× lower p99)* |
+| **AES-256-GCM Encryption-at-Rest Overhead** | 3-Node **Linux 6.6 XFS** · True `fdatasync` · `Put c=256` / `Range c=128` | *Not built into `etcd` WAL* | **`Put`: 95,043 vs. 95,436** (`-0.41%`)<br>**`Range`: 327,920 vs. 327,949** (`0%`) | **`≤ 0.63%` write overhead**<br>**`0%` read loss · 0 plaintext** |
+| **Real `kube-apiserver v1.37.0`** (`GET` / `CREATE` / `LIST`) | 3-Node **Linux 6.6 XFS** (`fdatasync`) · *(macOS M1 `F_FULLFSYNC`)* | 3,975 / 1,820 / 1,684 QPS<br>*(macOS: 4,662 / 748 / 2,465)* | **4,927 / 2,369 / 1,847 QPS**<br>*(macOS: **7,556 / 1,709 / 3,178**)* | **1.24× / 1.30× / 1.10×** Linux<br>*(**1.62× / 2.28× / 1.29×** macOS)* |
+| **40 ms WAN RTT `Put`** (Unmodified Go `kvox proxy`) | 3-Node **Linux 6.6 XFS** · `fdatasync` · Opt-in `--enable-curp` | 2-RTT Raft: 76.6 QPS *(104 ms)* | **CURP 1-RTT: 181.1 QPS**<br>*(44.2 ms avg · **100.0%** `400/400` fast)* | **2.36× QPS** *(Native: **2.40×**)*<br>**-57.5% avg latency** |
+| **`kvox proxy` Watch Coalescing** (1,000 Watchers) | 3-Node **Linux 6.6 XFS** · Same prefix, RBAC-isolated | 1,000 backend watchers | **`1` backend active watcher**<br>*(25,000/25,000 events, `err=0`)* | **1,000× upstream compression** |
+| **3-Node Plaintext RSS** (Idle → Post-Compact + Watch) | 3-Node **Linux 6.6 XFS** *(macOS idle: 29.4 vs. 90.4 MB)* | 85.4 MB → **297.1 MB** | **66.8 MB → 138.4 MB** *(5× more writes)* | **-53.4% (`2.15×` lower) RSS** |
 
-Full raw percentile tables (`p50`/`p95`/`p99`/`p999`), Linux `strace` syscall traces, and WAL fsync counts are documented in [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).
+Full raw percentile tables (`p50`/`p95`/`p99`/`p999`), Apple M1 & Linux 6.6 XFS comparisons, Linux `strace` syscall traces, cgroup v2 `MemoryMax=256M`/`96M` OOM proofs, and WAL fsync counts are documented in [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).
 
 <details>
 <summary><strong>Reproducing Multi-Machine Benchmarks on Linux</strong></summary>
@@ -178,20 +175,38 @@ kvoxutl mirror \
 > [!TIP]
 > For offline disaster recovery or air-gapped cutovers, use `kvoxutl migrate --include-auth --out migrated.ksdb` and `kvoxutl snapshot status/restore`.
 
-### Production Kubernetes Deployment (Helm & Observability)
+### Production Kubernetes Deployment (Helm 0.7.0 & Observability)
 
-Deploy a 3-replica `StatefulSet` with Headless + Client Services, `PodDisruptionBudget`, `/livez` & `/readyz` probes, and optional `cert-manager` mTLS + Prometheus `ServiceMonitor`:
+Deploy a 3-replica `StatefulSet` with Headless + Client Services, `PodDisruptionBudget`, `/livez` & `/readyz` probes, optional `cert-manager` mTLS, AES-256-GCM Encryption-at-Rest Secret mounting, JSONL audit logging, scheduled `backupCronJob`, and Prometheus `ServiceMonitor`:
 
 ```bash
 # Standard 3-node StatefulSet
 helm install kvox ./charts/kvox --namespace kvox-system --create-namespace
 
-# Full client & peer mTLS (cert-manager) + Prometheus ServiceMonitor
+# Enterprise: Full mTLS + AES-256-GCM Encryption-at-Rest + Audit Log + Backup CronJob + ServiceMonitor
 helm install kvox ./charts/kvox --namespace kvox-system --create-namespace \
   --set tls.client.enabled=true --set tls.client.clientCertAuth=true \
   --set tls.peer.enabled=true --set tls.peer.clientCertAuth=true \
   --set tls.certManager.enabled=true \
+  --set encryption.enabled=true --set encryption.existingSecret=kvox-enc-secret \
+  --set auditLog.enabled=true \
+  --set backupCronJob.enabled=true --set backupCronJob.existingClaim=kvox-backups \
   --set metrics.serviceMonitor.enabled=true
+```
+
+### Encryption-at-Rest, Audit Logging & SRE `kvoxutl` Operations
+
+```bash
+# Start kvox with AES-256-GCM Encryption-at-Rest & size-rotated JSONL security audit logging
+kvox --data-dir /var/lib/kvox --encryption-config /etc/kvox/encryption.yaml \
+  --audit-log-path /var/log/kvox/audit.jsonl --audit-log-max-mb 100
+
+# Offline read-only diagnostics & full-disk CRC32C/AEAD verification
+kvoxutl inspect --data-dir /var/lib/kvox --encryption-config /etc/kvox/encryption.yaml --top 10
+kvoxutl verify  --data-dir /var/lib/kvox --encryption-config /etc/kvox/encryption.yaml
+
+# Quorum-safe rolling cluster defragmentation (Followers first, Leader last; aborts on any failure)
+kvoxutl defrag --endpoints 10.0.0.1:2379,10.0.0.2:2379,10.0.0.3:2379 --cluster
 ```
 
 Import [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json) (20 panels, including Follower `ReadIndex`, binary `PeerForward`, and `h2core` Rapid Reset defense) into Grafana and load [deploy/prometheus-alerts.yml](deploy/prometheus-alerts.yml) (10 production alert rules) into Prometheus / Alertmanager.
@@ -288,10 +303,11 @@ See [DECISION_LOG.md](DECISION_LOG.md) for trade-off analyses, lease safety proo
 | **WAL Crash Durability** | `F_FULLFSYNC` (macOS) / `fdatasync` (Linux) | **Identical default parity** (`--wal-sync-mode=full`) + hardware CRC32C bit-rot refusal |
 | **Memory & OOM Protection** | `mmap` `bbolt`; prone to RSS spikes / OOM under large live sets | **Zero-config OOM immunity**: cgroup/host RAM budget, `PagedIndex` 16 KiB SST spill, fail-closed `NOSPACE` + `statvfs` disk guard |
 | **High-Scale Watch Semantics** | `synced`/`unsynced` lossless replay | **Zero-drop `synced`/`unsynced`** + `PrefixRadixTrie`/`IntervalTree` (**5.99×** at 5,000 prefix watchers) |
-| **TLS / mTLS & Cert CN RBAC** | Go `crypto/tls` (-55% mTLS read drop) | **Pure `rustls` + `ring`** (zero OpenSSL, 5%–12% mTLS overhead, `SIGHUP`/SHA-256 hot reload, CN auto-RBAC) |
-| **Rolling Upgrades** | Manual leader step-down recommended | **Zero-error `SIGTERM` hot upgrade**: auto `MoveLeader` + gRFC A9 2-phase `GOAWAY` + Peer Wire v2 |
-| **WAN Write Latency** | 2-RTT Raft | **1-RTT CURP** via transparent `kvox proxy` (**2.11× QPS**, **-52.6% latency**) |
-| **Offline Snapshot Format** | `bbolt` pages | Streaming `KSDB` v1 + SHA-256 (wire-compatible with `etcdctl snapshot save`; migrate via `kvoxutl mirror`/`migrate`) |
+| **TLS / mTLS & Cert CN RBAC** | Go `crypto/tls` (-55% mTLS read drop) | **Pure `rustls` + `ring`** (zero OpenSSL, 5%–13% mTLS overhead, `SIGHUP`/SHA-256 hot reload, CN auto-RBAC) |
+| **Encryption-at-Rest & Audit Log** | Relies on external apiserver encryption | **Built-in AES-256-GCM** across WAL/ColdLog/Snapshots/`KSDB` v2 (`SIGHUP` key rotation, **≤ 0.63%** write overhead) + JSONL security audit log |
+| **Rolling Upgrades & SRE Tooling** | Manual leader step-down / per-node defrag | **Zero-error `SIGTERM` hot upgrade** + `kvoxutl inspect`/`verify`/`defrag --cluster` (Followers → Leader) |
+| **WAN Write Latency & Watch Fan-Out** | 2-RTT Raft · 1:1 upstream Watch streams | **1-RTT CURP** (**2.36×–2.40× QPS**, **-58% latency**) + RBAC-isolated **Watch Coalescing** (**1,000 → 1** backend watcher) via `kvox proxy` |
+| **Offline Snapshot Format** | `bbolt` pages | Streaming `KSDB` v1/v2 (AES-256-GCM) + SHA-256 (wire-compatible with `etcdctl snapshot save`; migrate via `kvoxutl mirror`/`migrate`) |
 | **etcd v2 HTTP/JSON & gRPC-Gateway REST** | Legacy / optional | **Out of scope** (etcd v3 gRPC + HTTP `/health`, `/livez`, `/readyz`, `/version`, `/metrics`) |
 
 ### Ideal Fit
@@ -322,12 +338,14 @@ The following capabilities are **intentionally unsupported** (fail-closed errors
 
 | Verification Gate | Command | Scope & Verified Result |
 |---|---|---|
-| **HTTP/2 RFC 7540/7541 Compliance** | `make h2spec` | **146 / 146 passed (0 skipped, 0 failed)** on both Plaintext (`h2c`) and TLS (`h2` ALPN) against `h2core/` + `hpack.rs` (enforced automatically in CI: strict RFC 7540/7541 conformance, flow control, HPACK dynamic table, stream state machine, `GOAWAY`/`RST_STREAM`). |
-| **Deterministic Chaos DST** | `make sim` | **1,820 / 1,820 seeds** pass in ~8.4s with Wing & Gong linearizability checking: **0 violations, 0 deadlocks, 0 split-brain** — including **Follower local `ReadIndex` under chaos** (`150` seeds, `4,130` follower reads), **concurrent OOO CURP + Follower reads** (`150` seeds, `3,674` fast commits), **real on-disk `Wal`** rotation/purge/torn-tail restarts (`150` seeds), **async streaming `InstallSnapshot`**, **Follower + Leader clock jumps**, and **`Watch`/`Lease`/`Auth` invariants**. |
-| **Live Multi-Process Chaos, Blackhole & Quota Lifecycle** | `make chaos` | Real 3-node kills, online member replacement, `SIGTERM` rolling hot upgrade (`2,742/2,742` ops, **0 client errors**, `61` `GOAWAY` reroutes), **silent `SIGSTOP`/`SIGCONT` leader blackhole failover**, and **real 2 MiB low-quota `NOSPACE` -> `Compact` + `Defragment` self-healing**. |
-| **26-Section `etcdctl v3.7.4`, Adversarial Security & Stress** | `make compat` | Full KV/Txn/Watch/Lease semantics, >4 MiB payloads, slow Watch backpressure, mTLS + `SIGHUP` hot reload, cert CN RBAC, constrained-memory OOM immunity (peak RSS **155 / 38–46 MiB**, 100% recovered), `statvfs` disk watermark, auto-compaction, YAML/`ETCD_*`, live Go `etcd` → `kvoxutl mirror --include-auth --verify`, **adversarial RBAC negative suite** (`Watch("", "\0")`, `prev-kv`, `LeaseRevoke`, `LeaseTTL --keys`, admin RPCs), and **adversarial HTTP/2 + HPACK overflow + 120× Rapid Reset + `gzip` + multi-window flow-control barrage**. |
-| **Real Kubernetes `kube-apiserver v1.37.0` E2E & Helm** | `make k8s` & `make helm-lint` | Full unmodified API server CRUD/pagination/409 OCC/Watch/failover, **standard `etcd_*` & `grpc_server_*` Prometheus metrics**, **`WithRequireLeader` (`hasleader: true`) quorum-loss Watch disconnect**, **DNS SAN-only (`DNS:localhost`, zero IP SANs) full-link Peer + Client mTLS**, Helm lint/template, and head-to-head K8s benchmark vs. Go `etcd v3.7.4`. |
-| **3-Node Fair Durability Benchmark** | `make bench` | 3-node `--wal-sync-mode=full` (`F_FULLFSYNC`) head-to-head vs. stock Go `etcd v3.7.4` (Plaintext, WAN opt-in CURP, Full mTLS). |
+| **HTTP/2 RFC 7540/7541 Compliance** | `make h2spec` | **147 / 147 passed** (Linux) & **146 / 146 passed** (macOS) with `0 skipped, 0 failed` on both Plaintext (`h2c`) and TLS (`h2` ALPN) against `h2core/` + `hpack.rs` (enforced in CI). |
+| **6-Parser Million-Input Fuzzing** | `make fuzz` | **6,000,000 total inputs** (`1,000,000` each across `h2core/frames`, `hpack`, `fast_proto`, `KVPX wire v2`, `WAL codec`, and `X.509 DER`) on both macOS and Linux x86_64: **0 panics, 0 OOMs, 0 infinite loops, 0 integer overflows**, with permanent boundary corpora locked in `make check`. |
+| **Deterministic Chaos DST** | `make sim` | **1,920 / 1,920 seeds** pass on both macOS and Linux (7.44s) with Wing & Gong linearizability checking: **0 violations, 0 deadlocks, 0 split-brain** — including **100-seed AES-256-GCM encryption + key rotation + bitflip crash recovery** (`1,200` bitflips rejected, `600` rotations), **Follower local `ReadIndex`** (`150` seeds), **concurrent OOO CURP**, **real on-disk WAL**, **streaming `InstallSnapshot`**, and **`Watch`/`Lease`/`Auth` invariants**. |
+| **Real Linux Kernel & cgroup v2 Proof** | `strace` & `systemd-run` | Real Linux 6.6 XFS `strace` (`fallocate` 100% non-sparse, `fdatasync`, `0` `.wal`/`.vlog` `fsync`, `POSIX_FADV_DONTNEED`) + real cgroup v2 `MemoryMax=256M` & `96M` (`MemorySwapMax=0`) OOM stress: **`oom_kill == 0`**, `PagedIndex` spilling, proactive `NOSPACE`, 100% self-healing. |
+| **Live Multi-Process Chaos, Blackhole & Quota Lifecycle** | `make chaos` | Real 3-node kills, online member replacement, `SIGTERM` rolling hot upgrade (**3,889/3,889** ops on Linux, **0 client errors**), `SIGSTOP`/`SIGCONT` leader blackhole failover, and low-quota `NOSPACE` self-healing. |
+| **28-Section `etcdctl v3.7.4`, Encryption, Audit & Stress** | `make compat` | Full KV/Txn/Watch/Lease semantics, >4 MiB payloads, slow Watch backpressure, mTLS + `SIGHUP` hot reload, cert CN RBAC, OOM/disk self-healing, auto-compaction, YAML/`ETCD_*`, live `kvoxutl mirror`, adversarial RBAC & HTTP/2 Rapid Reset barrage, **§27 AES-256-GCM zero-plaintext + `SIGHUP` key rotation + fail-closed tamper refusal**, and **§28 `kvoxutl inspect`/`verify`/`defrag --cluster` + JSONL audit log rotation & zero-secret redaction**. |
+| **Real Kubernetes `kube-apiserver v1.37.0` E2E & Helm** | `make k8s` & `make helm-lint` | Automated `k8s-e2e` job in GitHub Actions CI (`kube-apiserver v1.37.0`) + dual macOS/Linux head-to-head K8s benchmarks vs. Go `etcd v3.7.4`, DNS SAN-only full-link mTLS, `WithRequireLeader`, and Helm `0.7.0` lint/template matrix. |
+| **3-Node Durability, WAN CURP & Watch Coalescing** | `make bench` & `make proxy-wan` | Dual macOS + Linux 3-node `--wal-sync-mode=full` vs. stock Go `etcd v3.7.4` (Plaintext, Full mTLS, Follower `ReadIndex`, Opt-in `LeaseRead`, AES-256-GCM overhead, WAN CURP 1-RTT, and **1,000 → 1** `kvox proxy` Watch Coalescing). |
 
 <details>
 <summary><strong>Local Build & Full Verification Commands (Makefile)</strong></summary>
@@ -335,15 +353,16 @@ The following capabilities are **intentionally unsupported** (fail-closed errors
 | Target | Purpose |
 |---|---|
 | `make bootstrap` | Download external verification binaries (`etcd`, `etcdctl`, `benchmark`, `kubectl`, `kube-apiserver`) into `.tools/` |
-| `make check` | `cargo fmt --check` + strict `cargo clippy -- -D warnings` + full workspace unit/property tests |
-| `make sim` | Run all 1,820 deterministic chaos simulation seeds + Wing & Gong linearizability checker (`--release`) |
-| `make h2spec` | Run strict RFC 7540/7541 `h2spec --strict` compliance gate (146/146 Plaintext h2c + 146/146 TLS h2) |
-| `make compat` | Run the 26-section real `etcdctl v3.7.4` compatibility, security, OOM/disk self-healing, and live mirror suite |
+| `make check` | `cargo fmt --check` + strict `cargo clippy -- -D warnings` + full workspace unit/property/fuzz-corpus tests |
+| `make fuzz` | Run 6,000,000-input parser fuzzing (`1,000,000` inputs × 6 untrusted-input parsers, `--release`) |
+| `make sim` | Run all 1,920 deterministic chaos simulation seeds + Wing & Gong linearizability checker (`--release`) |
+| `make h2spec` | Run strict RFC 7540/7541 `h2spec --strict` compliance gate (Plaintext h2c + TLS h2) |
+| `make compat` | Run the 28-section real `etcdctl v3.7.4` compatibility, encryption, audit, SRE, OOM, and live mirror suite |
 | `make chaos` | Run real multi-process chaos lifecycle + zero-error `SIGTERM` rolling hot-upgrade linearizability verification |
 | `make k8s` | Run real Kubernetes `kube-apiserver v1.37.0` E2E verification and head-to-head benchmark vs. Go `etcd` |
-| `make proxy-wan` | Run 40 ms WAN RTT benchmark comparing 2-RTT Raft vs. `kvox proxy` CURP 1-RTT with unmodified Go clients |
-| `make bench` | Run full 3-node fair benchmark suite vs. stock Go `etcd v3.7.4` (Plaintext, WAN, and Full mTLS) |
-| `make helm-lint` | Lint `charts/kvox` and validate rendered Kubernetes manifests |
+| `make proxy-wan` | Run 40 ms WAN RTT CURP 1-RTT benchmark + 1,000-watcher `kvox proxy` Watch Coalescing compression test |
+| `make bench` | Run full 3-node fair benchmark suite vs. stock Go `etcd v3.7.4` (Plaintext, WAN, Full mTLS, and AES-256-GCM) |
+| `make helm-lint` | Lint `charts/kvox` `0.7.0` and validate rendered Kubernetes manifests (mTLS, encryption, audit log, backup CronJob) |
 
 </details>
 
@@ -354,12 +373,12 @@ The following capabilities are **intentionally unsupported** (fail-closed errors
 | Crate | Responsibility |
 |---|---|
 | [`crates/kvox-proto`](crates/kvox-proto) | Zero-copy `bytes::Bytes` protobuf definitions for `etcdserverpb`, `mvccpb`, `authpb`, and `curppb` |
-| [`crates/kvox-storage`](crates/kvox-storage) | Preallocated CRC32C group-commit WAL, async `ColdLog`, `IoPacer`, streaming `SnapshotStore`, and audited OS/allocator wrappers |
+| [`crates/kvox-storage`](crates/kvox-storage) | Preallocated CRC32C group-commit WAL, AES-256-GCM envelope crypto, async `ColdLog`, `IoPacer`, streaming `SnapshotStore`, and audited OS/allocator wrappers |
 | [`crates/kvox-mvcc`](crates/kvox-mvcc) | 64-shard hot point cache, hybrid `BTreeMap` + 16 KiB `PagedIndex` SST store, `Txn` CAS, `Compact`, `Defragment`, `Lease`, `Alarm`, and Auth/RBAC |
 | [`crates/kvox-consensus`](crates/kvox-consensus) | Sans-IO pipelined Raft (§4.1 membership, `MoveLeader`), drift-guarded 0-RTT `LeaseRead` + `ReadIndex`, CURP 1-RTT pool, and Peer Wire v2 codec |
-| [`crates/kvox-server`](crates/kvox-server) | `kvox` server (`h2core` + `hpack` `h2spec 146/146`, pure-`rustls` mTLS + CN extractor, zero-drop `WatchHub`), `kvox proxy` WAN accelerator, and `kvoxutl` (`mirror`, `migrate`, `snapshot`) |
+| [`crates/kvox-server`](crates/kvox-server) | `kvox` server (`h2core` + `hpack` `h2spec 147/147`, pure-`rustls` mTLS + CN extractor, JSONL audit log, zero-drop `WatchHub`), `kvox proxy` (CURP 1-RTT + Watch Coalescing), and `kvoxutl` (`inspect`, `verify`, `defrag`, `mirror`, `migrate`, `snapshot`) |
 | [`crates/kvox-client`](crates/kvox-client) | Rust gRPC client supporting standard etcd v3 RPCs and native CURP 1-RTT broadcast with `WaitSynced` fallback |
-| [`crates/kvox-sim`](crates/kvox-sim) | 1,820-seed deterministic discrete-event chaos simulator and exact Wing & Gong linearizability checker |
+| [`crates/kvox-sim`](crates/kvox-sim) | 1,920-seed deterministic discrete-event chaos simulator and exact Wing & Gong linearizability checker |
 | [`crates/kvox-bench`](crates/kvox-bench) | Unified pipelined HTTP/2 benchmark and stress harness (plaintext/mTLS, `oom-stress`, `prefix-watch`, `watch-backpressure`, `chaos-verify`) |
 
 ---

@@ -1,4 +1,4 @@
-.PHONY: bootstrap check fmt clippy test sim h2spec compat chaos k8s bench proxy-wan helm-lint build-release clean
+.PHONY: bootstrap check fmt clippy test fuzz sim h2spec compat chaos k8s bench proxy-wan helm-lint build-release clean
 
 bootstrap:
 	bash scripts/bootstrap-tools.sh
@@ -13,6 +13,9 @@ clippy:
 
 test:
 	cargo test --workspace
+
+fuzz:
+	KVOX_FUZZ_ITERS=1000000 cargo test --release -p kvox-server --test parser_fuzz_regression -- --nocapture
 
 build-release:
 	cargo build --release --workspace
@@ -40,7 +43,22 @@ proxy-wan: build-release
 
 helm-lint:
 	@HELM_BIN="$$(command -v helm || echo .tools/helm/helm)"; \
-	"$$HELM_BIN" lint charts/kvox && "$$HELM_BIN" template kvox charts/kvox >/dev/null
+	"$$HELM_BIN" lint charts/kvox && \
+	"$$HELM_BIN" template kvox charts/kvox >/dev/null && \
+	"$$HELM_BIN" template kvox charts/kvox \
+		--set tls.client.enabled=true \
+		--set tls.client.clientCertAuth=true \
+		--set tls.peer.enabled=true \
+		--set tls.peer.clientCertAuth=true \
+		--set tls.certManager.enabled=true \
+		--set encryption.enabled=true \
+		--set encryption.existingSecret=kvox-enc-secret \
+		--set auditLog.enabled=true \
+		--set backupCronJob.enabled=true \
+		--set backupCronJob.existingClaim=kvox-backups \
+		--set backupCronJob.authSecretName=kvox-backup-auth \
+		--set metrics.serviceMonitor.enabled=true \
+		--set podDisruptionBudget.enabled=true >/dev/null
 
 clean:
 	cargo clean

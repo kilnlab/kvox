@@ -114,9 +114,9 @@ fn configure_client_tcp_keepalive(stream: &TcpStream) {
 
 /// Parses a gRPC `grpc-timeout` header value per the gRPC over HTTP/2 specification
 /// (`<1..=8 ASCII digits><H|M|S|m|u|n>`). Returns `None` on invalid syntax.
-pub(crate) fn parse_grpc_timeout(raw: &str) -> Option<Duration> {
+pub fn parse_grpc_timeout(raw: &str) -> Option<Duration> {
     let s = raw.trim();
-    if s.len() < 2 || s.len() > 9 {
+    if s.len() < 2 || s.len() > 9 || !s.is_ascii() {
         return None;
     }
     let (digits, unit) = s.split_at(s.len() - 1);
@@ -342,6 +342,7 @@ impl HttpBody for ByteLimitedIncomingBody {
 }
 
 mod fast_proto;
+pub use fast_proto::parse_simple_range_payload;
 pub(crate) use fast_proto::*;
 
 /// Builds a `tonic::service::Routes` table registering all etcd v3 + CURP services backed by

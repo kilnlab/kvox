@@ -36,7 +36,6 @@ use kvox_proto::etcdserverpb::lease_client::LeaseClient;
 use kvox_proto::etcdserverpb::lease_server::{Lease, LeaseServer};
 use kvox_proto::etcdserverpb::maintenance_client::MaintenanceClient;
 use kvox_proto::etcdserverpb::maintenance_server::{Maintenance, MaintenanceServer};
-use kvox_proto::etcdserverpb::watch_client::WatchClient;
 use kvox_proto::etcdserverpb::watch_server::{Watch, WatchServer};
 use kvox_proto::healthpb;
 use kvox_proto::healthpb::health_client::HealthClient;
@@ -108,6 +107,10 @@ pub struct ProxyMetrics {
     pub forwarded_stream_total: AtomicU64,
     pub topology_refreshes_total: AtomicU64,
     pub failover_retries_total: AtomicU64,
+    pub watch_downstream_active: AtomicU64,
+    pub watch_upstream_active: AtomicU64,
+    pub watch_coalesced_events_total: AtomicU64,
+    pub watch_upstream_resumes_total: AtomicU64,
 }
 
 impl ProxyMetrics {
@@ -127,6 +130,14 @@ impl ProxyMetrics {
              kvox_proxy_topology_refreshes_total {}\n\
              # TYPE kvox_proxy_failover_retries_total counter\n\
              kvox_proxy_failover_retries_total {}\n\
+             # TYPE kvox_proxy_watch_downstream_active gauge\n\
+             kvox_proxy_watch_downstream_active {}\n\
+             # TYPE kvox_proxy_watch_upstream_active gauge\n\
+             kvox_proxy_watch_upstream_active {}\n\
+             # TYPE kvox_proxy_watch_coalesced_events_total counter\n\
+             kvox_proxy_watch_coalesced_events_total {}\n\
+             # TYPE kvox_proxy_watch_upstream_resumes_total counter\n\
+             kvox_proxy_watch_upstream_resumes_total {}\n\
              # TYPE kvox_proxy_leader_id gauge\n\
              kvox_proxy_leader_id {}\n\
              # TYPE kvox_proxy_members_count gauge\n\
@@ -138,6 +149,10 @@ impl ProxyMetrics {
             self.forwarded_stream_total.load(Ordering::Relaxed),
             self.topology_refreshes_total.load(Ordering::Relaxed),
             self.failover_retries_total.load(Ordering::Relaxed),
+            self.watch_downstream_active.load(Ordering::Relaxed),
+            self.watch_upstream_active.load(Ordering::Relaxed),
+            self.watch_coalesced_events_total.load(Ordering::Relaxed),
+            self.watch_upstream_resumes_total.load(Ordering::Relaxed),
             leader_id,
             member_count,
         )
@@ -145,10 +160,10 @@ impl ProxyMetrics {
 }
 
 #[derive(Clone)]
-struct BackendMember {
-    id: u64,
+pub(crate) struct BackendMember {
+    pub(crate) id: u64,
     endpoint: String,
-    channel: Channel,
+    pub(crate) channel: Channel,
     one_way_ms: u64,
 }
 
@@ -181,6 +196,7 @@ pub struct ProxyEngine {
     topo: RwLock<Arc<ClusterTopology>>,
     refresh_notify: Notify,
     pub metrics: Arc<ProxyMetrics>,
+    pub(crate) watch_coalescer: crate::proxy_watch::WatchCoalescer,
     rr: AtomicUsize,
 }
 
@@ -224,6 +240,7 @@ impl ProxyEngine {
             topo: RwLock::new(Arc::new(ClusterTopology::default())),
             refresh_notify: Notify::new(),
             metrics: Arc::new(ProxyMetrics::default()),
+            watch_coalescer: crate::proxy_watch::WatchCoalescer::new(),
             rr: AtomicUsize::new(0),
         });
 
@@ -526,6 +543,23 @@ impl ProxyEngine {
 
     pub fn member_count(&self) -> usize {
         self.topo.read().members.len()
+    }
+
+    pub(crate) fn trigger_topology_refresh(&self) {
+        self.refresh_notify.notify_one();
+    }
+
+    pub(crate) fn all_members_for_watch(&self) -> Vec<BackendMember> {
+        let topo = self.snapshot_topo();
+        if topo.members.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(topo.members.len());
+        // Prefer nearest / lowest-latency members, keeping all members available for failover.
+        let mut ordered = topo.members.clone();
+        ordered.sort_by_key(|m| (m.one_way_ms, m.id != topo.leader_id, m.id));
+        out.extend(ordered);
+        out
     }
 
     fn pick_leader(&self) -> Result<BackendMember, Status> {
@@ -994,44 +1028,25 @@ impl Watch for ProxyGrpcService {
         request: Request<Streaming<etcdserverpb::WatchRequest>>,
     ) -> Result<Response<Self::WatchStream>, Status> {
         let tok = self.resolve_token(&request, false)?;
+        let client_cn = request
+            .extensions()
+            .get::<PeerCertCn>()
+            .map(|c| c.0.to_string());
+        let principal = match tok {
+            Some(ref t) => crate::proxy_watch::WatchPrincipal::Token(t.clone()),
+            None => crate::proxy_watch::WatchPrincipal::CertCn(client_cn),
+        };
         self.engine
             .metrics
             .forwarded_stream_total
             .fetch_add(1, Ordering::Relaxed);
-        let member = self.engine.pick_nearest_or_rr()?;
-        let mut inbound = request.into_inner();
-        let (req_tx, req_rx) = mpsc::channel::<etcdserverpb::WatchRequest>(128);
-        let mut wc = WatchClient::new(member.channel)
-            .max_decoding_message_size(MAX_FORWARD_MSG_BYTES)
-            .max_encoding_message_size(MAX_FORWARD_MSG_BYTES);
-        let mut backend_stream = wc
-            .watch(with_token(ReceiverStream::new(req_rx), tok.as_deref()))
-            .await?
-            .into_inner();
-
-        let (out_tx, out_rx) = mpsc::channel::<Result<etcdserverpb::WatchResponse, Status>>(32);
-        let pump_in = tokio::spawn(async move {
-            while let Some(item) = inbound.next().await {
-                match item {
-                    Ok(wreq) => {
-                        if req_tx.send(wreq).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        tokio::spawn(async move {
-            while let Some(item) = backend_stream.next().await {
-                if out_tx.send(item).await.is_err() {
-                    break;
-                }
-            }
-            pump_in.abort();
-        });
-
-        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+        let stream = crate::proxy_watch::WatchCoalescer::handle_downstream_stream(
+            Arc::clone(&self.engine),
+            principal,
+            tok,
+            request.into_inner(),
+        );
+        Ok(Response::new(stream))
     }
 }
 
@@ -1763,7 +1778,7 @@ fn is_retryable_failover(st: &Status) -> bool {
         || st.message().contains("leader changed")
 }
 
-fn with_token<T>(msg: T, token: Option<&str>) -> Request<T> {
+pub(crate) fn with_token<T>(msg: T, token: Option<&str>) -> Request<T> {
     let mut req = Request::new(msg);
     if let Some(tok) = token {
         if let Ok(val) = MetadataValue::try_from(tok) {
@@ -1973,6 +1988,7 @@ mod tests {
     use crate::h2grpc::serve_h2_grpc;
     use crate::node::KvoxNode;
     use bytes::Bytes;
+    use kvox_proto::etcdserverpb::watch_client::WatchClient;
     use kvox_storage::SyncMode;
 
     async fn free_addr() -> SocketAddr {
@@ -2624,5 +2640,550 @@ mod tests {
         let _ = sd_tx.send(true);
         let _ = proxy_task.await;
         let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_proxy_watch_coalescing_1000_watchers_compression_and_zero_loss() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let client_addr = free_addr().await;
+        let peer_addr = free_addr().await;
+        let proxy_addr = free_addr().await;
+
+        let (sd_tx, sd_rx) = tokio_watch::channel(false);
+        let cfg = ServerConfig {
+            node_id: 1,
+            name: "wc-1".into(),
+            cluster_id: 77,
+            listen_client_addr: client_addr,
+            listen_peer_addr: peer_addr,
+            data_dir: tmp.path().join("n1"),
+            peers: vec![PeerSpec {
+                id: 1,
+                name: "wc-1".into(),
+                peer_addr: peer_addr.into(),
+                client_addr: client_addr.into(),
+            }],
+            wal_sync_mode: SyncMode::None,
+            wal_segment_size: 4 * 1024 * 1024,
+            election_timeout_min_ms: 150,
+            election_timeout_max_ms: 300,
+            heartbeat_interval_ms: 30,
+            ..ServerConfig::default()
+        };
+        let node = KvoxNode::start(cfg, sd_rx.clone()).expect("start node");
+        let srv_node = Arc::clone(&node);
+        let srv_sd = sd_rx.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = serve_h2_grpc(client_addr, srv_node, None, srv_sd).await;
+        });
+        for _ in 0..100 {
+            if node.is_leader() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(node.is_leader());
+
+        let pcfg = ProxyConfig {
+            listen_addr: proxy_addr,
+            endpoints: vec![format!("http://{client_addr}")],
+            disable_curp: true,
+            ..Default::default()
+        };
+        let proxy_sd = sd_rx.clone();
+        let proxy_task = tokio::spawn(async move {
+            let _ = run_proxy(pcfg, proxy_sd).await;
+        });
+
+        // Open 20 HTTP/2 channels x 50 concurrent Watch streams = 1,000 downstream Watchers!
+        const NUM_CONNS: usize = 20;
+        const STREAMS_PER_CONN: usize = 50;
+        const TOTAL_WATCHERS: usize = NUM_CONNS * STREAMS_PER_CONN;
+        const NUM_EVENTS: usize = 15;
+
+        let mut channels = Vec::with_capacity(NUM_CONNS);
+        for _ in 0..NUM_CONNS {
+            let ch = loop {
+                match Endpoint::from_shared(format!("http://{proxy_addr}"))
+                    .expect("uri")
+                    .connect()
+                    .await
+                {
+                    Ok(c) => break c,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            };
+            channels.push(ch);
+        }
+
+        let created_count = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(TOTAL_WATCHERS);
+        for ch_ref in &channels {
+            for _ in 0..STREAMS_PER_CONN {
+                let ch = ch_ref.clone();
+                let cc = Arc::clone(&created_count);
+                handles.push(tokio::spawn(async move {
+                    let (tx, rx) = mpsc::channel::<etcdserverpb::WatchRequest>(4);
+                    tx.send(etcdserverpb::WatchRequest {
+                        request_union: Some(
+                            etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                                etcdserverpb::WatchCreateRequest {
+                                    key: Bytes::from_static(b"/coalesce/"),
+                                    range_end: Bytes::from_static(b"/coalesce0"),
+                                    ..Default::default()
+                                },
+                            ),
+                        ),
+                    })
+                    .await
+                    .expect("send create");
+                    let mut wc = WatchClient::new(ch);
+                    let mut stream = wc
+                        .watch(ReceiverStream::new(rx))
+                        .await
+                        .expect("open watch")
+                        .into_inner();
+                    let first = stream
+                        .next()
+                        .await
+                        .expect("first resp")
+                        .expect("created ok");
+                    assert!(first.created && !first.canceled);
+                    cc.fetch_add(1, Ordering::Release);
+
+                    let mut received: Vec<(Bytes, i64)> = Vec::with_capacity(NUM_EVENTS);
+                    let mut last_rev = 0i64;
+                    while received.len() < NUM_EVENTS {
+                        let resp = tokio::time::timeout(Duration::from_secs(15), stream.next())
+                            .await
+                            .expect("watch event timeout")
+                            .expect("stream ended early")
+                            .expect("watch resp ok");
+                        for ev in resp.events {
+                            let kv = ev.kv.expect("kv");
+                            assert!(
+                                kv.mod_revision > last_rev,
+                                "out-of-order or duplicate event rev {} <= {}",
+                                kv.mod_revision,
+                                last_rev
+                            );
+                            last_rev = kv.mod_revision;
+                            received.push((kv.key, kv.mod_revision));
+                        }
+                    }
+                    drop(tx);
+                    received
+                }));
+            }
+        }
+
+        // Wait until all 1,000 downstream watchers are created and active!
+        for _ in 0..300 {
+            if created_count.load(Ordering::Acquire) == TOTAL_WATCHERS {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(created_count.load(Ordering::Acquire), TOTAL_WATCHERS);
+
+        // HARD FAN-OUT COMPRESSION ASSERTION: 1,000 downstream watchers -> backend active watchers <= 5!
+        let backend_active = node.metrics.watch_active_watchers.load(Ordering::Acquire);
+        assert!(
+            (1..=5).contains(&backend_active),
+            "expected backend active watchers in 1..=5 for 1,000 coalesced downstream watchers, got {backend_active}"
+        );
+
+        // Write 15 ordered events through the proxy and verify 100% lossless ordered delivery to ALL 1,000 watchers!
+        let mut kvc = KvClient::new(channels[0].clone());
+        let mut expected_keys = Vec::with_capacity(NUM_EVENTS);
+        for i in 0..NUM_EVENTS {
+            let k = Bytes::from(format!("/coalesce/item-{i:02}"));
+            expected_keys.push(k.clone());
+            kvc.put(etcdserverpb::PutRequest {
+                key: k,
+                value: Bytes::from(format!("val-{i:02}")),
+                ..Default::default()
+            })
+            .await
+            .expect("put event");
+        }
+
+        for h in handles {
+            let got = h.await.expect("watcher join");
+            assert_eq!(got.len(), NUM_EVENTS);
+            let got_keys: Vec<Bytes> = got.into_iter().map(|(k, _)| k).collect();
+            assert_eq!(got_keys, expected_keys);
+        }
+
+        // Once all 1,000 downstream watchers drop, backend active watchers must drain back to 0!
+        for _ in 0..100 {
+            if node.metrics.watch_active_watchers.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            node.metrics.watch_active_watchers.load(Ordering::Acquire),
+            0,
+            "upstream watcher must cleanly close after last downstream subscriber leaves"
+        );
+
+        let _ = sd_tx.send(true);
+        let _ = proxy_task.await;
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_proxy_watch_coalescing_rbac_isolation_compaction_and_failover() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Start a 3-node cluster + proxy to verify BOTH RBAC isolation, compaction cancel, AND
+        // zero-loss upstream failover resume (`last_rev + 1`) when a backend node dies!
+        let mut peer_addrs = Vec::new();
+        let mut client_addrs = Vec::new();
+        for _ in 0..3 {
+            peer_addrs.push(free_addr().await);
+            client_addrs.push(free_addr().await);
+        }
+        let proxy_addr = free_addr().await;
+        let peers: Vec<PeerSpec> = (0..3)
+            .map(|i| PeerSpec {
+                id: (i + 1) as u64,
+                name: format!("wcf-{}", i + 1),
+                peer_addr: peer_addrs[i].into(),
+                client_addr: client_addrs[i].into(),
+            })
+            .collect();
+
+        let mut node_sds = Vec::new();
+        let mut nodes = Vec::new();
+        let mut srv_tasks = Vec::new();
+        for i in 0..3 {
+            let (nsd_tx, nsd_rx) = tokio_watch::channel(false);
+            let cfg = ServerConfig {
+                node_id: (i + 1) as u64,
+                name: format!("wcf-{}", i + 1),
+                cluster_id: 88,
+                listen_client_addr: client_addrs[i],
+                listen_peer_addr: peer_addrs[i],
+                data_dir: tmp.path().join(format!("n{}", i + 1)),
+                peers: peers.clone(),
+                wal_sync_mode: SyncMode::None,
+                wal_segment_size: 4 * 1024 * 1024,
+                election_timeout_min_ms: 150,
+                election_timeout_max_ms: 300,
+                heartbeat_interval_ms: 30,
+                ..ServerConfig::default()
+            };
+            let n = KvoxNode::start(cfg, nsd_rx.clone()).expect("start cluster node");
+            let sn = Arc::clone(&n);
+            let caddr = client_addrs[i];
+            let st = tokio::spawn(async move {
+                let _ = serve_h2_grpc(caddr, sn, None, nsd_rx).await;
+            });
+            node_sds.push(nsd_tx);
+            nodes.push(n);
+            srv_tasks.push(st);
+        }
+
+        // Wait for leader election.
+        for _ in 0..150 {
+            if nodes.iter().any(|n| n.is_leader()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(nodes.iter().any(|n| n.is_leader()));
+
+        let (psd_tx, psd_rx) = tokio_watch::channel(false);
+        let pcfg = ProxyConfig {
+            listen_addr: proxy_addr,
+            endpoints: client_addrs.iter().map(|a| format!("http://{a}")).collect(),
+            topology_refresh_ms: 200,
+            disable_curp: true,
+            ..Default::default()
+        };
+        let proxy_task = tokio::spawn(async move {
+            let _ = run_proxy(pcfg, psd_rx).await;
+        });
+
+        let ch = loop {
+            match Endpoint::from_shared(format!("http://{proxy_addr}"))
+                .expect("uri")
+                .connect()
+                .await
+            {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+
+        // 1. Setup RBAC: `root` (full access) and `alice` (only `/app/`, denied `/secret/`).
+        let mut ac = AuthClient::new(ch.clone());
+        ac.user_add(etcdserverpb::AuthUserAddRequest {
+            name: "root".into(),
+            password: "rootpass".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("root user");
+        ac.role_add(etcdserverpb::AuthRoleAddRequest {
+            name: "root".into(),
+        })
+        .await
+        .expect("root role");
+        ac.user_grant_role(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "root".into(),
+            role: "root".into(),
+        })
+        .await
+        .expect("grant root");
+        ac.user_add(etcdserverpb::AuthUserAddRequest {
+            name: "alice".into(),
+            password: "alicepass".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("alice user");
+        ac.role_add(etcdserverpb::AuthRoleAddRequest {
+            name: "app-ro".into(),
+        })
+        .await
+        .expect("app role");
+        ac.role_grant_permission(etcdserverpb::AuthRoleGrantPermissionRequest {
+            name: "app-ro".into(),
+            perm: Some(kvox_proto::authpb::Permission {
+                perm_type: kvox_proto::authpb::permission::Type::Read as i32,
+                key: Bytes::from_static(b"/app/"),
+                range_end: Bytes::from_static(b"/app0"),
+            }),
+        })
+        .await
+        .expect("grant app");
+        ac.user_grant_role(etcdserverpb::AuthUserGrantRoleRequest {
+            user: "alice".into(),
+            role: "app-ro".into(),
+        })
+        .await
+        .expect("grant alice");
+        ac.auth_enable(etcdserverpb::AuthEnableRequest {})
+            .await
+            .expect("auth enable");
+
+        let root_tok = ac
+            .authenticate(etcdserverpb::AuthenticateRequest {
+                name: "root".into(),
+                password: "rootpass".into(),
+            })
+            .await
+            .expect("root login")
+            .into_inner()
+            .token;
+        let alice_tok = ac
+            .authenticate(etcdserverpb::AuthenticateRequest {
+                name: "alice".into(),
+                password: "alicepass".into(),
+            })
+            .await
+            .expect("alice login")
+            .into_inner()
+            .token;
+
+        // 2. Root opens coalesced watch on `/secret/` -> succeeds; Alice attempts SAME prefix -> MUST NOT share!
+        let (r_tx, r_rx) = mpsc::channel(4);
+        r_tx.send(etcdserverpb::WatchRequest {
+            request_union: Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                etcdserverpb::WatchCreateRequest {
+                    key: Bytes::from_static(b"/secret/"),
+                    range_end: Bytes::from_static(b"/secret0"),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("root watch req");
+        let mut r_stream = WatchClient::new(ch.clone())
+            .watch(with_token(ReceiverStream::new(r_rx), Some(&root_tok)))
+            .await
+            .expect("root watch")
+            .into_inner();
+        let r_created = r_stream
+            .next()
+            .await
+            .expect("root created")
+            .expect("root created ok");
+        assert!(r_created.created && !r_created.canceled);
+
+        let (a_tx, a_rx) = mpsc::channel(4);
+        a_tx.send(etcdserverpb::WatchRequest {
+            request_union: Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                etcdserverpb::WatchCreateRequest {
+                    key: Bytes::from_static(b"/secret/"),
+                    range_end: Bytes::from_static(b"/secret0"),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("alice watch req");
+        let mut a_stream = WatchClient::new(ch.clone())
+            .watch(with_token(ReceiverStream::new(a_rx), Some(&alice_tok)))
+            .await
+            .expect("alice watch stream")
+            .into_inner();
+        let a_resp = a_stream
+            .next()
+            .await
+            .expect("alice resp")
+            .expect("alice resp ok");
+        assert!(
+            a_resp.canceled,
+            "alice MUST NOT coalesce onto root's /secret/ watch stream!"
+        );
+        drop(a_tx);
+
+        // 3. Compaction cancel propagation check.
+        let mut kvc = KvClient::new(ch.clone());
+        let p1 = kvc
+            .put(with_token(
+                etcdserverpb::PutRequest {
+                    key: Bytes::from_static(b"/secret/k1"),
+                    value: Bytes::from_static(b"v1"),
+                    ..Default::default()
+                },
+                Some(&root_tok),
+            ))
+            .await
+            .expect("put k1")
+            .into_inner();
+        let rev1 = p1.header.expect("hdr").revision;
+        let p2 = kvc
+            .put(with_token(
+                etcdserverpb::PutRequest {
+                    key: Bytes::from_static(b"/secret/k2"),
+                    value: Bytes::from_static(b"v2"),
+                    ..Default::default()
+                },
+                Some(&root_tok),
+            ))
+            .await
+            .expect("put k2")
+            .into_inner();
+        let rev2 = p2.header.expect("hdr").revision;
+
+        // Verify root's stream got k1 & k2.
+        let mut got_pre = Vec::new();
+        while got_pre.len() < 2 {
+            let resp = r_stream.next().await.expect("ev").expect("ok");
+            for ev in resp.events {
+                got_pre.push(ev.kv.expect("kv").key);
+            }
+        }
+        assert_eq!(
+            got_pre,
+            vec![
+                Bytes::from_static(b"/secret/k1"),
+                Bytes::from_static(b"/secret/k2")
+            ]
+        );
+
+        kvc.compact(with_token(
+            etcdserverpb::CompactionRequest {
+                revision: rev2,
+                physical: true,
+            },
+            Some(&root_tok),
+        ))
+        .await
+        .expect("compact");
+        let (c_tx, c_rx) = mpsc::channel(4);
+        c_tx.send(etcdserverpb::WatchRequest {
+            request_union: Some(etcdserverpb::watch_request::RequestUnion::CreateRequest(
+                etcdserverpb::WatchCreateRequest {
+                    key: Bytes::from_static(b"/secret/"),
+                    range_end: Bytes::from_static(b"/secret0"),
+                    start_revision: rev1,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("compacted watch req");
+        let mut c_stream = WatchClient::new(ch.clone())
+            .watch(with_token(ReceiverStream::new(c_rx), Some(&root_tok)))
+            .await
+            .expect("compacted stream")
+            .into_inner();
+        let mut c_resp = c_stream.next().await.expect("compacted resp").expect("ok");
+        if c_resp.created && !c_resp.canceled {
+            c_resp = c_stream
+                .next()
+                .await
+                .expect("compacted cancel frame")
+                .expect("ok");
+        }
+        assert!(c_resp.canceled && c_resp.compact_revision >= rev2);
+        drop(c_tx);
+
+        // 4. Zero-loss upstream failover resume: kill whichever node holds the active upstream watcher!
+        let kill_idx = nodes
+            .iter()
+            .position(|n| n.metrics.watch_active_watchers.load(Ordering::Acquire) > 0)
+            .unwrap_or(0);
+        let _ = node_sds[kill_idx].send(true);
+        // Wait briefly for surviving 2 nodes to hold leadership and proxy to seamlessly resume at last_rev + 1!
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        for i in 3..=6 {
+            let key = Bytes::from(format!("/secret/post-failover-{i}"));
+            for _ in 0..20 {
+                if kvc
+                    .put(with_token(
+                        etcdserverpb::PutRequest {
+                            key: key.clone(),
+                            value: Bytes::from("after-kill"),
+                            ..Default::default()
+                        },
+                        Some(&root_tok),
+                    ))
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+
+        let mut got_post = Vec::new();
+        while got_post.len() < 4 {
+            let resp = tokio::time::timeout(Duration::from_secs(10), r_stream.next())
+                .await
+                .expect("post-failover watch event timeout")
+                .expect("stream ended")
+                .expect("ok");
+            for ev in resp.events {
+                got_post.push(ev.kv.expect("kv").key);
+            }
+        }
+        assert_eq!(
+            got_post,
+            vec![
+                Bytes::from_static(b"/secret/post-failover-3"),
+                Bytes::from_static(b"/secret/post-failover-4"),
+                Bytes::from_static(b"/secret/post-failover-5"),
+                Bytes::from_static(b"/secret/post-failover-6"),
+            ]
+        );
+        drop(r_tx);
+
+        let _ = psd_tx.send(true);
+        for tx in &node_sds {
+            let _ = tx.send(true);
+        }
+        let _ = proxy_task.await;
+        for st in srv_tasks {
+            let _ = st.await;
+        }
     }
 }

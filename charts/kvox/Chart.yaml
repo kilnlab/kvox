@@ -2,8 +2,8 @@ apiVersion: v2
 name: kvox
 description: High-performance etcd v3 wire-compatible distributed MVCC KV store engineered in Rust
 type: application
-version: 0.6.0
-appVersion: "0.6.0"
+version: 0.7.0
+appVersion: "0.7.0"
 home: https://github.com/kilnlab/kvox
 sources:
   - https://github.com/kilnlab/kvox

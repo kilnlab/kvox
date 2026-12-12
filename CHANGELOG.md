@@ -5,6 +5,40 @@ All notable changes to `kvox` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-12
+
+### Added
+- **Pure-Rust AES-256-GCM Encryption-at-Rest & Zero-Downtime Key Rotation (`kvox-storage/src/crypto.rs`, `wal.rs`, `cold_log.rs`, `snapshot.rs`, `kvox-server/src/snapshot_io.rs`, `tls.rs`)**:
+  - Added optional Kubernetes `EncryptionConfiguration`-compatible envelope encryption (`--encryption-config <yaml>`) powered by `ring::aead::AES_256_GCM` (100% safe Rust, zero `unsafe`, zero OpenSSL) supporting multi-KeyID rings (`providers[0]` active write key, remaining providers historical read keys) and `identity` plaintext migration/rollback.
+  - Covers every persistence surface with domain-separated AAD and unique 96-bit CSPRNG+counter nonces: WAL entry frames (`.wal`), ColdLog value & history blocks (`.vlog`), local full/delta snapshots (`MVC4`/`MVD2`), and `kvoxutl` offline `KSDB` v2 backups.
+  - Strictly fail-closed on 1-byte ciphertext tamper, missing KeyID, missing config, or wrong key with clear diagnostics; zero heap allocations and zero overhead when disabled.
+  - Supports zero-downtime online key rotation via `SIGHUP` / SHA-256 config watcher (`spawn_security_hot_reloader`, `kvox_encryption_key_rotations_total`), paired with `Compact + Defragment + Snapshot` rewriting so retired keys can be deleted cleanly before restart.
+  - Verified on real 3-node Linux 6.6 XFS (`fdatasync` + AMD EPYC AES-NI): **`-0.20%` to `-0.63%`** `Put c=256` overhead (`95,043` vs `95,436` QPS, well inside `≤ 5%`), **`0%`** `Range` read degradation, **0 plaintext occurrences** across `.wal`/`.vlog`/`.snap`/`.ksdb` (`make compat` §27), and **100-seed encryption/rotation/bitflip DST** (`1,200` bitflips rejected, `600` rotations, 0 violations).
+- **6-Parser Million-Input Fuzzing Suite & Permanent Regression Corpus (`fuzz/`, `crates/kvox-server/tests/parser_fuzz_regression.rs`, `make fuzz`)**:
+  - Added dual-mode structured/mutated fuzz harnesses (`cargo +nightly fuzz` targets in `fuzz/fuzz_targets/` + stable-Rust `make fuzz` / `make check` regression suite) across all 6 parsers exposed to untrusted input: HTTP/2 frames & state machine (`h2core/frames.rs`), RFC 7541 dynamic HPACK + Huffman (`hpack.rs`), zero-alloc `fast_proto` `RangeRequest` (`h2grpc/fast_proto.rs`), `KVPX` Peer Wire v2 (`kvox-consensus/src/wire.rs`), WAL frame recovery (`kvox-storage/src/codec.rs`), and pure-Rust ASN.1 DER X.509 `CommonName` extraction (`kvox-server/src/tls.rs`).
+  - Verified **≥ 1,000,000 inputs per target (6,000,000 total)** on both macOS and Linux x86_64 with **0 panics, 0 OOMs, 0 infinite loops, and 0 integer overflows**, locking high-coverage boundary corpora permanently into `make check`.
+- **SRE Offline Diagnostics (`kvoxutl inspect`/`verify`), Quorum-Safe `defrag --cluster` & JSONL Security Audit Log (`kvox-server/src/inspect.rs`, `audit.rs`, `bin/kvoxutl.rs`)**:
+  - `kvoxutl inspect --data-dir <dir> [--encryption-config] [--top N] [--prefix-depth D] [--json]`: 100% read-only offline analysis of WAL/ColdLog/Snapshot revision ranges, CRC32C/AEAD health, KeyID distribution, and Top-N key-prefix storage breakdown.
+  - `kvoxutl verify --data-dir <dir> [--encryption-config]`: full-disk CRC32C / AEAD / snapshot-chain consistency verification returning exact exit code `0` (healthy) or non-zero (corrupted/key mismatch).
+  - `kvoxutl defrag --endpoints ... --cluster`: quorum-safe orchestrated cluster defragmentation executing **Followers first and Leader last**, aborting immediately on any single-node failure.
+  - Optional non-blocking bounded-channel JSONL security audit log (`--audit-log-path`, `--audit-log-max-mb`, disabled by default with zero hot-path overhead) recording Auth login success/failure, RBAC denials, User/Role changes, Member changes, `MoveLeader`, `Defragment`, `Snapshot`, and encryption key rotation with automatic size rotation (`.jsonl.1`..`.10`) and strict zero-secret redaction (never logs passwords, keys, or Bearer tokens).
+  - Added `make compat` §28 verifying `kvoxutl inspect`/`verify`/`defrag --cluster` and real 1 MiB audit log rotation + redaction (`10,032` valid JSONL events, `0` secret/token leaks).
+- **`kvox proxy` Watch Coalescing, Bounded `gzip` Watch Bridge & `grpc.rs` 10-Submodule Decomposition (`proxy_watch.rs`, `h2core/bridge.rs`, `grpc/`)**:
+  - Implemented zero-loss same-prefix Watch Coalescing in `kvox proxy`: coalesces downstream watchers with identical `(WatchPrincipal, key, range_end, filters, prev_kv, fragment)` onto a single upstream Watch stream with automatic `last_rev + 1` failover resumption, authoritative compaction cancellation propagation, strict RBAC identity isolation (different Bearer tokens / cert CNs never share streams), and Prometheus metrics (`kvox_proxy_watch_*`).
+  - Verified on macOS and Linux (`make proxy-wan` §D): **1,000 downstream watchers → `1` backend active watcher** (**1,000× compression**, gate `≥ 200×`) with 25,000/25,000 events delivered lossless (`err=0`).
+  - Implemented bounded `flate2` `gzip` Watch frame decoding in `h2core/bridge.rs` (guarded against zip-bombs via `max_request_bytes`), eliminating the final non-intentional `unimplemented!`.
+  - Split the final monolithic file `crates/kvox-server/src/grpc.rs` (~4,745 LOC) into 10 focused submodules under `crates/kvox-server/src/grpc/{mod,kv,watch,lease,cluster,maintenance,auth,curp,lock_election,tests}.rs`.
+- **Real Linux 6.6 XFS Kernel/cgroup v2 Verification, CI `k8s-e2e` Gate & Helm Chart `0.7.0`**:
+  - Verified end-to-end on real Linux 6.6.119 XFS (`4C AMD EPYC`, `rustc 1.95.0`): `strace` kernel proof (`fallocate` 100% non-sparse, `48` `fdatasync`, `0` `.wal`/`.vlog` `fsync`, `10` `POSIX_FADV_DONTNEED`), real cgroup v2 hard memory ceiling (`MemoryMax=256M` & `MemoryMax=96M`, `MemorySwapMax=0`, `oom_kill == 0`, `PagedIndex` spilling + proactive `NOSPACE` self-healing), `h2spec 147/147` Plaintext & TLS, `make sim` **1,920/1,920 seeds**, `make compat` §1–§28, `make chaos` Phase A–D, `make k8s` (`kube-apiserver v1.37.0`), `make proxy-wan`, and refreshed authoritative Linux `v0.7.0` benchmarks in `BENCHMARK_REPORT.md` §8 (3-node Follower `ReadIndex` **1.17M QPS**, `Put c=512` **115.2k QPS** [**5.02×** `etcd`], Full mTLS `Range` **274.8k QPS** [**17.58×** `etcd`], post-load RSS **-53.4%** vs `etcd`).
+  - Added dedicated `k8s-e2e` GitHub Actions job (`ubuntu-latest`, caching `kube-apiserver v1.37.0` & `kubectl`) to `.github/workflows/ci.yml`.
+  - Upgraded `charts/kvox/` to `0.7.0` with `encryption` Secret mounting, `auditLog` configuration (compatible with `readOnlyRootFilesystem: true`), and optional `backupCronJob` template (`kvoxutl migrate` + retention pruning), verified via `make helm-lint`.
+
+### Fixed
+- **DoS Panic on Multi-Byte UTF-8 `grpc-timeout` (`h2grpc/mod.rs`)**: Added `!s.is_ascii()` validation before `split_at(s.len() - 1)` in `parse_grpc_timeout` (caught during 6-parser fuzz audit).
+- **DoS Instant Overflow Panic on Extreme `grpc-timeout` (`h2core/frames.rs`)**: Clamped `grpc-timeout` to 1 year and switched to `Instant::checked_add` (caught during 6-parser fuzz audit).
+- **Historical Watch Compaction Bypass in `kvox proxy` (`proxy_watch.rs`)**: Ensured `start_revision > 0` always hits the backend authoritatively so compacted revisions return etcd's exact 2-frame `created` + `canceled(compact_revision)` sequence rather than serving stale ring-buffer entries.
+- **Rust 1.95 Clippy Compliance & Root-Safe WAL Poison Test**: Resolved `clippy::collapsible_match` and `clippy::result_large_err` lints on Rust 1.95.0 (`wal.rs`, `config.rs`, `h2core/{bridge,frames}.rs`), and hardened `test_p0_wal_persist_failure_poisons_node_fail_closed` with directory blockers (`EISDIR`) so it passes reliably under both root (`CAP_DAC_OVERRIDE`) and non-root Linux environments.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added

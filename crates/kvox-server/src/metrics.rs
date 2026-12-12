@@ -143,6 +143,10 @@ pub struct ServerMetrics {
     pub watch_events_sent_total: AtomicU64,
     pub watch_slow_recoveries_total: AtomicU64,
     pub tls_reloads_total: AtomicU64,
+    pub encryption_enabled: AtomicU64,
+    pub encryption_key_rotations_total: AtomicU64,
+    pub audit_events_total: AtomicU64,
+    pub audit_events_dropped_total: AtomicU64,
     pub process_rss_bytes: AtomicU64,
     pub memory_budget_bytes: AtomicU64,
     pub disk_avail_bytes: AtomicU64,
@@ -264,7 +268,15 @@ impl ServerMetrics {
              # TYPE kvox_connections_rejected_total counter\n\
              kvox_connections_rejected_total {}\n\
              # TYPE kvox_inflight_rejected_total counter\n\
-             kvox_inflight_rejected_total {}\n",
+             kvox_inflight_rejected_total {}\n\
+             # TYPE kvox_encryption_enabled gauge\n\
+             kvox_encryption_enabled {}\n\
+             # TYPE kvox_encryption_key_rotations_total counter\n\
+             kvox_encryption_key_rotations_total {}\n\
+             # TYPE kvox_audit_events_total counter\n\
+             kvox_audit_events_total {}\n\
+             # TYPE kvox_audit_events_dropped_total counter\n\
+             kvox_audit_events_dropped_total {}\n",
             self.kv_range_total.load(Ordering::Relaxed),
             self.kv_put_total.load(Ordering::Relaxed),
             self.kv_delete_total.load(Ordering::Relaxed),
@@ -309,6 +321,10 @@ impl ServerMetrics {
             self.auto_compactions_total.load(Ordering::Relaxed),
             self.connections_rejected_total.load(Ordering::Relaxed),
             self.inflight_rejected_total.load(Ordering::Relaxed),
+            self.encryption_enabled.load(Ordering::Relaxed),
+            self.encryption_key_rotations_total.load(Ordering::Relaxed),
+            self.audit_events_total.load(Ordering::Relaxed),
+            self.audit_events_dropped_total.load(Ordering::Relaxed),
         );
 
         // WAL fsync duration Prometheus histogram

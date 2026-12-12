@@ -18,7 +18,9 @@ use kvox_mvcc::{
     MvccStore, PutCmd, RangeCmd, StateMachineCommand, TxnCmd, TxnOp,
 };
 use kvox_storage::{
-    MemColdLog, SyncMode, Wal, WalConfig, WalCurpSpec, WalEntry, WalHardState, WalRecord,
+    verify_snapshot_streaming_with_encryption, EncryptionConfig, EncryptionKeySpec,
+    EncryptionProvider, MemColdLog, Snapshot, SnapshotStore, StorageError, SyncMode, Wal,
+    WalConfig, WalCurpSpec, WalEntry, WalHardState, WalRecord,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -95,7 +97,10 @@ fn decode_sim_wal_entry(e: WalEntry) -> LogEntry {
 struct RealWalBacking {
     _dir: tempfile::TempDir,
     wal_dir: PathBuf,
+    snap_dir: PathBuf,
     wal: Option<Wal>,
+    snap_store: Option<SnapshotStore>,
+    encryption: Option<Arc<EncryptionProvider>>,
     last_persisted_term: Term,
     last_persisted_voted_for: Option<NodeId>,
     segments_purged: usize,
@@ -113,21 +118,175 @@ impl std::fmt::Debug for RealWalBacking {
 }
 
 impl RealWalBacking {
-    fn new() -> Result<Self, String> {
+    fn new(encryption: Option<Arc<EncryptionProvider>>) -> Result<Self, String> {
         let dir = tempfile::tempdir().map_err(|e| format!("tempdir failed: {e}"))?;
         let wal_dir = dir.path().join("wal");
+        let snap_dir = dir.path().join("snap");
         let mut wcfg = WalConfig::new(wal_dir.clone(), SyncMode::None);
         wcfg.segment_size = SIM_WAL_SEGMENT_BYTES;
+        wcfg.encryption = encryption.clone();
         let (wal, _rec) = Wal::open(wcfg).map_err(|e| format!("Wal::open init failed: {e}"))?;
+        let snap_store = if encryption.is_some() {
+            Some(
+                SnapshotStore::open_with_encryption(
+                    snap_dir.clone(),
+                    SyncMode::None,
+                    encryption.clone(),
+                )
+                .map_err(|e| format!("SnapshotStore::open init failed: {e}"))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             _dir: dir,
             wal_dir,
+            snap_dir,
             wal: Some(wal),
+            snap_store,
+            encryption,
             last_persisted_term: 0,
             last_persisted_voted_for: None,
             segments_purged: 0,
             torn_tails_injected: 0,
         })
+    }
+
+    fn rotate_wal(&mut self) -> Result<(), String> {
+        if let Some(ref mut wal) = self.wal {
+            wal.rotate_segment_now()
+                .map_err(|e| format!("real WAL rotate_segment_now failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn save_encrypted_snapshot(&self, snap: &Snapshot) -> Result<(), String> {
+        if let Some(ref ss) = self.snap_store {
+            ss.save(snap)
+                .map_err(|e| format!("encrypted SnapshotStore::save failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn scan_disk_zero_plaintext(&self, secret: &[u8]) -> Result<(), String> {
+        for dir in [&self.wal_dir, &self.snap_dir] {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let raw = fs::read(&p)
+                        .map_err(|e| format!("failed to scan '{}': {e}", p.display()))?;
+                    if raw.windows(secret.len()).any(|w| w == secret) {
+                        return Err(format!(
+                            "SECURITY VIOLATION: plaintext secret leaked into '{}'",
+                            p.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adversarially verifies on temporary copies that:
+    /// 1) 1-bit ciphertext flip + recomputed CRC32C in `.snap` AND `.wal` fails closed (`Encryption`),
+    /// 2) opening encrypted `.snap`/`.wal` WITHOUT `--encryption-config` fails closed (`Encryption`).
+    fn verify_adversarial_tamper_rejected(&self) -> Result<usize, String> {
+        let mut checks = 0usize;
+        let tmp = tempfile::tempdir().map_err(|e| format!("tamper tempdir: {e}"))?;
+
+        // 1. Snapshot V4 tamper + missing-key rejection
+        if let Some(ref ss) = self.snap_store {
+            if let Some((base, _)) = ss
+                .open_latest_chain_streaming()
+                .map_err(|e| format!("open_latest_chain_streaming before tamper failed: {e}"))?
+            {
+                // Missing key must fail closed
+                if !matches!(
+                    verify_snapshot_streaming_with_encryption(&base.path, None),
+                    Err(StorageError::Encryption(_))
+                ) {
+                    return Err("opening encrypted V4 snapshot without key must fail closed".into());
+                }
+                checks += 1;
+
+                // 1-bit flip in ciphertext + recomputed outer CRC32C must fail AEAD
+                let mut raw = fs::read(&base.path).map_err(|e| format!("read snap: {e}"))?;
+                if raw.len() > 28 {
+                    let tamper_pos = raw.len() - 25;
+                    raw[tamper_pos] ^= 0x04;
+                    let crc_pos = raw.len() - 4;
+                    let mut h = crc32fast::Hasher::new();
+                    h.update(&raw[..crc_pos]);
+                    raw[crc_pos..].copy_from_slice(&h.finalize().to_le_bytes());
+                    let bad_snap = tmp.path().join("tampered.bin");
+                    fs::write(&bad_snap, &raw).map_err(|e| format!("write tampered snap: {e}"))?;
+                    if !matches!(
+                        verify_snapshot_streaming_with_encryption(
+                            &bad_snap,
+                            self.encryption.clone()
+                        ),
+                        Err(StorageError::Encryption(_))
+                    ) {
+                        return Err(
+                            "1-bit ciphertext tamper in V4 snapshot must fail closed with AEAD error"
+                                .into(),
+                        );
+                    }
+                    checks += 1;
+                }
+            }
+        }
+
+        // 2. WAL tamper + missing-key rejection
+        if let Ok(mut ids) = kvox_storage::wal::list_segment_ids(&self.wal_dir) {
+            ids.sort_unstable();
+            if let Some(&seg_id) = ids.last() {
+                let src = kvox_storage::wal::segment_path(&self.wal_dir, seg_id);
+                let mut raw = fs::read(&src).map_err(|e| format!("read wal: {e}"))?;
+                if raw.len() >= 12 && &raw[0..2] == b"RW" {
+                    let wal_no_key_dir = tmp.path().join("wal-nokey");
+                    fs::create_dir_all(&wal_no_key_dir).map_err(|e| e.to_string())?;
+                    fs::write(
+                        kvox_storage::wal::segment_path(&wal_no_key_dir, seg_id),
+                        &raw,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let mut plain_cfg = WalConfig::new(wal_no_key_dir, SyncMode::None);
+                    plain_cfg.segment_size = SIM_WAL_SEGMENT_BYTES;
+                    if !matches!(Wal::open(plain_cfg), Err(StorageError::Encryption(_))) {
+                        return Err("opening encrypted WAL without key must fail closed".into());
+                    }
+                    checks += 1;
+
+                    let plen = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+                    if 12 + plen <= raw.len() && plen >= 16 {
+                        raw[12 + plen - 1] ^= 0x01;
+                        let mut h = crc32fast::Hasher::new();
+                        h.update(&raw[2..8]);
+                        h.update(&raw[12..12 + plen]);
+                        raw[8..12].copy_from_slice(&h.finalize().to_le_bytes());
+                        let wal_bad_dir = tmp.path().join("wal-tampered");
+                        fs::create_dir_all(&wal_bad_dir).map_err(|e| e.to_string())?;
+                        fs::write(kvox_storage::wal::segment_path(&wal_bad_dir, seg_id), &raw)
+                            .map_err(|e| e.to_string())?;
+                        let mut enc_cfg = WalConfig::new(wal_bad_dir, SyncMode::None);
+                        enc_cfg.segment_size = SIM_WAL_SEGMENT_BYTES;
+                        enc_cfg.encryption = self.encryption.clone();
+                        if !matches!(Wal::open(enc_cfg), Err(StorageError::Encryption(_))) {
+                            return Err(
+                                "1-bit ciphertext tamper in WAL with recomputed CRC must fail AEAD"
+                                    .into(),
+                            );
+                        }
+                        checks += 1;
+                    }
+                }
+            }
+        }
+        Ok(checks)
     }
 
     fn append_batch(&mut self, batch: &PersistBatch) -> Result<(), String> {
@@ -191,7 +350,7 @@ impl RealWalBacking {
     fn purge_before(&mut self, snap_idx: LogIndex) -> Result<(), String> {
         if let Some(ref mut wal) = self.wal {
             let purged = wal
-                .purge_before(snap_idx)
+                .purge_before_sync(snap_idx)
                 .map_err(|e| format!("real WAL purge_before({snap_idx}) failed: {e}"))?;
             self.segments_purged += purged;
         }
@@ -235,9 +394,15 @@ impl RealWalBacking {
     > {
         let mut wcfg = WalConfig::new(self.wal_dir.clone(), SyncMode::None);
         wcfg.segment_size = SIM_WAL_SEGMENT_BYTES;
+        wcfg.encryption = self.encryption.clone();
         let (wal, rec) = Wal::open(wcfg)
             .map_err(|e| format!("node {node_id}: real Wal::open after crash failed: {e}"))?;
         self.wal = Some(wal);
+        if let Some(ref ss) = self.snap_store {
+            let _ = ss.open_latest_chain_streaming().map_err(|e| {
+                format!("node {node_id}: encrypted SnapshotStore recovery failed after crash: {e}")
+            })?;
+        }
 
         let hs = rec.hard_state.map(|h| HardState {
             term: h.term,
@@ -476,6 +641,10 @@ struct SimNode {
     /// Simulated Watch subscribers verifying monotonic delivery & `Compacted` errors.
     watch_cursors: Vec<SimWatchCursor>,
     deltas_since_full: usize,
+    /// Optional AES-256-GCM Encryption-at-Rest provider for encrypted WAL, ColdLog, and Snapshots.
+    encryption: Option<Arc<EncryptionProvider>>,
+    /// Tracks key-rotation phase on this node: 0 = key-1, 1 = [key-2, key-1], 2 = [key-2] only.
+    encryption_stage: u8,
 }
 
 impl SimNode {
@@ -485,6 +654,7 @@ impl SimNode {
         mvcc_cfg: MvccConfig,
         use_real_wal: bool,
         use_streaming_snapshots: bool,
+        encryption: Option<Arc<EncryptionProvider>>,
     ) -> Result<Self, String> {
         Self::new_at(
             cfg,
@@ -493,6 +663,7 @@ impl SimNode {
             mvcc_cfg,
             use_real_wal,
             use_streaming_snapshots,
+            encryption,
         )
     }
 
@@ -503,14 +674,15 @@ impl SimNode {
         mvcc_cfg: MvccConfig,
         use_real_wal: bool,
         use_streaming_snapshots: bool,
+        encryption: Option<Arc<EncryptionProvider>>,
     ) -> Result<Self, String> {
         let local_ms = (start_global_ms.saturating_mul(clock_rate_ppm)) / 1_000_000;
         let core = RaftCore::new(cfg.clone(), local_ms, None, None, Vec::new(), Vec::new());
-        let cold = Arc::new(MemColdLog::new(2048));
+        let cold = Arc::new(MemColdLog::with_encryption(2048, encryption.clone()));
         let mvcc = MvccStore::with_cold_backend(Arc::clone(&cold) as _, mvcc_cfg.clone());
         let mut disk = SimDisk::default();
-        if use_real_wal {
-            disk.real_wal = Some(RealWalBacking::new()?);
+        if use_real_wal || encryption.is_some() {
+            disk.real_wal = Some(RealWalBacking::new(encryption.clone())?);
         }
         let watch_cursors = vec![
             SimWatchCursor {
@@ -547,6 +719,8 @@ impl SimNode {
             incoming_stream_snap: None,
             watch_cursors,
             deltas_since_full: 0,
+            encryption,
+            encryption_stage: 0,
         })
     }
 
@@ -750,6 +924,10 @@ pub struct SimConfig {
     pub snapshot_log_bytes_threshold: u64,
     /// When `> 0`, configure tight `MvccConfig::memory_budget_bytes` to stress `PagedIndex` spilling.
     pub tight_memory_budget_bytes: usize,
+    /// Enable pure-Rust AES-256-GCM Encryption-at-Rest across real WAL, ColdLog, and V4 Snapshots,
+    /// exercising live key rotation (`key-1` -> `[key-2, key-1]` -> `[key-2]`), zero-plaintext disk
+    /// scans, and 1-bit ciphertext tamper fail-closed rejection under crash recovery!
+    pub enable_encryption_at_rest: bool,
 }
 
 impl SimConfig {
@@ -784,6 +962,7 @@ impl SimConfig {
             large_value_bytes: 0,
             snapshot_log_bytes_threshold: 0,
             tight_memory_budget_bytes: 0,
+            enable_encryption_at_rest: false,
         }
     }
 }
@@ -825,6 +1004,8 @@ pub struct SimReport {
     pub leases_exercised: usize,
     pub auth_ops_exercised: usize,
     pub historical_revs_verified: usize,
+    pub encryption_rotations: usize,
+    pub ciphertext_bitflips_rejected: usize,
     pub final_commit_index: LogIndex,
     pub final_kv_hash: u32,
 }
@@ -843,6 +1024,14 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
     let mut rng = SmallRng::seed_from_u64(cfg.seed);
     let peers: Vec<NodeId> = (1..=(cfg.num_nodes as u64)).collect();
 
+    let dst_key1 = EncryptionKeySpec {
+        name: "dst-key-v1".into(),
+        secret: [0xA1u8; 32],
+    };
+    let dst_key2 = EncryptionKeySpec {
+        name: "dst-key-v2".into(),
+        secret: [0xB2u8; 32],
+    };
     let mvcc_cfg = sim_mvcc_config(cfg.tight_memory_budget_bytes);
     let mut nodes: Vec<SimNode> = Vec::with_capacity(peers.len());
     for &id in &peers {
@@ -861,12 +1050,23 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         } else {
             1_000_000
         };
+        let node_enc = if cfg.enable_encryption_at_rest {
+            let ecfg = EncryptionConfig::from_aesgcm_keys(vec![dst_key1.clone()], false)
+                .map_err(|e| format!("DST encryption init failed: {e}"))?;
+            Some(
+                EncryptionProvider::from_config_deterministic(&ecfg, cfg.seed ^ (id * 0x9E37_79B9))
+                    .map_err(|e| format!("DST encryption provider failed: {e}"))?,
+            )
+        } else {
+            None
+        };
         nodes.push(SimNode::new(
             rcfg,
             rate,
             mvcc_cfg.clone(),
             cfg.use_real_wal,
             cfg.enable_streaming_snapshots,
+            node_enc,
         )?);
     }
 
@@ -910,6 +1110,8 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
     let mut watch_compacted_caught = 0usize;
     let mut leases_exercised = 0usize;
     let mut auth_ops_exercised = 0usize;
+    let mut encryption_rotations = 0usize;
+    let mut ciphertext_bitflips_rejected = 0usize;
     let mut next_lease_id: i64 = 100;
     let mut active_sim_leases: Vec<i64> = Vec::new();
     let mut auth_stage: u32 = 0;
@@ -1082,6 +1284,22 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                             } else {
                                 1_000_000
                             };
+                            let learner_enc = if cfg.enable_encryption_at_rest {
+                                let ecfg = EncryptionConfig::from_aesgcm_keys(
+                                    vec![dst_key2.clone(), dst_key1.clone()],
+                                    false,
+                                )
+                                .map_err(|e| format!("learner enc cfg: {e}"))?;
+                                Some(
+                                    EncryptionProvider::from_config_deterministic(
+                                        &ecfg,
+                                        cfg.seed ^ (new_id * 0x9E37_79B9),
+                                    )
+                                    .map_err(|e| format!("learner enc prov: {e}"))?,
+                                )
+                            } else {
+                                None
+                            };
                             nodes.push(SimNode::new_at(
                                 rcfg,
                                 rate,
@@ -1089,6 +1307,7 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                                 mvcc_cfg.clone(),
                                 cfg.use_real_wal,
                                 cfg.enable_streaming_snapshots,
+                                learner_enc,
                             )?);
                             let new_idx = nodes.len() - 1;
                             if cfg.enable_crashes && !any_crashed && rng.gen_bool(0.45) {
@@ -2596,6 +2815,57 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
                 paged_blocks_peak = paged_blocks_peak.max(n.mvcc.paged_block_count());
             }
 
+            // Live online AES-256-GCM key rotation under chaos:
+            // Stage 0 -> Stage 1 ([key-2, key-1] + WAL rotate + defrag + Full V4 snapshot + WAL/Cold GC)
+            // Stage 1 -> Stage 2 ([key-2] ONLY once all Raft entries <= applied_index are covered!)
+            if cfg.enable_encryption_at_rest
+                && now_ms >= cfg.duration_ms / 3
+                && n.encryption_stage == 0
+                && n.applied_index > 0
+            {
+                if let Some(enc) = n.encryption.clone() {
+                    let rot_cfg = EncryptionConfig::from_aesgcm_keys(
+                        vec![dst_key2.clone(), dst_key1.clone()],
+                        false,
+                    )
+                    .map_err(|e| format!("node {} key rotation cfg: {e}", n.id))?;
+                    enc.update_config(&rot_cfg)
+                        .map_err(|e| format!("node {} key rotation update: {e}", n.id))?;
+                    if let Some(ref mut rw) = n.disk.real_wal {
+                        rw.rotate_wal()?;
+                    }
+                    n.mvcc
+                        .defragment_rewrite()
+                        .map_err(|e| format!("node {} pre-rotation defrag failed: {e}", n.id))?;
+                    take_sim_local_snapshot(n, true, &mut snapshots_full, &mut snapshots_delta)?;
+                    let _ = n.mvcc.gc_cold_segments();
+                    n.encryption_stage = 1;
+                    encryption_rotations += 1;
+                }
+            } else if cfg.enable_encryption_at_rest
+                && now_ms >= (cfg.duration_ms * 2) / 3
+                && n.encryption_stage == 1
+                && n.applied_index >= n.core.last_log_index()
+                && n.disk_queue.is_empty()
+            {
+                if let Some(enc) = n.encryption.clone() {
+                    if let Some(ref mut rw) = n.disk.real_wal {
+                        rw.rotate_wal()?;
+                    }
+                    n.mvcc
+                        .defragment_rewrite()
+                        .map_err(|e| format!("node {} retire-key1 defrag failed: {e}", n.id))?;
+                    take_sim_local_snapshot(n, true, &mut snapshots_full, &mut snapshots_delta)?;
+                    let _ = n.mvcc.gc_cold_segments();
+                    let k2_only = EncryptionConfig::from_aesgcm_keys(vec![dst_key2.clone()], false)
+                        .map_err(|e| format!("node {} retire-key1 cfg: {e}", n.id))?;
+                    enc.update_config(&k2_only)
+                        .map_err(|e| format!("node {} retire-key1 update: {e}", n.id))?;
+                    n.encryption_stage = 2;
+                    encryption_rotations += 1;
+                }
+            }
+
             // Dual-threshold snapshot trigger: `RaftLog` byte ceiling OR staggered entry interval!
             let hit_byte_snap = cfg.enable_snapshots
                 && cfg.snapshot_log_bytes_threshold > 0
@@ -2949,6 +3219,85 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         return Err(diag);
     }
 
+    // 11b. Encryption-at-Rest final verification:
+    //      - Ensure every active node completes full rotation to [dst-key-v2] ONLY (dropping key-1),
+    //      - Binary-scan ALL .wal, .snap, and MemColdLog raw segments for 0 plaintext leaks,
+    //      - Adversarially flip 1 ciphertext bit (+ recomputed CRC) & drop key -> fail-closed,
+    //      - Crash & restart EVERY node on [dst-key-v2] ONLY and confirm identical KV hash!
+    if cfg.enable_encryption_at_rest {
+        let k2_only = EncryptionConfig::from_aesgcm_keys(vec![dst_key2.clone()], false)
+            .map_err(|e| format!("final k2-only cfg: {e}"))?;
+        let k2_with_k1 =
+            EncryptionConfig::from_aesgcm_keys(vec![dst_key2.clone(), dst_key1.clone()], false)
+                .map_err(|e| format!("final k2+k1 cfg: {e}"))?;
+        let secret_probe = b"val-00";
+        for &idx in &active_indices {
+            let n = &mut nodes[idx];
+            if n.encryption_stage < 2 {
+                if let Some(enc) = n.encryption.clone() {
+                    if n.encryption_stage == 0 {
+                        enc.update_config(&k2_with_k1)
+                            .map_err(|e| format!("final rot stage1 node {}: {e}", n.id))?;
+                    }
+                    if let Some(ref mut rw) = n.disk.real_wal {
+                        rw.rotate_wal()?;
+                    }
+                    n.mvcc
+                        .defragment_rewrite()
+                        .map_err(|e| format!("final rot defrag node {}: {e}", n.id))?;
+                    take_sim_local_snapshot(n, true, &mut snapshots_full, &mut snapshots_delta)?;
+                    let _ = n.mvcc.gc_cold_segments();
+                    enc.update_config(&k2_only)
+                        .map_err(|e| format!("final rot stage2 node {}: {e}", n.id))?;
+                    n.encryption_stage = 2;
+                    encryption_rotations += 1;
+                }
+            }
+            if let Some(ref rw) = n.disk.real_wal {
+                rw.scan_disk_zero_plaintext(secret_probe)?;
+                ciphertext_bitflips_rejected += rw.verify_adversarial_tamper_rejected()?;
+            }
+            for (seg_id, raw) in n.cold.snapshot_raw_segments() {
+                if raw.windows(secret_probe.len()).any(|w| w == secret_probe) {
+                    return Err(format!(
+                        "seed {}: SECURITY VIOLATION: plaintext value leaked into encrypted MemColdLog seg {seg_id} on node {}",
+                        cfg.seed, n.id
+                    ));
+                }
+            }
+            // Full cold restart on [dst-key-v2] ONLY (old key-1 deleted!), restoring BOTH the
+            // encrypted V4 snapshot AND replaying all post-snapshot encrypted WAL entries up to
+            // `base_commit`, proving 100% recovery without key-1!
+            let mut dummy_hist = Vec::new();
+            n.crash(cfg.duration_ms + 5000, &mut dummy_hist, false);
+            n.restart(cfg.duration_ms + 5000)?;
+            let post_snap_idx = n.applied_index;
+            if let Some(ref mut rw) = n.disk.real_wal {
+                let (_, _, recovered_entries, _) = rw.reopen_and_recover(n.id)?;
+                for e in recovered_entries {
+                    if e.index > post_snap_idx
+                        && e.index <= base_commit
+                        && e.entry_type == EntryType::Normal
+                        && !e.data.is_empty()
+                    {
+                        if let Ok(cmd) = StateMachineCommand::decode(e.data) {
+                            let _ = n.mvcc.apply(&cmd);
+                        }
+                    }
+                }
+            }
+            let (post_hash, _, _) = n.mvcc.hash_kv(0).map_err(|e| {
+                format!("post-rotation restart hash_kv failed on node {}: {e}", n.id)
+            })?;
+            if post_hash != base_hash {
+                return Err(format!(
+                    "seed {}: post-key-rotation restart hash mismatch on node {}: expected {base_hash}, got {post_hash}",
+                    cfg.seed, n.id
+                ));
+            }
+        }
+    }
+
     let completed_ops = history
         .iter()
         .filter(|e| e.result != OpResult::Indeterminate)
@@ -3004,6 +3353,8 @@ pub fn run_simulation(cfg: SimConfig) -> Result<SimReport, String> {
         leases_exercised,
         auth_ops_exercised,
         historical_revs_verified,
+        encryption_rotations,
+        ciphertext_bitflips_rejected,
         final_commit_index: base_commit,
         final_kv_hash: base_hash,
     })
@@ -3083,12 +3434,28 @@ fn take_sim_local_snapshot(
         env_cc.as_ref().or(Some(&cluster_cfg)),
         &local_data,
     );
+    let base_snap_idx = n
+        .disk
+        .local_base_snapshot
+        .as_ref()
+        .map_or(0, |(i, _, _)| *i);
     if is_full {
+        if let Some(ref rw) = n.disk.real_wal {
+            rw.save_encrypted_snapshot(&Snapshot::full(snap_idx, snap_term, local_env.clone()))?;
+        }
         n.disk.local_base_snapshot = Some((snap_idx, snap_term, local_env));
         n.disk.local_deltas.clear();
         n.deltas_since_full = 0;
         *snapshots_full += 1;
     } else {
+        if let Some(ref rw) = n.disk.real_wal {
+            rw.save_encrypted_snapshot(&Snapshot::delta(
+                snap_idx,
+                snap_term,
+                base_snap_idx,
+                local_env.clone(),
+            ))?;
+        }
         n.disk.local_deltas.push((snap_idx, snap_term, local_env));
         n.deltas_since_full += 1;
         *snapshots_delta += 1;
@@ -3876,5 +4243,47 @@ mod tests {
         );
         assert!(total_fast > 50);
         assert!(total_follower_reads > 1_000);
+    }
+
+    /// 100 randomized chaos seeds exercising **pure-Rust AES-256-GCM Encryption-at-Rest** across
+    /// real on-disk `.wal` segments, real V4 encrypted snapshots, and encrypted ColdLog:
+    /// - Mid-chaos live key rotation (`dst-key-v1` -> `[dst-key-v2, dst-key-v1]` -> `[dst-key-v2]`),
+    /// - Binary scan confirming **0 plaintext secret occurrences** in `.wal`/`.snap`/ColdLog,
+    /// - Adversarial 1-bit ciphertext flip (with recomputed CRC32C) & missing-key fail-closed checks,
+    /// - Full post-rotation crash & restart on `[dst-key-v2]` ONLY with 0 linearizability violations!
+    #[test]
+    fn dst_100_seeds_encryption_at_rest_key_rotation_and_bitflip_crash_recovery() {
+        let mut total_ops = 0usize;
+        let mut total_rotations = 0usize;
+        let mut total_bitflips_rejected = 0usize;
+        let mut total_crashes = 0usize;
+
+        for seed in 14001..=14100u64 {
+            let mut cfg = SimConfig::default_for_seed(seed);
+            cfg.duration_ms = 10_000;
+            cfg.use_real_wal = true;
+            cfg.enable_encryption_at_rest = true;
+            cfg.enable_streaming_snapshots = seed % 2 == 0;
+            cfg.enable_compaction_and_defrag = true;
+            cfg.enable_curp_ops = true;
+            let rep = run_simulation(cfg)
+                .unwrap_or_else(|err| panic!("ENCRYPTION-AT-REST DST seed {seed} failed: {err}"));
+            assert!(rep.completed_ops > 0);
+            assert!(rep.encryption_rotations >= 3);
+            assert!(rep.ciphertext_bitflips_rejected >= 6);
+            total_ops += rep.completed_ops;
+            total_rotations += rep.encryption_rotations;
+            total_bitflips_rejected += rep.ciphertext_bitflips_rejected;
+            total_crashes += rep.crashes_injected;
+        }
+
+        println!(
+            "ENCRYPTION-AT-REST+ROTATION+BITFLIP DST PASSED 100/100 seeds! completed_ops={total_ops}, \
+             key_rotations={total_rotations}, bitflips_rejected={total_bitflips_rejected}, \
+             crashes={total_crashes}"
+        );
+        assert!(total_rotations >= 300);
+        assert!(total_bitflips_rejected >= 600);
+        assert!(total_crashes > 20);
     }
 }
