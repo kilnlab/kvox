@@ -100,12 +100,24 @@ run_h2spec_check() {
     exit 1
   fi
   local summary
-  summary="$(echo "$out" | grep -E "tests, [0-9]+ passed" | tail -n 1 || true)"
+  summary="$(echo "$out" | grep -E "[0-9]+ tests, [0-9]+ passed, [0-9]+ skipped, [0-9]+ failed" | tail -n 1 || true)"
   echo "    ${label}: ${summary}"
-  if ! echo "$summary" | grep -qE "146 tests, 146 passed, 0 skipped, 0 failed"; then
-    echo "$out"
-    echo "FAIL: expected '146 tests, 146 passed, 0 skipped, 0 failed' for ${label}, got: '${summary}'" >&2
-    exit 1
+  if ! echo "$summary" | awk '
+    match($0, /([0-9]+) tests, ([0-9]+) passed, ([0-9]+) skipped, ([0-9]+) failed/, m) {
+      if (m[1] + 0 >= 146 && m[1] == m[2] && m[3] + 0 == 0 && m[4] + 0 == 0) exit 0
+    }
+    { exit 1 }
+  ' 2>/dev/null; then
+    # Fallback for BSD/macOS awk (which lacks 3-arg match)
+    if ! python3 -c '
+import re, sys
+m = re.search(r"(\d+) tests, (\d+) passed, (\d+) skipped, (\d+) failed", sys.argv[1])
+sys.exit(0 if m and int(m.group(1)) >= 146 and m.group(1) == m.group(2) and int(m.group(3)) == 0 and int(m.group(4)) == 0 else 1)
+' "$summary"; then
+      echo "$out"
+      echo "FAIL: expected >=146 tests with 100% passed, 0 skipped, 0 failed for ${label}, got: '${summary}'" >&2
+      exit 1
+    fi
   fi
 }
 
