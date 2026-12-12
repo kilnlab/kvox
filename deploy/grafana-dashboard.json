@@ -12,7 +12,7 @@
       }
     ]
   },
-  "description": "Production observability dashboard for kvox (v0.5.0+): QPS, p99/p999 RPC latency, WAL fsync latency, CURP 1-RTT & LeaseRead hit rates, MVCC hot/cold memory, Watch unsynced/fanout, Raft health, and TLS hot-reloads.",
+  "description": "Production observability dashboard for kvox (v0.6.0+): QPS, p99/p999 RPC latency, WAL fsync latency, CURP 1-RTT & LeaseRead hit rates, Follower ReadIndex & PeerForward scaling, h2core connections/Rapid Reset defense, MVCC hot/cold memory, Watch unsynced/fanout, Raft health, and TLS hot-reloads.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -219,6 +219,38 @@
         { "expr": "rate(kvox_watch_slow_recoveries_total[5m])", "legendFormat": "{{instance}} slow recoveries/s" }
       ],
       "title": "Watch Hub Fan-Out, Unsynced Backlog & Slow Recoveries",
+      "type": "timeseries"
+    },
+    {
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 31 },
+      "id": 104,
+      "title": "HTTP/2 Native Engine & Horizontal Follower Scaling",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "id": 40,
+      "targets": [
+        { "expr": "sum(rate(kvox_follower_read_index_total[1m]))", "legendFormat": "Cluster Follower ReadIndex QPS" },
+        { "expr": "sum(rate(kvox_peer_forward_writes_total[1m]))", "legendFormat": "Cluster Binary PeerForward Writes QPS" },
+        { "expr": "rate(kvox_follower_read_index_total[1m])", "legendFormat": "{{instance}} follower ReadIndex/s" }
+      ],
+      "title": "Follower Local ReadIndex & Binary PeerForward QPS",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "none" } },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "id": 41,
+      "targets": [
+        { "expr": "kvox_h2_active_connections", "legendFormat": "{{instance}} active H2 connections" },
+        { "expr": "kvox_h2_active_streams", "legendFormat": "{{instance}} active H2 streams" },
+        { "expr": "rate(kvox_h2_rapid_reset_rejected_total[1m])", "legendFormat": "{{instance}} Rapid Reset rejections/s" }
+      ],
+      "title": "h2core Connections, Streams & Rapid Reset Defense",
       "type": "timeseries"
     }
   ],

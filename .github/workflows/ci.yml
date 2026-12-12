@@ -49,7 +49,7 @@ jobs:
         run: make sim
 
   compat-and-chaos:
-    name: Compat (26-Section OOM/Disk/AutoCompact/DropIn/Mirror/mTLS/Auth/H2) & Live Chaos + Rolling Upgrade (ubuntu-latest)
+    name: h2spec (146/146), Compat (26-Section) & Live Chaos + Rolling Upgrade (ubuntu-latest)
     runs-on: ubuntu-latest
 
     steps:
@@ -75,6 +75,9 @@ jobs:
 
       - name: Build release binaries
         run: make build-release
+
+      - name: Run RFC 7540/7541 strict h2spec compliance gate (146/146 Plaintext & TLS)
+        run: bash scripts/test-h2spec.sh
 
       - name: Run full etcdctl v3 compatibility suite
         run: make compat

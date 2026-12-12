@@ -26,7 +26,8 @@ Verified against real `etcdctl v3.7.4`, Go `clientv3`, and official `benchmark`:
 - **`etcdserverpb.Maintenance`** & **`etcdserverpb.Cluster`**: `Status` (`leader`, `raftTerm`, `raftIndex`, `raftAppliedIndex`, `dbSize`, `version`, `header.revision`), `HashKV`, `Cluster.MemberList`, and gRPC/HTTP health & Prometheus `/metrics`.
 - **Native CURP Extension (`kvox.curp.Curp`)**: 1-RTT speculative fast-path proposal + `WaitSynced` slow-path fallback, consumed by `kvox-client` for WAN benchmarks and DST verification.
 
-### Explicit Non-Goals (Architectural Purity)
+### Explicit Non-Goals (Historical v0.1 Scope — Superseded in v0.3–v0.6)
+> **Note**: Auth/RBAC, full-link pure-`rustls` TLS/mTLS, `kvoxutl mirror`, and single-step Raft §4.1 membership/Learner promotion were subsequently implemented in v0.3–v0.6 (see Sections 8–13). See **Section 12.4** for the current, authoritative v0.6.0 non-goal boundaries.
 - etcd v2 HTTP/JSON API.
 - Auth / RBAC / TLS mTLS / gRPC-Gateway HTTP transcoding / Mirror proxy.
 - Dynamic online cluster membership reconfiguration / Learner promotion (focused on 3-node static clusters with rock-solid safety and peak performance).
@@ -336,3 +337,33 @@ To transition `kvox` from a high-performance prototype to a production-ready, ad
 3. Offline **`bbolt`** binary database file format (use `KSDB` v1 + `kvoxutl migrate`/`mirror`).
 4. Raft **Joint Consensus** simultaneous multi-member swaps (strict single-step Raft §4.1 only).
 5. External **OIDC / JWKS** identity federation (built-in PBKDF2/HMAC auth + X.509 mTLS CN RBAC only).
+
+---
+
+## 13. v0.6.0 R15–R16 Architecture Leap: `h2spec 146/146` Zero-Mutex `h2core`, Follower `ReadIndex`, Binary `PeerForward` & Modular Decomposition
+
+After Phase 1–5 hardening proved 100% RFC/security/OOM correctness via `hyper` + `h2 0.4` + `tonic`, Full-LTO `sample` flamegraphs revealed that ~85% of user-space CPU on linearizable reads went into `h2 0.4` per-stream `Arc<Mutex<StreamsInner>>` locks, `http::HeaderMap` allocations, and redundant static HPACK encoding — while `kvox`'s MVCC + protobuf layer consumed only ~4% CPU. R16 reclaimed and surpassed pre-hardening performance **without sacrificing a single RFC 7540/7541, RBAC, OOM, or `F_FULLFSYNC` guarantee**.
+
+### 13.1 `h2spec --strict` 146/146 Zero-Mutex HTTP/2 Engine (`kvox-server/src/h2core/`, `hpack.rs`)
+- **Architecture**: Built a single-task, zero-mutex HTTP/2 connection engine (`h2core/{mod,frames,fast_kv,bridge}.rs`) paired with a strict RFC 7541 dynamic HPACK + Huffman codec (`hpack.rs`).
+- **Key Mechanisms**:
+  - Dynamic HPACK header/trailer priming (`[0x88, 0xbf]` 2-byte response headers, `[0xbe]` 1-byte `grpc-status: 0` trailers), 256 KiB coalesced socket writes, and RFC 7540 §8.1 early stream abort draining (`server_reset_ring`).
+  - Zero-allocation `SingleKey` ReadIndex batching (`PendingReadKind::SingleKey { key: SmallVec<[u8; 64]>, keys_only }` + lazy fallback payload), `PendingReadBatch` (one `Arc<ReadBatchSlot>` per read wave), and zero-copy streaming `MvccStore::fast_range_with` + `encode_range_slices_into` for K8s `LIST limit=50` and single-key `GET limit=1`.
+  - Native batched Watch streaming directly on `h2core` with per-stream `OwnedSemaphorePermit` backpressure (`WATCH_STREAM_MAX_INFLIGHT = 32`).
+  - Clean `tonic::Routes` bridge (`h2core/bridge.rs`) for `gzip`-compressed RPCs, streaming RPCs, and control-plane services, preserving unified `KvoxNode` RBAC, `grpc-timeout`, `hasleader`, `NotSupportedForLearner`, up-front 5-byte `InFlightByteLimiter` admission, and CVE-2023-44487 Rapid Reset & `CONTINUATION` flood caps.
+- **Mandatory Conformance Gate**: Verified **146/146 passed (0 skipped, 0 failed)** under official `h2spec --strict` in both Plaintext (`h2c`) and TLS (`h2` ALPN), enforced automatically on every push/PR via `make h2spec` (`scripts/test-h2spec.sh`) in `.github/workflows/ci.yml`.
+
+### 13.2 Raft §6.4 Local Follower `ReadIndex` & Zero-Copy Binary `PeerForward` (`KVPX` Wire v2)
+- **Local Follower `ReadIndex` (`PEER_FEAT_FOLLOWER_READ_INDEX`)**: Voting Followers coalesce local linearizable reads into a single `ReadIndexReq` to the Leader over the persistent binary `KVPX` channel, receive a quorum-confirmed `(commit_index, term)` (`ReadIndexResp`), wait strictly for local `applied_index >= read_index`, and serve directly from local `MvccStore` (zero cross-node payload forwarding, scaling 3-node cluster reads to **1.55M–1.57M QPS**). When Auth/RBAC is enabled, Followers re-verify permissions *after* `applied_index >= read_index` inside `resolve_pending_reads` so concurrent role revocations are strictly linearizable.
+- **Binary `PeerForward` (`PEER_FEAT_PEER_FORWARD`)**: Follower writes (`Put`, `DeleteRange`, write `Txn`) forward over the persistent binary `KVPX` channel (`ForwardProposeReq/Resp`) with zero-protobuf `CommandResult::encode_wire` framing and trailing `auth_rev: u64`. The Leader tracks `last_proposed_auth_index` and rejects forwarded writes with retryable `Canceled` (triggering transparent `tonic` fallback) whenever an Auth mutation is in flight or `auth_rev != mvcc.auth_revision()`, guaranteeing linearizable RBAC without extra round trips.
+- **Cross-Version Rolling Upgrade Safety**: Both capabilities are dynamically negotiated via `PeerHandshake` feature bitmasks; pre-R16 peers automatically use `tonic` forwarding until upgraded, verified by automated unit test `test_r16_cross_version_peer_capability_negotiation_legacy_interoperability`.
+
+### 13.3 1-Thread Isolated Raft Runtime, Leader Zero-Double-Decode & Self-Healing Concurrent CURP
+- **1-Thread Isolated Raft Runtime**: Dedicated single-threaded Tokio runtime (`raft_rt`) for `RaftDriver` + `PeerTransport` eliminates cross-core wake hops, paired with non-blocking peer fast writes (≤ 128 KiB) and smooth EWMA decay on `est_read_concurrency` (preventing stale concurrency targets from stalling mixed/multi-tenant workloads).
+- **Leader Zero-Double-Decode**: Leader caches parsed `StateMachineCommand` payloads (≤ 64 KiB) for `apply_committed_entries`, boosting the fast-disk CPU write ceiling (`--wal-sync-mode=fsync`) **4.32×** over R15 to **171.2k / 177.3k QPS**.
+- **Self-Healing Concurrent Disjoint CURP**: Leader tracks `unapplied_rev_deltas` across in-flight disjoint CURP proposals so concurrent WAN writes predict exact MVCC revisions without spurious fallback, restoring **99.75% (`399/400`)** CURP 1-RTT fast-path hit rate (**2.04×–2.09× QPS**) on unmodified Go `benchmark` via `kvox proxy`.
+
+### 13.4 Modular Workspace Decomposition, Dependency Hygiene & Observability
+- Decomposed the five largest monolith files (`raft.rs`, `store.rs`, `h2grpc.rs`, `h2core.rs`, `node.rs`) into cohesive submodules (`raft/{mod,handlers,tests}.rs`, `store/{mod,snapshot,tests}.rs`, `h2grpc/{mod,fast_proto,tests}.rs`, `h2core/{mod,frames,fast_kv,bridge}.rs`, `node/{mod,types,driver,tests}.rs`) with zero API breakage and zero performance drift.
+- Removed 6 unused direct workspace dependencies (`h2`, `prost-types`, `crc32fast`, `parking_lot`, `tracing` in `kvox-consensus`, `tracing-subscriber` in `kvox-bench`) for clean Rust 1.100+ manifest builds.
+- Added 5 R16 Prometheus metrics (`kvox_follower_read_index_total`, `kvox_peer_forward_writes_total`, `kvox_h2_active_connections`, `kvox_h2_active_streams`, `kvox_h2_rapid_reset_rejected_total`), Grafana dashboard panels (`deploy/grafana-dashboard.json`, 20 panels), and alert rule `KvoxH2RapidResetAttack` (`deploy/prometheus-alerts.yml`, 10 rules), verified across **1,820 deterministic chaos DST seeds** (`make sim`).

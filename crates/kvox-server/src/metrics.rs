@@ -113,6 +113,11 @@ pub struct ServerMetrics {
     pub kv_compact_total: AtomicU64,
     pub lease_read_hits_total: AtomicU64,
     pub read_index_fallbacks_total: AtomicU64,
+    pub follower_read_index_total: AtomicU64,
+    pub peer_forward_writes_total: AtomicU64,
+    pub h2_active_connections: AtomicU64,
+    pub h2_active_streams: AtomicU64,
+    pub h2_rapid_reset_rejected_total: AtomicU64,
     pub curp_fast_path_total: AtomicU64,
     pub curp_slow_path_total: AtomicU64,
     pub raft_proposals_total: AtomicU64,
@@ -179,6 +184,21 @@ impl ServerMetrics {
              kvox_lease_read_hits_total {}\n\
              # TYPE kvox_read_index_fallbacks_total counter\n\
              kvox_read_index_fallbacks_total {}\n\
+             # HELP kvox_follower_read_index_total Total linearizable reads served locally by Voting Followers via Raft §6.4 ReadIndex\n\
+             # TYPE kvox_follower_read_index_total counter\n\
+             kvox_follower_read_index_total {}\n\
+             # HELP kvox_peer_forward_writes_total Total Follower-to-Leader writes forwarded over zero-copy KVPX binary peer transport\n\
+             # TYPE kvox_peer_forward_writes_total counter\n\
+             kvox_peer_forward_writes_total {}\n\
+             # HELP kvox_h2_active_connections Current active HTTP/2 client connections handled by h2core\n\
+             # TYPE kvox_h2_active_connections gauge\n\
+             kvox_h2_active_connections {}\n\
+             # HELP kvox_h2_active_streams Current active non-inline HTTP/2 streams on h2core\n\
+             # TYPE kvox_h2_active_streams gauge\n\
+             kvox_h2_active_streams {}\n\
+             # HELP kvox_h2_rapid_reset_rejected_total Connections rejected by CVE-2023-44487 Rapid Reset protection\n\
+             # TYPE kvox_h2_rapid_reset_rejected_total counter\n\
+             kvox_h2_rapid_reset_rejected_total {}\n\
              # TYPE kvox_curp_fast_path_total counter\n\
              kvox_curp_fast_path_total {}\n\
              # TYPE kvox_curp_slow_path_total counter\n\
@@ -252,6 +272,11 @@ impl ServerMetrics {
             self.kv_compact_total.load(Ordering::Relaxed),
             self.lease_read_hits_total.load(Ordering::Relaxed),
             self.read_index_fallbacks_total.load(Ordering::Relaxed),
+            self.follower_read_index_total.load(Ordering::Relaxed),
+            self.peer_forward_writes_total.load(Ordering::Relaxed),
+            self.h2_active_connections.load(Ordering::Relaxed),
+            self.h2_active_streams.load(Ordering::Relaxed),
+            self.h2_rapid_reset_rejected_total.load(Ordering::Relaxed),
             self.curp_fast_path_total.load(Ordering::Relaxed),
             self.curp_slow_path_total.load(Ordering::Relaxed),
             self.raft_proposals_total.load(Ordering::Relaxed),
@@ -518,6 +543,11 @@ mod tests {
         m.grpc_started_total.store(10, Ordering::Relaxed);
         m.grpc_handled_ok_total.store(9, Ordering::Relaxed);
         m.grpc_handled_err_total.store(1, Ordering::Relaxed);
+        m.follower_read_index_total.store(42, Ordering::Relaxed);
+        m.peer_forward_writes_total.store(17, Ordering::Relaxed);
+        m.h2_active_connections.store(8, Ordering::Relaxed);
+        m.h2_active_streams.store(64, Ordering::Relaxed);
+        m.h2_rapid_reset_rejected_total.store(3, Ordering::Relaxed);
         m.backend_commit_latency.observe_ns(500_000);
         m.grpc_handling_latency.observe_ns(750_000);
 
@@ -540,6 +570,11 @@ mod tests {
             "grpc_server_started_total{grpc_type=\"unary\"} 10",
             "grpc_server_handled_total{grpc_type=\"unary\",grpc_code=\"OK\"} 9",
             "grpc_server_handling_seconds_count 1",
+            "kvox_follower_read_index_total 42",
+            "kvox_peer_forward_writes_total 17",
+            "kvox_h2_active_connections 8",
+            "kvox_h2_active_streams 64",
+            "kvox_h2_rapid_reset_rejected_total 3",
         ] {
             assert!(
                 text.contains(required),

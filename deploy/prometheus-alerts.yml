@@ -86,3 +86,12 @@ groups:
         annotations:
           summary: "kvox LeaseRead fallback ratio > 10%"
           description: "Over 10% of linearizable reads are falling back from 0-RTT LeaseRead to quorum ReadIndex. Check heartbeat latency or election jitter."
+
+      - alert: KvoxH2RapidResetAttack
+        expr: increase(kvox_h2_rapid_reset_rejected_total[5m]) > 5
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "kvox HTTP/2 Rapid Reset (CVE-2023-44487) flood mitigated on {{ $labels.instance }}"
+          description: "Node {{ $labels.instance }} terminated {{ $value }} HTTP/2 connection(s) exceeding the Rapid Reset threshold in the last 5 minutes. Inspect client traffic for abuse or misbehaving retry loops."

@@ -47,6 +47,7 @@ jobs:
       - name: Install Linux build & cross-compile dependencies
         if: runner.os == 'Linux'
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources || true
           sudo apt-get update
           if [ "${{ matrix.cross_linux_arm64 }}" = "true" ]; then
             sudo apt-get install -y --no-install-recommends protobuf-compiler gcc-aarch64-linux-gnu libc6-dev-arm64-cross

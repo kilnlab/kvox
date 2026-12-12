@@ -725,10 +725,14 @@ pub enum RaftMessage {
         read_index: LogIndex,
     },
     /// Zero-copy Follower-to-Leader binary proposal forward over persistent `KVPX` peer socket.
+    /// `auth_rev` carries the Follower's local `MvccStore::auth_revision()` at RBAC validation
+    /// time (`0` when Auth/RBAC is disabled); Leader rejects with retryable fallback if Auth is
+    /// enabled and `auth_rev` differs or an Auth mutation is in flight.
     ForwardProposeReq {
         from: NodeId,
         req_id: u64,
         data: Bytes,
+        auth_rev: u64,
     },
     /// Leader-to-Follower binary proposal result response (`status == 0` => encoded `CommandResult`).
     ForwardProposeResp {
@@ -882,7 +886,7 @@ pub struct Ready {
     pub conf_changed: Option<ClusterConfig>,
     pub attr_announces: Vec<(NodeId, String, Vec<String>)>,
     pub alarm_reports: Vec<(NodeId, bool, u8)>,
-    pub forwarded_proposes: Vec<(NodeId, u64, Bytes)>,
+    pub forwarded_proposes: Vec<(NodeId, u64, Bytes, u64)>,
     pub forwarded_responses: Vec<(NodeId, u64, Term, u8, Bytes)>,
 }
 

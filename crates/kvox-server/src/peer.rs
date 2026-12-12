@@ -1902,4 +1902,128 @@ mod tests {
         let _ = sd1_tx.send(true);
         let _ = sd2b_tx.send(true);
     }
+
+    #[tokio::test]
+    async fn test_r16_cross_version_peer_capability_negotiation_legacy_interoperability() {
+        use kvox_consensus::wire::{
+            PEER_FEAT_FOLLOWER_READ_INDEX, PEER_FEAT_MEMBER_ATTRS, PEER_FEAT_PEER_CLOCK_ECHO,
+            PEER_FEAT_PEER_FORWARD, PEER_FEAT_STREAM_SNAPSHOT, PEER_WIRE_MAX_VERSION,
+            PEER_WIRE_MIN_VERSION,
+        };
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let (_sd_tx, mut sd_rx) = watch::channel(false);
+        let caps = Arc::new(RwLock::new(FxHashMap::default()));
+        let cc = Arc::new(RwLock::new(ClusterConfig::from_voters(&[1, 2, 3])));
+
+        // Phase 1: Legacy pre-R16 peer (node 2) connects advertising only v0.5 features
+        // (NO PEER_FEAT_FOLLOWER_READ_INDEX and NO PEER_FEAT_PEER_FORWARD).
+        let legacy_features =
+            PEER_FEAT_MEMBER_ATTRS | PEER_FEAT_PEER_CLOCK_ECHO | PEER_FEAT_STREAM_SNAPSHOT;
+        let (mut legacy_client, server1) = tokio::io::duplex(4096);
+        let mut sd1 = sd_rx.clone();
+        let tx1 = tx.clone();
+        let caps1 = Arc::clone(&caps);
+        let cc1 = Arc::clone(&cc);
+        let srv1 = tokio::spawn(async move {
+            read_peer_stream(1, 0xCAFE, server1, None, tx1, caps1, cc1, &mut sd1).await
+        });
+
+        let legacy_hs = PeerHandshake {
+            min_version: PEER_WIRE_MIN_VERSION,
+            max_version: PEER_WIRE_MAX_VERSION,
+            features: legacy_features,
+            sender_id: 2,
+            cluster_id: 0xCAFE,
+        };
+        legacy_client
+            .write_all(&legacy_hs.encode())
+            .await
+            .expect("write legacy hs");
+        let mut srv_hs_buf = [0u8; PEER_HANDSHAKE_LEN];
+        legacy_client
+            .read_exact(&mut srv_hs_buf)
+            .await
+            .expect("read server hs");
+        let srv_hs = PeerHandshake::decode(&srv_hs_buf).expect("decode server hs");
+        assert_eq!(srv_hs.sender_id, 1);
+        assert_eq!(srv_hs.cluster_id, 0xCAFE);
+        assert_eq!(
+            srv_hs.features & PEER_FEAT_FOLLOWER_READ_INDEX,
+            PEER_FEAT_FOLLOWER_READ_INDEX
+        );
+
+        // Send a standard Raft message over the mixed-version connection to prove clean interop.
+        let mut scratch = BytesMut::new();
+        let mut frame = BytesMut::new();
+        append_framed(
+            &RaftMessage::PreVoteReq {
+                term: 5,
+                candidate_id: 2,
+                last_log_index: 10,
+                last_log_term: 4,
+            },
+            &mut scratch,
+            &mut frame,
+        );
+        legacy_client
+            .write_all(&frame)
+            .await
+            .expect("write raft msg");
+        let delivered = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("recv timeout")
+            .expect("msg");
+        assert!(matches!(
+            delivered,
+            RaftMessage::PreVoteReq {
+                term: 5,
+                candidate_id: 2,
+                ..
+            }
+        ));
+
+        // Server MUST record legacy peer's reduced feature bitmask (forcing tonic fallback, no R16 frames).
+        let recorded_legacy = caps.read().get(&2).copied().expect("legacy caps recorded");
+        assert!(!recorded_legacy.supports_follower_read_index());
+        assert!(!recorded_legacy.supports_peer_forward());
+        assert!(recorded_legacy.supports_stream_snapshot());
+        assert_eq!(recorded_legacy.features & PEER_FEAT_FOLLOWER_READ_INDEX, 0);
+        assert_eq!(recorded_legacy.features & PEER_FEAT_PEER_FORWARD, 0);
+
+        drop(legacy_client);
+        let _ = srv1.await;
+
+        // Phase 2: Rolling upgrade completes — node 2 reconnects as an R16 peer advertising full features.
+        let (mut r16_client, server2) = tokio::io::duplex(4096);
+        let caps2 = Arc::clone(&caps);
+        let srv2 = tokio::spawn(async move {
+            read_peer_stream(1, 0xCAFE, server2, None, tx, caps2, cc, &mut sd_rx).await
+        });
+
+        let r16_hs = PeerHandshake::current(2, 0xCAFE);
+        r16_client
+            .write_all(&r16_hs.encode())
+            .await
+            .expect("write r16 hs");
+        r16_client
+            .read_exact(&mut srv_hs_buf)
+            .await
+            .expect("read server hs 2");
+        r16_client.write_all(&frame).await.expect("write msg 2");
+        let _ = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("recv 2 timeout")
+            .expect("msg 2");
+
+        // Negotiated capabilities MUST flip on dynamically without restarting node 1!
+        let recorded_r16 = caps.read().get(&2).copied().expect("r16 caps recorded");
+        assert!(recorded_r16.supports_follower_read_index());
+        assert!(recorded_r16.supports_peer_forward());
+        assert_ne!(recorded_r16.features & PEER_FEAT_FOLLOWER_READ_INDEX, 0);
+        assert_ne!(recorded_r16.features & PEER_FEAT_PEER_FORWARD, 0);
+
+        drop(r16_client);
+        let _ = srv2.await;
+    }
 }

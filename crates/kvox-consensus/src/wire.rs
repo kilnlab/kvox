@@ -382,12 +382,20 @@ pub fn encode_message(msg: &RaftMessage, dst: &mut BytesMut) {
             dst.put_u8(u8::from(*ok));
             dst.put_u64_le(*read_index);
         }
-        RaftMessage::ForwardProposeReq { from, req_id, data } => {
+        RaftMessage::ForwardProposeReq {
+            from,
+            req_id,
+            data,
+            auth_rev,
+        } => {
             dst.put_u8(16);
             dst.put_u64_le(*from);
             dst.put_u64_le(*req_id);
             dst.put_u32_le(data.len() as u32);
             dst.put_slice(data);
+            if *auth_rev != 0 {
+                dst.put_u64_le(*auth_rev);
+            }
         }
         RaftMessage::ForwardProposeResp {
             from,
@@ -787,11 +795,18 @@ pub fn decode_message(data: Bytes) -> Result<RaftMessage, ConsensusError> {
             ok: c.u8()? != 0,
             read_index: c.u64()?,
         }),
-        16 => Ok(RaftMessage::ForwardProposeReq {
-            from: c.u64()?,
-            req_id: c.u64()?,
-            data: c.bytes()?,
-        }),
+        16 => {
+            let from = c.u64()?;
+            let req_id = c.u64()?;
+            let data = c.bytes()?;
+            let auth_rev = if c.remaining() >= 8 { c.u64()? } else { 0 };
+            Ok(RaftMessage::ForwardProposeReq {
+                from,
+                req_id,
+                data,
+                auth_rev,
+            })
+        }
         17 => Ok(RaftMessage::ForwardProposeResp {
             from: c.u64()?,
             req_id: c.u64()?,
@@ -988,6 +1003,13 @@ mod tests {
                 from: 3,
                 req_id: 555,
                 data: Bytes::from_static(b"\x01hello"),
+                auth_rev: 42,
+            },
+            RaftMessage::ForwardProposeReq {
+                from: 3,
+                req_id: 556,
+                data: Bytes::from_static(b"\x01noauth"),
+                auth_rev: 0,
             },
             RaftMessage::ForwardProposeResp {
                 from: 1,

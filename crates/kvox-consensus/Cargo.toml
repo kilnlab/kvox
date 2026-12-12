@@ -14,13 +14,10 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
-crc32fast.workspace = true
-parking_lot.workspace = true
 rand.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

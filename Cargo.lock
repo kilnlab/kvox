@@ -728,7 +728,6 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -749,14 +748,11 @@ name = "kvox-consensus"
 version = "0.6.0"
 dependencies = [
  "bytes",
- "crc32fast",
- "parking_lot",
  "proptest",
  "rand",
  "rustc-hash",
  "smallvec",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
@@ -783,7 +779,6 @@ version = "0.6.0"
 dependencies = [
  "bytes",
  "prost",
- "prost-types",
  "tonic",
  "tonic-build",
 ]
@@ -797,7 +792,6 @@ dependencies = [
  "clap",
  "crossbeam-channel",
  "futures",
- "h2",
  "http",
  "http-body",
  "http-body-util",
